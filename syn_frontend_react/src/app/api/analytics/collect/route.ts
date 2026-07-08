@@ -12,6 +12,7 @@ export async function POST(request: NextRequest) {
     const payload: Record<string, any> = {
       mode: incoming?.mode ?? "accounts",
       platform: incoming?.platform,
+      platforms: incoming?.platforms,
       account_ids: incoming?.account_ids,
     };
 

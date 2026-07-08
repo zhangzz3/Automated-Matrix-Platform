@@ -33,6 +33,10 @@ from platforms.path_utils import resolve_cookie_file, resolve_video_file
 class PublishService:
     """发布服务（已迁移到 Celery）"""
 
+    DOUYIN_PLATFORM_CODE = 3
+    DOUYIN_MIN_SCHEDULE_DELAY_SECONDS = 2 * 60 * 60
+    STALE_PENDING_GRACE_SECONDS = 10 * 60
+
     # 平台代码映射
     PLATFORM_MAP = {
         1: "xiaohongshu",
@@ -54,6 +58,48 @@ class PublishService:
         self.task_manager = task_manager
         self.preset_manager = PresetManager()
         self.executor = ThreadPoolExecutor(max_workers=3)
+
+    def _parse_datetime_value(self, value: Any) -> Optional[datetime]:
+        if not value:
+            return None
+        if isinstance(value, datetime):
+            dt = value
+        else:
+            try:
+                raw = str(value).strip()
+                if not raw or raw in {"0", "None", "null"}:
+                    return None
+                dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            except Exception:
+                return None
+        if dt.tzinfo is not None:
+            dt = to_beijing(dt).replace(tzinfo=None)
+        return dt
+
+    def _pending_task_is_scheduled_future(self, schedule_time: Any, task_data_json: Any) -> bool:
+        candidates: List[Any] = [schedule_time]
+        if task_data_json:
+            try:
+                task_data = json.loads(task_data_json) if isinstance(task_data_json, str) else task_data_json
+                if isinstance(task_data, dict):
+                    candidates.extend([task_data.get("not_before"), task_data.get("publish_date")])
+            except Exception:
+                pass
+
+        now = now_beijing_naive()
+        for value in candidates:
+            dt = self._parse_datetime_value(value)
+            if dt and dt > now:
+                return True
+        return False
+
+    def _redis_task_state_missing(self, task_id: str) -> bool:
+        try:
+            from fastapi_app.tasks.task_state_manager import task_state_manager
+            return task_state_manager.get_task_state(task_id) is None
+        except Exception as exc:
+            logger.warning(f"[Dedup] Redis task state check failed for {task_id}: {exc}")
+            return False
 
     def _portable_video_path(self, raw: str) -> str:
         """
@@ -149,6 +195,36 @@ class PublishService:
 
         return valid_accounts
 
+    def _validate_platform_schedule_rules(
+        self,
+        timer_config: Optional[Dict[str, Any]],
+        platform: Optional[int],
+        accounts: List[Dict[str, Any]],
+    ) -> None:
+        """Validate platform-side timer rules before tasks enter Celery."""
+        if not timer_config:
+            return
+
+        platform_codes = {platform} if platform is not None else {
+            account.get("platform_code") for account in accounts
+        }
+        if self.DOUYIN_PLATFORM_CODE not in platform_codes:
+            return
+
+        scheduled_value = timer_config.get("scheduled_time")
+        if not scheduled_value:
+            return
+
+        scheduled_at = datetime.fromisoformat(scheduled_value)
+        delay_seconds = (scheduled_at - now_beijing_naive()).total_seconds()
+        if delay_seconds < self.DOUYIN_MIN_SCHEDULE_DELAY_SECONDS:
+            minutes = max(0, int(delay_seconds // 60))
+            earliest = now_beijing_naive() + timedelta(seconds=self.DOUYIN_MIN_SCHEDULE_DELAY_SECONDS)
+            raise BadRequestException(
+                "抖音定时发布时间必须至少在当前时间 2 小时后；"
+                f"当前距离约 {minutes} 分钟，最早可选 {earliest.strftime('%Y-%m-%d %H:%M')}。"
+            )
+
     async def publish_batch(
         self,
         db,
@@ -213,10 +289,16 @@ class PublishService:
             logger.error(f"批量发布账号验证失败: {e}")
             raise
 
+        self._validate_platform_schedule_rules(timer_config, platform, valid_accounts)
+
         # 如果是多平台发布，按平台分组账号
         if platform is None:
             # 按平台分组
             from collections import defaultdict
+            from fastapi_app.api.v1.publish.assignment_strategies import (
+                AssignmentConfig,
+                AssignmentEngine,
+            )
             accounts_by_platform = defaultdict(list)
             for account in valid_accounts:
                 acc_platform = account.get('platform_code')
@@ -225,8 +307,39 @@ class PublishService:
 
             logger.info(f"多平台发布: 检测到 {len(accounts_by_platform)} 个平台")
 
+            assignments_by_platform = None
+            if assignment_strategy == "one_per_account":
+                # one_per_account 必须先按所有账号全局分配，再按平台提交。
+                # 否则每个平台单独从 account_idx=0 开始，会导致多平台各自拿到同一个第一个素材。
+                global_assignments = AssignmentEngine.calculate_tasks(
+                    file_ids=file_ids,
+                    accounts=valid_accounts,
+                    config=AssignmentConfig(
+                        strategy=assignment_strategy,
+                        one_per_account_mode=one_per_account_mode,
+                        per_platform_overrides={
+                            int(k): v for k, v in (per_platform_overrides or {}).items()
+                        } if per_platform_overrides else None,
+                    ),
+                )
+                assignments_by_platform = defaultdict(list)
+                for assignment in global_assignments:
+                    assignments_by_platform[assignment.platform].append(assignment)
+
+                logger.info(
+                    "[AssignmentEngine] Multi-platform one_per_account uses global assignment: "
+                    f"{[(a.platform, a.account_id, a.file_id) for a in global_assignments]}"
+                )
+
             # 为每个平台创建任务
             for plat_code, plat_accounts in accounts_by_platform.items():
+                platform_assignments = (
+                    assignments_by_platform.get(plat_code, [])
+                    if assignments_by_platform is not None
+                    else None
+                )
+                if assignments_by_platform is not None and not platform_assignments:
+                    continue
                 await self._create_batch_tasks(
                     db, batch_id, file_ids, plat_accounts, plat_code,
                     title,
@@ -247,6 +360,7 @@ class PublishService:
                     per_platform_overrides=per_platform_overrides,
                     allow_duplicate_publish=allow_duplicate_publish,
                     dedup_window_days=dedup_window_days,
+                    precomputed_assignments=platform_assignments,
                 )
         else:
             # 单平台发布
@@ -306,6 +420,7 @@ class PublishService:
         # 🆕 NEW: Deduplication parameters
         allow_duplicate_publish: bool = False,
         dedup_window_days: int = 7,
+        precomputed_assignments: Optional[List[Any]] = None,
     ):
         """创建批量发布任务的内部方法"""
         import random  # 导入 random 模块用于随机偏移
@@ -341,20 +456,27 @@ class PublishService:
             f"interval={interval_s}s, random_offset=±{random_offset_s}s"
         )
 
-        # 🆕 使用 AssignmentEngine 计算任务分配
-        config = AssignmentConfig(
-            strategy=assignment_strategy,
-            one_per_account_mode=one_per_account_mode,
-            per_platform_overrides={
-                int(k): v for k, v in (per_platform_overrides or {}).items()
-            } if per_platform_overrides else None
-        )
+        if precomputed_assignments is not None:
+            task_assignments = precomputed_assignments
+            logger.info(
+                f"[AssignmentEngine] Using {len(task_assignments)} precomputed assignments "
+                f"for platform={platform}"
+            )
+        else:
+            # 🆕 使用 AssignmentEngine 计算任务分配
+            config = AssignmentConfig(
+                strategy=assignment_strategy,
+                one_per_account_mode=one_per_account_mode,
+                per_platform_overrides={
+                    int(k): v for k, v in (per_platform_overrides or {}).items()
+                } if per_platform_overrides else None
+            )
 
-        task_assignments = AssignmentEngine.calculate_tasks(
-            file_ids=file_ids,
-            accounts=accounts,
-            config=config
-        )
+            task_assignments = AssignmentEngine.calculate_tasks(
+                file_ids=file_ids,
+                accounts=accounts,
+                config=config
+            )
 
         logger.info(
             f"[AssignmentEngine] Strategy={assignment_strategy}, "
@@ -555,7 +677,7 @@ class PublishService:
                         # 检查1: pending/running任务
                         cursor.execute(
                             """
-                            SELECT celery_task_id, status, created_at
+                            SELECT celery_task_id, status, created_at, updated_at, schedule_time, task_data
                             FROM publish_tasks
                             WHERE platform = ?
                               AND account_id = ?
@@ -570,22 +692,72 @@ class PublishService:
                         pending_task = cursor.fetchone()
 
                         if pending_task:
-                            task_id_existing, status, created_at = pending_task
-                            logger.warning(
-                                f"[Dedup] Skipping duplicate pending/running task: "
-                                f"platform={platform}, account={account['account_id']}, file={file_id}, "
-                                f"status={status}, created_at={created_at}"
+                            (
+                                task_id_existing,
+                                status,
+                                created_at,
+                                updated_at,
+                                schedule_time_existing,
+                                task_data_existing,
+                            ) = pending_task
+                            created_dt = (
+                                self._parse_datetime_value(created_at)
+                                or self._parse_datetime_value(updated_at)
                             )
-                            results["tasks"].append({
-                                "task_id": task_id_existing,
-                                "file_id": file_id,
-                                "platform": platform,
-                                "account_id": account['account_id'],
-                                "status": "skipped",
-                                "reason": "duplicate_pending",
-                                "message": f"任务已存在（{status}，提交于 {created_at}）"
-                            })
-                            continue  # 跳过此任务
+                            task_age_seconds = (
+                                (now_beijing_naive() - created_dt).total_seconds()
+                                if created_dt else 0
+                            )
+                            is_future_scheduled = self._pending_task_is_scheduled_future(
+                                schedule_time_existing,
+                                task_data_existing,
+                            )
+                            redis_state_missing = self._redis_task_state_missing(str(task_id_existing))
+
+                            if (
+                                redis_state_missing
+                                and not is_future_scheduled
+                                and task_age_seconds >= self.STALE_PENDING_GRACE_SECONDS
+                            ):
+                                now_iso = now_beijing_naive().isoformat()
+                                stale_reason = (
+                                    "任务队列状态丢失，已自动标记为失败；"
+                                    "允许重新创建发布任务"
+                                )
+                                cursor.execute(
+                                    """
+                                    UPDATE publish_tasks
+                                    SET status = 'failed',
+                                        error_message = ?,
+                                        updated_at = ?,
+                                        completed_at = ?
+                                    WHERE celery_task_id = ?
+                                      AND status IN ('pending', 'running')
+                                    """,
+                                    (stale_reason, now_iso, now_iso, task_id_existing)
+                                )
+                                db.commit()
+                                logger.warning(
+                                    f"[Dedup] Released stale pending/running task: "
+                                    f"task={task_id_existing}, status={status}, "
+                                    f"created_at={created_at}, age={task_age_seconds:.0f}s"
+                                )
+                            else:
+                                logger.warning(
+                                    f"[Dedup] Skipping duplicate pending/running task: "
+                                    f"platform={platform}, account={account['account_id']}, file={file_id}, "
+                                    f"status={status}, created_at={created_at}"
+                                )
+                                results["tasks"].append({
+                                    "task_id": task_id_existing,
+                                    "file_id": file_id,
+                                    "platform": platform,
+                                    "account_id": account['account_id'],
+                                    "status": "skipped",
+                                    "reason": "duplicate_pending",
+                                    "message": f"任务已存在（{status}，提交于 {created_at}）"
+                                })
+                                continue  # 跳过此任务
 
                         # 检查2: 已成功发布任务（可配置时间窗口）
                         if dedup_window_days > 0:
@@ -698,12 +870,15 @@ class PublishService:
                 # 避免重启后端时任务状态丢失，导致重复提交
                 try:
                     cursor = db.cursor()
+                    schedule_value = task_data.get("not_before") or task_data.get("publish_date") or None
+                    if schedule_value in (0, "0", ""):
+                        schedule_value = None
                     cursor.execute(
                         """
                         INSERT INTO publish_tasks (
                             celery_task_id, platform, account_id, material_id, title, tags,
-                            status, created_at, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            schedule_time, status, task_data, priority, created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             result.id,
@@ -712,7 +887,10 @@ class PublishService:
                             str(file_id),
                             final_title,
                             json.dumps(final_topics, ensure_ascii=False) if final_topics else None,
+                            str(schedule_value) if schedule_value else None,
                             "pending",  # 初始状态
+                            json.dumps(task_data, ensure_ascii=False),
+                            priority,
                             now_beijing_naive().isoformat(),
                             now_beijing_naive().isoformat()
                         )
@@ -735,7 +913,7 @@ class PublishService:
                 })
 
             except Exception as e:
-                logger.error(f"批量发布文件 {file_id} 失败: {e}")
+                logger.exception(f"批量发布文件 {file_id} 失败: {e}")
                 results["failed_count"] += 1
                 results["total_tasks"] += 1
                 results["tasks"].append({

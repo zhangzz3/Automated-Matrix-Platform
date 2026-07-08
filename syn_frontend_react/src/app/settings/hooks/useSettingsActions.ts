@@ -213,6 +213,30 @@ export function useSettingsActions() {
     return data?.browserRuntimeInfo ?? null
   }, [apiBase])
 
+  const loadLocalRuntimeStatus = useCallback(async (): Promise<RuntimeStatus | null> => {
+    const response = await fetch(`${apiBase}/api/v1/system/runtime-status`, { cache: "no-store" })
+    const data = await response.json().catch(() => ({}))
+    if (!response.ok || data?.status === "error") {
+      throw new Error(data?.detail || data?.message || "获取本机运行状态失败")
+    }
+    return data?.data ?? null
+  }, [apiBase])
+
+  const mergeRuntimeStatus = useCallback((primary: RuntimeStatus | null, fallback: RuntimeStatus | null) => {
+    if (!fallback) return primary
+    if (!primary) return fallback
+
+    const merged: RuntimeStatus = { ...primary }
+    for (const [key, fallbackValue] of Object.entries(fallback)) {
+      if (!fallbackValue) continue
+      const primaryValue = merged[key]
+      if (!primaryValue || (!primaryValue.running && fallbackValue.running)) {
+        merged[key] = fallbackValue
+      }
+    }
+    return merged
+  }, [])
+
   const installBrowserRuntimeTarget = async (
     target: "patchright" | "playwright" | "chromium" | "firefox"
   ) => {
@@ -296,8 +320,15 @@ export function useSettingsActions() {
         if (electron.app?.getInfo) {
           updateAppInfo(await electron.app.getInfo())
         }
+
+        try {
+          const localStatus = await loadLocalRuntimeStatus()
+          setStatus(mergeRuntimeStatus(nextStatus, localStatus))
+        } catch {
+          setStatus(nextStatus ?? null)
+        }
       } else {
-        setStatus(null)
+        setStatus(await loadLocalRuntimeStatus())
       }
 
       syncBrowserRuntimeInfo(await loadBrowserRuntimeInfo())
@@ -320,7 +351,7 @@ export function useSettingsActions() {
     } finally {
       setLoadingState("refreshStatus", false)
     }
-  }, [loadBrowserRuntimeInfo, syncBrowserRuntimeInfo, toast, updateAppInfo])
+  }, [loadBrowserRuntimeInfo, loadLocalRuntimeStatus, mergeRuntimeStatus, syncBrowserRuntimeInfo, toast, updateAppInfo])
 
   useEffect(() => {
     void refreshStatus({ silent: true })

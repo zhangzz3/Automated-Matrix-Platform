@@ -14,6 +14,7 @@ import os
 import sqlite3
 import json
 import re
+import socket
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -39,7 +40,11 @@ except ImportError:
     def now_beijing_naive():
         return dt.now()
 
-from myUtils.analytics_db import ensure_analytics_schema, upsert_video_analytics_by_key
+from myUtils.analytics_db import (
+    build_platform_video_url,
+    ensure_analytics_schema,
+    upsert_video_analytics_by_key,
+)
 from myUtils.functional_route_manager import functional_route_manager
 from myUtils.cookie_manager import cookie_manager
 from myUtils.tikhub_client import get_tikhub_client, TikHubClient
@@ -53,10 +58,52 @@ DEFAULT_UA = os.getenv(
     "Chrome/120.0.0.0 Safari/537.36",
 )
 
+LOCAL_PROXY_CANDIDATES = [
+    ("127.0.0.1", 7890),
+    ("127.0.0.1", 7897),
+    ("127.0.0.1", 10808),
+    ("127.0.0.1", 10809),
+]
+
 
 class VideoDataCollector:
     def __init__(self):
         self.init_database()
+
+    def _is_synthetic_video_id(self, video_id: Any) -> bool:
+        return str(video_id or "").startswith(("dy_dom_", "ks_dom_", "xhs_dom_", "channels_dom_"))
+
+    def _merge_recovered_ids(self, videos: List[Dict[str, Any]], recovered: List[Dict[str, Any]]) -> None:
+        if not videos or not recovered:
+            return
+        recovered_iter = iter(recovered)
+        for video in videos:
+            if not self._is_synthetic_video_id(video.get("video_id")):
+                continue
+            recovered_video = next(recovered_iter, None)
+            if not recovered_video or not recovered_video.get("video_id"):
+                break
+            video["video_id"] = recovered_video["video_id"]
+            if not video.get("video_url") and recovered_video.get("video_url"):
+                video["video_url"] = recovered_video["video_url"]
+            for key in ("title", "cover_url", "publish_time", "play_count", "like_count", "comment_count", "share_count", "collect_count"):
+                if not video.get(key) and recovered_video.get(key) is not None:
+                    video[key] = recovered_video.get(key)
+
+    async def _try_recover_video_ids(
+        self,
+        label: str,
+        coro,
+        timeout_seconds: int = 25,
+    ) -> List[Dict[str, Any]]:
+        """Run optional detail-id recovery without letting analytics refresh hang."""
+        try:
+            return await asyncio.wait_for(coro, timeout=timeout_seconds)
+        except asyncio.TimeoutError:
+            logger.warning(f"[{label}] Detail id recovery timed out after {timeout_seconds}s")
+        except Exception as exc:
+            logger.warning(f"[{label}] Detail id recovery failed: {exc}")
+        return []
 
     def _build_launch_args(self) -> Dict[str, Any]:
         """Build Playwright launch args with optional local Chrome path."""
@@ -71,6 +118,42 @@ class VideoDataCollector:
         except Exception:
             pass
         return args
+
+    def _normalize_proxy(self, proxy: Any) -> Optional[Dict[str, str]]:
+        if not proxy:
+            return None
+        if isinstance(proxy, dict):
+            return proxy if proxy.get("server") else None
+        proxy_text = str(proxy).strip()
+        if not proxy_text:
+            return None
+        if "://" not in proxy_text:
+            proxy_text = f"http://{proxy_text}"
+        return {"server": proxy_text}
+
+    def _detect_local_proxy(self, platform: str = "") -> Optional[Dict[str, str]]:
+        """Creator pages can close direct connections; reuse local proxy when present."""
+        platform_prefix = platform.upper() if platform else ""
+        env_names = []
+        if platform_prefix:
+            env_names.append(f"{platform_prefix}_PROXY_SERVER")
+        env_names.extend(["XHS_PROXY_SERVER", "HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY"])
+        for env_name in env_names:
+            proxy = self._normalize_proxy(os.getenv(env_name))
+            if proxy:
+                return proxy
+
+        for host, port in LOCAL_PROXY_CANDIDATES:
+            try:
+                with socket.create_connection((host, port), timeout=0.3):
+                    return {"server": f"http://{host}:{port}"}
+            except OSError:
+                continue
+        return None
+
+    def _detect_xhs_proxy(self) -> Optional[Dict[str, str]]:
+        """Backward-compatible wrapper for existing XHS code."""
+        return self._detect_local_proxy("xhs")
 
     def _resolve_cookie_path(self, cookie_file: str) -> Path:
         """Resolve cookie path from filename, relative path, or absolute path."""
@@ -183,6 +266,12 @@ class VideoDataCollector:
                 if not video_id:
                     return
 
+                cursor.execute("PRAGMA table_info(publish_tasks)")
+                task_columns = {row["name"] for row in cursor.fetchall()}
+                if not task_columns or "video_id" not in task_columns:
+                    logger.debug("[Collector] publish_tasks.video_id missing; skip task id recovery")
+                    return
+
                 # 查找匹配的任务 (24小时内或待处理的)
                 query = """
                 SELECT * FROM publish_tasks 
@@ -196,7 +285,7 @@ class VideoDataCollector:
                 best_match = None
                 for task in tasks:
                     task_title = (task["title"] or "").strip()
-                    task_tags = json.loads(task["tags"]) if task["tags"] else []
+                    task_tags = json.loads(task["tags"]) if "tags" in task_columns and task["tags"] else []
                     
                     # 1. 标题完全匹配或高度相似
                     if title and task_title:
@@ -215,9 +304,15 @@ class VideoDataCollector:
 
                 if best_match:
                     task_id = best_match["task_id"]
+                    update_fields = ["video_id = ?", "status = 'success'"]
+                    update_values = [video_id]
+                    if "published_at" in task_columns:
+                        update_fields.append("published_at = ?")
+                        update_values.append(publish_time_str)
+                    update_values.append(task_id)
                     cursor.execute(
-                        "UPDATE publish_tasks SET video_id = ?, status = 'success', published_at = ? WHERE task_id = ?",
-                        (video_id, publish_time_str, task_id)
+                        f"UPDATE publish_tasks SET {', '.join(update_fields)} WHERE task_id = ?",
+                        update_values,
                     )
                     logger.info(f"Recovered video_id {video_id} for platform {platform} matching task {task_id}")
                     conn.commit()
@@ -239,6 +334,7 @@ class VideoDataCollector:
             "account_id": account_id,
             "platform": platform,
             "video_id": str(video_id).strip(),
+            "video_url": video.get("video_url") or build_platform_video_url(platform, str(video_id).strip()),
             "title": video.get("title") or "",
             "thumbnail": video.get("cover_url") or "",
             "publish_date": video.get("publish_time") or "",
@@ -507,76 +603,179 @@ class VideoDataCollector:
             return {"success": False, "error": "Cookie file not found"}
 
         async with async_playwright() as p:
-            browser = await p.chromium.launch(**self._build_launch_args())
+            launch_args = self._build_launch_args()
+            proxy = self._detect_local_proxy("kuaishou")
+            if proxy:
+                launch_args["proxy"] = proxy
+                logger.info(f"[Kuaishou] Using proxy for collection: {proxy.get('server')}")
+
+            browser = await p.chromium.launch(**launch_args)
             context = await browser.new_context(
                 storage_state=cookie_path,
                 user_agent=DEFAULT_UA,
                 viewport={"width": 1366, "height": 768},
             )
             page = await context.new_page()
+            captured_items: List[Dict[str, Any]] = []
+
+            async def capture_photo_list(response):
+                if "/rest/cp/works/v2/video/pc/photo/list" not in response.url:
+                    return
+                try:
+                    payload = await response.json()
+                except Exception:
+                    try:
+                        payload = json.loads(await response.text())
+                    except Exception:
+                        return
+                data = payload.get("data") if isinstance(payload, dict) else {}
+                items = data.get("list") if isinstance(data, dict) else []
+                if isinstance(items, list):
+                    captured_items.extend([item for item in items if isinstance(item, dict)])
+
+            page.on("response", lambda response: asyncio.create_task(capture_photo_list(response)))
 
             try:
-                await page.goto("https://cp.kuaishou.com/article/manage/video", timeout=30000)
-                await page.wait_for_load_state("networkidle")
+                await page.goto(
+                    "https://cp.kuaishou.com/article/manage/video",
+                    wait_until="domcontentloaded",
+                    timeout=WAIT_TIMEOUT,
+                )
+                try:
+                    await page.wait_for_load_state("networkidle", timeout=15000)
+                except PlaywrightTimeoutError:
+                    pass
 
-                if "login" in page.url:
+                body_text = ""
+                try:
+                    body_text = await page.locator("body").inner_text(timeout=5000)
+                except Exception:
+                    body_text = ""
+                if "login" in page.url or ("立即登录" in body_text and "作品管理" not in body_text):
                     return {"success": False, "error": "Login expired"}
 
                 # 执行关闭引导路由
                 await functional_route_manager.execute_close_guides(page, "kuaishou")
 
-                await page.wait_for_selector(".video-item", timeout=WAIT_TIMEOUT)
+                deadline = asyncio.get_event_loop().time() + 12
+                while not captured_items and asyncio.get_event_loop().time() < deadline:
+                    await page.wait_for_timeout(500)
 
-                # 获取视频列表
-                videos = await self._collect_with_scroll(
-                    page,
-                    """
-                    () => {
+                try:
+                    await page.wait_for_selector(".video-item, .works-manage", timeout=WAIT_TIMEOUT)
+                except PlaywrightTimeoutError:
+                    try:
+                        debug_path = BASE_DIR / "logs" / f"kuaishou_collect_timeout_{int(datetime.now().timestamp())}.png"
+                        await page.screenshot(path=str(debug_path), full_page=True)
+                    except Exception:
+                        pass
+                    return {"success": False, "error": "Timeout waiting for video list"}
+
+                if captured_items:
+                    videos = []
+                    for item in captured_items:
+                        upload_time = item.get("uploadTime")
+                        publish_time = ""
+                        try:
+                            publish_time = datetime.fromtimestamp(int(upload_time) / 1000).strftime("%Y-%m-%d %H:%M:%S")
+                        except Exception:
+                            publish_time = ""
+
+                        work_id = item.get("workId") or item.get("photoId") or item.get("photoIdStr") or ""
+                        video_url = f"https://cp.kuaishou.com/statistics/work/{work_id}"
+                        if upload_time:
+                            video_url = f"{video_url}?uploadTime={upload_time}&from="
+                        videos.append({
+                            "video_id": str(work_id),
+                            "video_url": video_url,
+                            "title": item.get("title") or "",
+                            "cover_url": item.get("publishCoverUrl") or item.get("coverUrl") or "",
+                            "publish_time": publish_time,
+                            "duration": str(item.get("durationSecond") or ""),
+                            "status": str(item.get("publishStatus") or ""),
+                            "play_count": item.get("playCount") or 0,
+                            "comment_count": item.get("commentCount") or 0,
+                            "like_count": item.get("likeCount") or 0,
+                            "share_count": item.get("shareCount") or 0,
+                            "collect_count": item.get("collectCount") or 0,
+                            "raw": item,
+                        })
+                else:
+                    # 获取视频列表
+                    videos = await self._collect_with_scroll(
+                        page,
+                        """
+                        () => {
+                        const hashText = (text) => {
+                            let hash = 0;
+                            for (let i = 0; i < text.length; i += 1) {
+                                hash = ((hash << 5) - hash) + text.charCodeAt(i);
+                                hash |= 0;
+                            }
+                            return Math.abs(hash).toString(16);
+                        };
+                        const parseMetric = (text) => {
+                            const raw = String(text || '').replace(/,/g, '').trim();
+                            const match = raw.match(/([0-9]+(?:\\.[0-9]+)?)/);
+                            if (!match) return 0;
+                            let value = Number(match[1]);
+                            if (raw.includes('万')) value *= 10000;
+                            return Math.round(value);
+                        };
+                        const pickCover = (item) => {
+                            const img = item.querySelector('.video-item__cover__img, img[src*="yximgs"], img[src*="wsukwai"]');
+                            return img?.src || '';
+                        };
+                            const pickId = (item, title, publishTime, duration) => {
+                                const attrId = item.getAttribute('data-photo-id') || item.getAttribute('data-id') || item.getAttribute('photoid') || '';
+                                if (attrId) return attrId;
+                                const href = item.querySelector('a[href*="/short-video/"], a[href*="/detail/"], a[href*="photoId="]')?.href || '';
+                                const hrefMatch = href.match(/(?:short-video\\/|detail\\/|photoId=)([A-Za-z0-9_-]{6,})/);
+                                if (hrefMatch) return hrefMatch[1];
+                                const html = item.innerHTML || '';
+                                const match = html.match(/(?:photoId|photo_id|photoIdStr|photo_id_str)["'=:\\s]+([A-Za-z0-9_-]{6,})/);
+                                if (match) return match[1];
+                            return `ks_dom_${hashText(`${title}|${publishTime}|${duration}`)}`;
+                        };
                         const items = document.querySelectorAll('.video-item');
                         return Array.from(items).map((item, index) => {
-                            const title = item.querySelector('.video-item__detail__row__title')?.innerText || '';
-                            const stats = Array.from(item.querySelectorAll('.video-item__detail__row__label')).map(l => l.innerText);
-                            const time = item.querySelector('.video-item__detail__row__time')?.innerText || '';
+                            const title = (item.querySelector('.video-item__detail__row__title')?.innerText || '').trim();
+                            const labels = Array.from(item.querySelectorAll('.video-item__detail__row__label')).map(l => l.innerText);
+                            const publishTime = (item.querySelector('.video-item__detail__row__date, .video-item__detail__row__time')?.innerText || '').trim();
+                            const status = (item.querySelector('.video-item__detail__row__status')?.innerText || '').trim();
+                            const coverUrl = pickCover(item);
+                            const duration = (item.querySelector('.video-item__cover__duration')?.innerText || '').trim();
+                            const videoId = pickId(item, title, publishTime, duration);
                             return {
                                 index,
+                                video_id: videoId,
                                 title,
-                                play_count: parseInt(stats[0] || '0'),
-                                like_count: parseInt(stats[1] || '0'),
-                                comment_count: parseInt(stats[2] || '0'),
-                                publish_time: time
+                                cover_url: coverUrl,
+                                publish_time: publishTime,
+                                duration,
+                                status,
+                                play_count: parseMetric(labels[0]),
+                                comment_count: parseMetric(labels[1]),
+                                like_count: parseMetric(labels[2]),
+                                share_count: 0,
+                                collect_count: 0
                             };
-                        });
-                    }
-                    """,
-                )
+                        }).filter(v => v.title || v.cover_url || v.publish_time);
+                        }
+                        """,
+                    )
 
-                # 增强型采集：如果缺少 ID，尝试通过点击回收
-                for video in videos:
-                    try:
-                        # 点击视频卡片以跳转详情页获取 ID
-                        selectors = [".video-item", ".video-item__detail__row__title"]
-                        # 这里我们简单的通过位置点击
-                        items = await page.query_selector_all(".video-item")
-                        if video["index"] < len(items):
-                            item = items[video["index"]]
-                            # 开启新页面监听以防止主页面跳转
-                            async with page.expect_popup() as popup_info:
-                                await item.click()
-                            detail_page = await popup_info.value
-                            await detail_page.wait_for_load_state("networkidle")
-                            # 从 URL 中提取 ID (e.g., .../detail?photoId=X or .../short-video/X)
-                            url = detail_page.url
-                            m = re.search(r"photoId=([\w-]+)", url) or re.search(r"short-video/([\w-]+)", url)
-                            if m:
-                                video["video_id"] = m.group(1)
-                                logger.info(f"Successfully recovered photoId: {video['video_id']}")
-                            await detail_page.close()
-                    except Exception as e:
-                        logger.warning(f"Failed to recover ID for video {video.get('title')}: {e}")
+                if any(self._is_synthetic_video_id(video.get("video_id")) for video in videos):
+                    print("[Kuaishou] Synthetic ids found, trying click-to-detail recovery...")
+                    recovered_videos = await self._try_recover_video_ids(
+                        "Kuaishou",
+                        self._collect_kuaishou_ids_by_click(page, max_items=min(len(videos), 5)),
+                    )
+                    self._merge_recovered_ids(videos, recovered_videos)
 
                 saved_count = 0
                 for video in videos:
-                    if video.get("video_id"):
+                    if video.get("video_id") and not self._is_synthetic_video_id(video.get("video_id")):
                         self.save_video_data(account_id, "kuaishou", video)
                         saved_count += 1
 
@@ -586,7 +785,10 @@ class VideoDataCollector:
                 
                 # Fallback to click-to-detail if no IDs found
                 print("[Kuaishou] No ids from DOM, trying click-to-detail fallback...")
-                click_videos = await self._collect_kuaishou_ids_by_click(page, max_items=30)
+                click_videos = await self._try_recover_video_ids(
+                    "Kuaishou",
+                    self._collect_kuaishou_ids_by_click(page, max_items=5),
+                )
                 click_saved = 0
                 for video in click_videos:
                     if video.get("video_id"):
@@ -624,14 +826,26 @@ class VideoDataCollector:
             page = await context.new_page()
 
             try:
-                await page.goto("https://creator.xiaohongshu.com/new/note-manager", timeout=WAIT_TIMEOUT)
-                await page.wait_for_load_state("networkidle")
+                await page.goto(
+                    "https://creator.xiaohongshu.com/new/note-manager",
+                    wait_until="domcontentloaded",
+                    timeout=WAIT_TIMEOUT,
+                )
+                try:
+                    await page.wait_for_load_state("networkidle", timeout=15000)
+                except PlaywrightTimeoutError:
+                    pass
 
                 if "login" in page.url:
                     return {"success": False, "error": "Login expired"}
 
+                try:
+                    await functional_route_manager.execute_close_guides(page, "xiaohongshu")
+                except Exception:
+                    pass
+
                 await page.wait_for_selector(
-                    ".note-item, .content-card, .note-card, [data-note-id], [data-id]",
+                    ".note-card, .note-item, .content-card, [data-note-id], [data-id]",
                     timeout=WAIT_TIMEOUT,
                 )
 
@@ -639,23 +853,76 @@ class VideoDataCollector:
                     page,
                     """
                     () => {
-                        const items = document.querySelectorAll('.note-item, .content-card, .note-card, [data-note-id], [data-id]');
+                        const parseCount = (raw) => {
+                            const text = String(raw || '').replace(/,/g, '').trim();
+                            if (!text || text === '-' || text === '--') return 0;
+                            const match = text.match(/([\\d.]+)/);
+                            if (!match) return 0;
+                            let value = Number(match[1]);
+                            if (Number.isNaN(value)) return 0;
+                            if (text.includes('亿')) value *= 100000000;
+                            if (text.includes('万')) value *= 10000;
+                            return Math.round(value);
+                        };
+                        const hashText = (text) => {
+                            let hash = 2166136261;
+                            for (let i = 0; i < text.length; i += 1) {
+                                hash ^= text.charCodeAt(i);
+                                hash = Math.imul(hash, 16777619);
+                            }
+                            return (hash >>> 0).toString(16);
+                        };
+                        const backgroundUrl = (node) => {
+                            const bgNode = node.querySelector('.media-bg, [class*="media-bg"]');
+                            const bg = bgNode ? window.getComputedStyle(bgNode).backgroundImage : '';
+                            const match = bg.match(/url\\(["']?(.*?)["']?\\)/);
+                            return match ? match[1] : '';
+                        };
+                        const noteIdFromImpression = (node) => {
+                            const raw = node.getAttribute('data-impression') || '';
+                            if (!raw) return '';
+                            try {
+                                const data = JSON.parse(raw.replace(/&quot;/g, '"'));
+                                return data?.noteTarget?.value?.noteId || '';
+                            } catch (error) {
+                                const match = raw.match(/noteId&quot;:\\s*&quot;([^&]+)&quot;/) || raw.match(/"noteId"\\s*:\\s*"([^"]+)"/);
+                                return match ? match[1] : '';
+                            }
+                        };
+
+                        const items = document.querySelectorAll('.note-card, .note-item, .content-card, [data-note-id], [data-id]');
                         return Array.from(items).map(item => {
-                            const num = (selector) => {
-                                const el = item.querySelector(selector);
-                                return el ? parseInt(el.textContent.replace(/[^0-9]/g, '') || '0') : 0;
-                            };
+                            const stats = Array.from(item.querySelectorAll('.note-card__stat span, [class*="stat"] span'))
+                                .map(el => parseCount(el.textContent));
+                            const titleEl =
+                                item.querySelector('.note-card__title') ||
+                                item.querySelector('.title, .note-title, .name') ||
+                                item.querySelector('[class*="title"]');
+                            const timeEl =
+                                item.querySelector('.note-card__time') ||
+                                item.querySelector('.publish-time, .time, .date, .time-text') ||
+                                item.querySelector('[class*="time"]');
+                            const coverUrl = item.querySelector('img.content, img')?.src || backgroundUrl(item);
+                            const title = titleEl?.textContent?.trim() || '';
+                            const publishTime = timeEl?.textContent?.trim() || '';
+                            const id =
+                                noteIdFromImpression(item) ||
+                                item.getAttribute('data-note-id') ||
+                                item.getAttribute('data-id') ||
+                                '';
+                            const fallbackId = `xhs_dom_${hashText(`${title}|${publishTime}|${coverUrl}`)}`;
                             return {
-                                video_id: item.getAttribute('data-note-id') || item.getAttribute('data-id') || '',
-                                title: item.querySelector('.title, .note-title, .name')?.textContent.trim() || '',
-                                cover_url: item.querySelector('img')?.src || '',
-                                play_count: num('.view-count, [class*="view"]'),
-                                like_count: num('.like-count, [class*="like"]'),
-                                comment_count: num('.comment-count, [class*="comment"]'),
-                                collect_count: num('.collect-count, [class*="collect"]'),
-                                publish_time: item.querySelector('.publish-time, .time, .date, .time-text')?.textContent.trim() || ''
+                                video_id: id || fallbackId,
+                                title,
+                                cover_url: coverUrl,
+                                play_count: stats[0] || 0,
+                                comment_count: stats[1] || 0,
+                                like_count: stats[2] || 0,
+                                collect_count: stats[3] || 0,
+                                share_count: stats[4] || 0,
+                                publish_time: publishTime
                             };
-                        });
+                        }).filter(v => v.video_id && v.title);
                     }
                     """,
                     max_rounds=40,
@@ -669,12 +936,22 @@ class VideoDataCollector:
                         saved_count += 1
 
                 print(f"[XHS] Collected {saved_count} videos")
-                return {"success": True, "count": saved_count, "videos": videos}
+                if saved_count > 0:
+                    return {"success": True, "count": saved_count, "videos": videos}
+                return {"success": False, "error": "No XHS works found (layout changed or account has no works)", "videos": videos}
 
             except PlaywrightTimeoutError:
+                try:
+                    await page.screenshot(path=BASE_DIR / "logs" / f"xhs_collect_timeout_{now_beijing_naive().strftime('%Y%m%d_%H%M%S')}.png")
+                except Exception:
+                    pass
                 return {"success": False, "error": "Timeout waiting for content list (login expired or layout changed)"}
             except Exception as e:  # noqa: BLE001
                 print(f"[XHS] Collect failed: {e}")
+                try:
+                    await page.screenshot(path=BASE_DIR / "logs" / f"xhs_collect_error_{now_beijing_naive().strftime('%Y%m%d_%H%M%S')}.png")
+                except Exception:
+                    pass
                 return {"success": False, "error": str(e)}
             finally:
                 await browser.close()
@@ -715,10 +992,34 @@ class VideoDataCollector:
                 viewport={"width": 1366, "height": 768},
             )
             page = await context.new_page()
+            captured_awemes: List[Dict[str, Any]] = []
+
+            async def capture_work_list(response):
+                if "/janus/douyin/creator/pc/work_list" not in response.url:
+                    return
+                try:
+                    payload = await response.json()
+                except Exception:
+                    try:
+                        payload = json.loads(await response.text())
+                    except Exception:
+                        return
+                awemes = payload.get("aweme_list") if isinstance(payload, dict) else []
+                if isinstance(awemes, list):
+                    captured_awemes.extend([item for item in awemes if isinstance(item, dict)])
+
+            page.on("response", lambda response: asyncio.create_task(capture_work_list(response)))
 
             try:
-                await page.goto("https://creator.douyin.com/creator-micro/content/manage", timeout=WAIT_TIMEOUT)
-                await page.wait_for_load_state("networkidle")
+                await page.goto(
+                    "https://creator.douyin.com/creator-micro/content/manage",
+                    wait_until="domcontentloaded",
+                    timeout=WAIT_TIMEOUT,
+                )
+                try:
+                    await page.wait_for_load_state("networkidle", timeout=15000)
+                except PlaywrightTimeoutError:
+                    pass
                 await self._close_douyin_popups(page)
 
                 if "login" in page.url or "passport" in page.url:
@@ -727,15 +1028,47 @@ class VideoDataCollector:
                 # 执行关闭引导路由
                 await functional_route_manager.execute_close_guides(page, "douyin")
 
+                deadline = asyncio.get_event_loop().time() + 12
+                while not captured_awemes and asyncio.get_event_loop().time() < deadline:
+                    await page.wait_for_timeout(500)
+
                 await page.wait_for_selector(
                     "a[href*='/creator-micro/work-management/work-detail/'], "
                     "div[class*='video-card-info'], "
+                    "div[class*='video-card-'], "
                     "[data-row-key], [data-id], .semi-table-row",
                     timeout=WAIT_TIMEOUT,
                 )
 
-                # 优先使用功能路由抓取 (DY_VIDEO_LIST)
-                videos = await functional_route_manager.run_scraper(page, "douyin", "DY_VIDEO_LIST")
+                if captured_awemes:
+                    videos = []
+                    for item in captured_awemes:
+                        stats = item.get("statistics") if isinstance(item.get("statistics"), dict) else {}
+                        cover = item.get("Cover") if isinstance(item.get("Cover"), dict) else {}
+                        cover_urls = cover.get("url_list") if isinstance(cover.get("url_list"), list) else []
+                        create_time = item.get("create_time")
+                        publish_time = ""
+                        try:
+                            publish_time = datetime.fromtimestamp(int(create_time)).strftime("%Y-%m-%d %H:%M:%S")
+                        except Exception:
+                            publish_time = ""
+                        aweme_id = item.get("aweme_id") or item.get("item_id") or ""
+                        videos.append({
+                            "video_id": str(aweme_id),
+                            "title": (item.get("desc") or item.get("item_title") or "").strip(),
+                            "cover_url": cover_urls[0] if cover_urls else "",
+                            "publish_time": publish_time,
+                            "duration": str(item.get("duration") or ""),
+                            "play_count": stats.get("play_count") or 0,
+                            "like_count": stats.get("digg_count") or 0,
+                            "comment_count": stats.get("comment_count") or 0,
+                            "share_count": stats.get("share_count") or stats.get("forward_count") or 0,
+                            "collect_count": stats.get("collect_count") or 0,
+                            "raw": item,
+                        })
+                else:
+                    # 优先使用功能路由抓取 (DY_VIDEO_LIST)
+                    videos = await functional_route_manager.run_scraper(page, "douyin", "DY_VIDEO_LIST")
 
                 if not videos:
                     # 备选提取逻辑
@@ -743,23 +1076,106 @@ class VideoDataCollector:
                         page,
                         """
                         () => {
-                            const nodes = document.querySelectorAll('[data-row-key], [data-id], .semi-table-row, [class*="video-card"]');
-                            return Array.from(nodes).map(node => {
-                                const id = node.getAttribute('data-row-key') || node.getAttribute('data-id') || '';
-                                const titleEl = node.querySelector('[class*="title"], .video-title');
+                            const parseCount = (raw) => {
+                                const text = String(raw || '').replace(/,/g, '').trim();
+                                if (!text || text === '-' || text === '--') return 0;
+                                const match = text.match(/([\\d.]+)/);
+                                if (!match) return 0;
+                                let value = Number(match[1]);
+                                if (Number.isNaN(value)) return 0;
+                                if (text.includes('亿')) value *= 100000000;
+                                if (text.includes('万')) value *= 10000;
+                                return Math.round(value);
+                            };
+                            const normalizeDate = (text) => {
+                                const match = String(text || '').match(/(20\\d{2})年(\\d{1,2})月(\\d{1,2})日\\s*(\\d{1,2}):(\\d{2})/);
+                                if (!match) return '';
+                                const [, year, month, day, hour, minute] = match;
+                                return `${year}-${month.padStart(2, '0')}-${day.padStart(2, '0')} ${hour.padStart(2, '0')}:${minute}:00`;
+                            };
+                            const hashText = (text) => {
+                                let hash = 2166136261;
+                                for (let i = 0; i < text.length; i += 1) {
+                                    hash ^= text.charCodeAt(i);
+                                    hash = Math.imul(hash, 16777619);
+                                }
+                                return (hash >>> 0).toString(16);
+                            };
+                            const backgroundUrl = (node) => {
+                                const cover = node.querySelector('[class*="video-card-cover"]');
+                                const bg = cover ? window.getComputedStyle(cover).backgroundImage : '';
+                                const match = bg.match(/url\\(["']?(.*?)["']?\\)/);
+                                return match ? match[1] : '';
+                            };
+                            const cardNodes = Array.from(document.querySelectorAll('div[class*="video-card-"]'))
+                                .filter(node => {
+                                    const cls = String(node.className || '');
+                                    const text = node.innerText || '';
+                                    return cls.includes('video-card-')
+                                        && !cls.includes('video-card-content')
+                                        && !cls.includes('video-card-cover')
+                                        && !cls.includes('video-card-info')
+                                        && text.includes('播放')
+                                        && text.includes('点赞')
+                                        && node.querySelector('[class*="info-title-text"]');
+                                });
+
+                            return cardNodes.map(node => {
+                                const text = node.innerText || '';
+                                const id =
+                                    node.getAttribute('data-row-key') ||
+                                    node.getAttribute('data-id') ||
+                                    node.querySelector('[data-row-key]')?.getAttribute('data-row-key') ||
+                                    node.querySelector('[data-id]')?.getAttribute('data-id') ||
+                                    '';
+                                const titleEl =
+                                    node.querySelector('[class*="info-title-text"]') ||
+                                    node.querySelector('.video-title') ||
+                                    node.querySelector('[class*="video-title"]') ||
+                                    node.querySelector('[class*="work-title"]') ||
+                                    node.querySelector('[class*="title"]');
+                                const title = titleEl
+                                    ? titleEl.textContent.replace(/编辑作品.*$/, '').trim()
+                                    : '';
+                                const publishTime = normalizeDate(text);
+                                const coverUrl = backgroundUrl(node);
+                                const durationMatch = text.match(/\\b\\d{1,2}:\\d{2}\\b/);
+                                const metricMap = {};
+                                node.querySelectorAll('[class*="metric-item"]').forEach(item => {
+                                    const label = item.querySelector('[class*="metric-label"]')?.textContent?.trim() || '';
+                                    const value = item.querySelector('[class*="metric-value"]')?.textContent?.trim() || '';
+                                    if (label) metricMap[label] = parseCount(value);
+                                });
+                                const source = `${id}|${title}|${publishTime}|${durationMatch ? durationMatch[0] : ''}`;
+                                const videoId = id || `dy_dom_${hashText(source)}`;
                                 return {
-                                    video_id: id,
-                                    title: titleEl ? titleEl.textContent.trim() : '',
-                                    play_count: 0, like_count: 0, comment_count: 0
+                                    video_id: videoId,
+                                    title,
+                                    cover_url: coverUrl,
+                                    publish_time: publishTime,
+                                    duration: durationMatch ? durationMatch[0] : '',
+                                    play_count: metricMap['播放'] || 0,
+                                    like_count: metricMap['点赞'] || 0,
+                                    comment_count: metricMap['评论'] || 0,
+                                    share_count: metricMap['分享'] || 0,
+                                    collect_count: metricMap['收藏'] || 0
                                 };
-                            } ).filter(v => v.title);
+                            }).filter(v => v.video_id && v.title);
                         }
                         """
                     )
 
+                if any(self._is_synthetic_video_id(video.get("video_id")) for video in videos):
+                    print("[Douyin] Synthetic ids found, trying click-to-detail recovery...")
+                    recovered_videos = await self._try_recover_video_ids(
+                        "Douyin",
+                        self._collect_douyin_ids_by_click(page, max_items=min(len(videos), 5)),
+                    )
+                    self._merge_recovered_ids(videos, recovered_videos)
+
                 saved_count = 0
                 for video in videos:
-                    if video.get("video_id"):  # ✅ Changed from title to video_id
+                    if video.get("video_id") and not self._is_synthetic_video_id(video.get("video_id")):
                         self.save_video_data(account_id, "douyin", video)
                         saved_count += 1
 
@@ -1008,45 +1424,72 @@ class VideoDataCollector:
             return {"success": False, "error": "Cookie file not found"}
 
         async with async_playwright() as p:
-            browser = await p.chromium.launch(**self._build_launch_args())
+            launch_args = self._build_launch_args()
+            proxy = self._detect_local_proxy("channels")
+            if proxy:
+                launch_args["proxy"] = proxy
+            browser = await p.chromium.launch(**launch_args)
             context = await browser.new_context(
                 storage_state=cookie_path,
                 user_agent=DEFAULT_UA,
                 viewport={"width": 1366, "height": 768},
             )
             page = await context.new_page()
+            captured_items: List[Dict[str, Any]] = []
+
+            async def capture_post_list(response):
+                if "/post/post_list" not in response.url:
+                    return
+                try:
+                    payload = await response.json()
+                except Exception:
+                    try:
+                        payload = json.loads(await response.text())
+                    except Exception:
+                        return
+                data = payload.get("data") if isinstance(payload, dict) else {}
+                items = data.get("list") if isinstance(data, dict) else []
+                if isinstance(items, list):
+                    captured_items.extend([item for item in items if isinstance(item, dict)])
+
+            page.on("response", lambda response: asyncio.create_task(capture_post_list(response)))
 
             try:
-                await page.goto("https://channels.weixin.qq.com/platform/post/list", timeout=30000)
-                await page.wait_for_load_state("networkidle")
+                await page.goto("https://channels.weixin.qq.com/platform/post/list", timeout=30000, wait_until="commit")
 
                 if "login" in page.url:
                     return {"success": False, "error": "Login expired"}
 
-                await page.wait_for_selector(".video-item, .post-item, [data-feedid], [data-id]", timeout=WAIT_TIMEOUT)
+                deadline = asyncio.get_event_loop().time() + max(WAIT_TIMEOUT / 1000, 20)
+                while not captured_items and asyncio.get_event_loop().time() < deadline:
+                    await page.wait_for_timeout(1000)
 
-                videos = await self._collect_with_scroll(
-                    page,
-                    """
-                    () => {
-                        const items = document.querySelectorAll('.video-item, .post-item');
-                        return Array.from(items).map(item => {
-                            return {
-                                video_id: item.getAttribute('data-feedid') || item.getAttribute('data-id') || '',
-                                title: item.querySelector('.title, .post-title')?.textContent.trim() || '',
-                                cover_url: item.querySelector('img')?.src || '',
-                                play_count: parseInt(item.querySelector('.view-num, [class*="view"]')?.textContent.replace(/[^0-9]/g, '') || '0'),
-                                like_count: parseInt(item.querySelector('.like-num, [class*="like"]')?.textContent.replace(/[^0-9]/g, '') || '0'),
-                                comment_count: parseInt(item.querySelector('.comment-num, [class*="comment"]')?.textContent.replace(/[^0-9]/g, '') || '0'),
-                                share_count: parseInt(item.querySelector('.share-num, [class*="share"]')?.textContent.replace(/[^0-9]/g, '') || '0'),
-                                publish_time: item.querySelector('.publish-time, .time')?.textContent.trim() || ''
-                            };
-                        });
-                    }
-                    """,
-                    max_rounds=40,
-                    wait_ms=1200,
-                )
+                if not captured_items:
+                    return {"success": False, "error": "Timeout waiting for Channels post_list API"}
+
+                videos = []
+                for item in captured_items:
+                    desc = item.get("desc") if isinstance(item.get("desc"), dict) else {}
+                    media_list = desc.get("media") if isinstance(desc.get("media"), list) else []
+                    first_media = media_list[0] if media_list and isinstance(media_list[0], dict) else {}
+                    create_time = item.get("createTime")
+                    publish_time = ""
+                    try:
+                        publish_time = datetime.fromtimestamp(int(create_time)).strftime("%Y-%m-%d %H:%M:%S")
+                    except Exception:
+                        publish_time = ""
+                    videos.append({
+                        "video_id": item.get("objectId") or item.get("exportId") or item.get("objectNonce") or "",
+                        "title": desc.get("description") or desc.get("shortTitle") or "",
+                        "cover_url": first_media.get("coverUrl") or first_media.get("thumbUrl") or "",
+                        "publish_time": publish_time,
+                        "play_count": item.get("readCount") or 0,
+                        "like_count": item.get("likeCount") or 0,
+                        "comment_count": item.get("commentCount") or 0,
+                        "share_count": item.get("forwardCount") or 0,
+                        "collect_count": item.get("favCount") or 0,
+                        "raw": item,
+                    })
 
                 saved_count = 0
                 for video in videos:
@@ -1130,7 +1573,7 @@ class VideoDataCollector:
                     # Try to extract title/stats on the detail page if possible
                     stats = {"video_id": photo_id, "title": "", "cover_url": "", "play_count": 0, "like_count": 0, "comment_count": 0}
                     try:
-                        title_el = await detail_page.locator("h1, .video-title, [class*='title']").first
+                        title_el = detail_page.locator("h1, .video-title, [class*='title']").first
                         if await title_el.count() > 0:
                             stats["title"] = await title_el.inner_text()
                         
@@ -1144,12 +1587,13 @@ class VideoDataCollector:
                             if idx == 0: stats["play_count"] = val
                             elif idx == 1: stats["like_count"] = val
                             elif idx == 2: stats["comment_count"] = val
-                    except: pass
+                    except Exception as exc:
+                        logger.debug(f"[Kuaishou] Failed to scrape detail stats for {photo_id}: {exc}")
                     
                     results.append(stats)
 
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug(f"[Kuaishou] Failed to recover photoId from item {idx}: {exc}")
             finally:
                 if detail_page is not page:
                     try: await detail_page.close()

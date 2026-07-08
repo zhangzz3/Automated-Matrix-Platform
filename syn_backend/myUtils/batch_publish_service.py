@@ -96,6 +96,13 @@ class BatchPublishService:
             # 兼容旧数据：cookie_file/video_path 可能只有文件名（相对路径）
             cookie_file = resolve_cookie_file(cookie_file)
             video_path = resolve_video_file(video_path)
+            account_info = cookie_manager.get_account_by_id(account_id) or {}
+            account_name = (
+                data.get("account_name")
+                or data.get("accountName")
+                or account_info.get("name")
+                or account_id
+            )
 
             # Fail fast with a clear error if file path is still invalid after resolution.
             try:
@@ -116,6 +123,8 @@ class BatchPublishService:
                 category=data.get("category"),
                 category_id=data.get("category_id", 160),
                 description=description or "",
+                account_id=account_id,
+                account_name=account_name,
             )
 
             # 检查结果中是否包含验证码标识
@@ -155,15 +164,23 @@ class BatchPublishService:
                 logger.info(f"[Publish] 发布成功: {account_id} @ platform_{platform}")
                 # 更新账号状态为正常
                 cookie_manager.update_account(account_id, status='valid')
+                evidence = result.get("evidence") or (result.get("data") or {}).get("evidence")
                 return {
                     "success": True,
                     "account_id": account_id,
                     "platform": platform,
                     "video_url": result.get('video_url'),
-                    "published_at": now_beijing_iso()
+                    "published_at": now_beijing_iso(),
+                    "evidence": evidence,
+                    "platform_result": result,
                 }
             else:
-                error = result.get('error', '未知错误') if result else '发布函数返回空'
+                error = (
+                    result.get('error')
+                    or result.get('message')
+                    or result.get('detail')
+                    or json.dumps(result, ensure_ascii=False)
+                ) if result else '发布函数返回空'
                 raise Exception(error)
 
         except CaptchaRequiredException:

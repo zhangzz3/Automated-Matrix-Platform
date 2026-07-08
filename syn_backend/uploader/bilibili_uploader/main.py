@@ -2,7 +2,9 @@ import json
 import pathlib
 import random
 import asyncio
+import socket
 from biliup.plugins.bili_webup import BiliBili, Data
+from biliup.plugins import bili_webup as bili_webup_module
 
 from utils.log import bilibili_logger
 from .cookie_refresher import refresh_bilibili_cookies, to_biliup_cookie_format
@@ -55,6 +57,31 @@ def read_cookie_json_file(filepath: pathlib.Path):
     with open(filepath, 'r', encoding='utf-8') as file:
         content = json.load(file)
         return content
+
+
+def patch_biliup_aiohttp_resolver():
+    """
+    biliup uses aiohttp's default DNS resolver for chunk upload. On this Windows
+    host that resolver can fail with "Could not contact DNS servers" while the
+    system resolver works. Patch only the imported biliup module to use the
+    threaded/system resolver.
+    """
+    if getattr(bili_webup_module, "_synapse_threaded_resolver_patch", False):
+        return
+
+    aiohttp_mod = bili_webup_module.aiohttp
+    original_client_session = aiohttp_mod.ClientSession
+
+    def client_session_with_threaded_resolver(*args, **kwargs):
+        if "connector" not in kwargs or kwargs.get("connector") is None:
+            kwargs["connector"] = aiohttp_mod.TCPConnector(
+                family=socket.AF_INET,
+                resolver=aiohttp_mod.ThreadedResolver(),
+            )
+        return original_client_session(*args, **kwargs)
+
+    aiohttp_mod.ClientSession = client_session_with_threaded_resolver
+    bili_webup_module._synapse_threaded_resolver_patch = True
 
 
 def random_emoji():
@@ -120,6 +147,7 @@ class BilibiliUploader(object):
 
         try:
             with redirect_stdout(devnull), redirect_stderr(devnull):
+                patch_biliup_aiohttp_resolver()
                 with BiliBili(self.data) as bili:
                     # 使用 login_by_cookies 登录
                     cookie_payload = self.cookie_data
@@ -142,6 +170,11 @@ class BilibiliUploader(object):
 
                     # 上传视频
                     video_part = bili.upload_file(str(self.file), lines=self.lines, tasks=self.upload_thread_num)
+                    if not video_part:
+                        raise RuntimeError(
+                            "Bilibili upload_file returned empty result. "
+                            "The upload CDN merge likely failed; check network/CDN logs."
+                        )
                     video_part['title'] = self.title
                     self.data.append(video_part)
 

@@ -50,8 +50,8 @@ const ASSIGNMENT_STRATEGIES: StrategyDefinition[] = [
     title: "账号单次发布",
     description: "每个账号只发布1个视频",
     icon: <Users className="w-5 h-5" />,
-    calculateTasks: (videos, accounts) => Math.min(videos, accounts),
-    preview: (v, a) => `min(${v}, ${a}) = ${Math.min(v, a)}`,
+    calculateTasks: (_videos, accounts) => accounts,
+    preview: (_v, a) => `${a} 个账号 × 1 = ${a}`,
     color: "from-blue-500 to-cyan-500"
   },
   {
@@ -164,7 +164,7 @@ function TaskCountPreview({
       case "all_per_account":
         return videoCount * accountCount
       case "one_per_account":
-        return Math.min(videoCount, accountCount)
+        return accountCount
       case "cross_platform_all":
         return videoCount * accountCount
       case "per_platform_custom":
@@ -209,6 +209,10 @@ export default function AssignmentStrategySelector({
   accountCount
 }: AssignmentStrategySelectorProps) {
   const [advancedOpen, setAdvancedOpen] = useState(false)
+  const selectedStrategy = ASSIGNMENT_STRATEGIES.find(
+    strategy => strategy.key === config.assignmentStrategy
+  ) || ASSIGNMENT_STRATEGIES[0]
+  const selectedTaskCount = selectedStrategy.calculateTasks(videoCount, accountCount)
 
   const updateConfig = (updates: Partial<AssignmentConfig>) => {
     onChange({ ...config, ...updates })
@@ -231,6 +235,32 @@ export default function AssignmentStrategySelector({
           )}
         </Button>
       </div>
+
+      {!advancedOpen && (
+        <div className="rounded-2xl border border-primary/30 bg-primary/10 p-4 flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
+          <div className="flex items-center gap-3">
+            <div className={cn("p-2 rounded-lg bg-gradient-to-r shrink-0", selectedStrategy.color)}>
+              {selectedStrategy.icon}
+            </div>
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="font-medium text-white">{selectedStrategy.title}</span>
+                {selectedStrategy.badge && (
+                  <Badge variant="outline" className="h-4 px-1.5 text-[10px]">
+                    {selectedStrategy.badge}
+                  </Badge>
+                )}
+              </div>
+              <p className="text-xs text-white/60 mt-1">{selectedStrategy.description}</p>
+            </div>
+          </div>
+          <div className="text-left md:text-right">
+            <p className="text-xs text-white/50">本次预计生成</p>
+            <p className="text-2xl font-bold text-primary">{selectedTaskCount} 个任务</p>
+            <p className="text-xs text-white/50">{selectedStrategy.preview(videoCount, accountCount)} 任务</p>
+          </div>
+        </div>
+      )}
 
       {advancedOpen && (
         <div className="rounded-2xl border border-white/10 bg-black p-6 space-y-6 animate-in fade-in slide-in-from-top-2">

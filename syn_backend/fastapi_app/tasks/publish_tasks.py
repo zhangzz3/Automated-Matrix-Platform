@@ -127,6 +127,8 @@ class CallbackTask(Task):
             material_id = task_data.get('file_id', '')
             title = task_data.get('title', '')
             tags = json.dumps(task_data.get('tags', []), ensure_ascii=False) if task_data.get('tags') else None
+            result_json = json.dumps(result, ensure_ascii=False, default=str) if result is not None else None
+            now = now_beijing_iso()
 
             # 保存完整的 task_data（JSON 格式），用于任务重试时完整恢复
             task_data_json = json.dumps(task_data, ensure_ascii=False)
@@ -143,15 +145,18 @@ class CallbackTask(Task):
                     cursor.execute(
                         """
                         UPDATE publish_tasks
-                        SET status = ?, error_message = ?, updated_at = ?, published_at = ?, task_data = ?
+                        SET status = ?, error_message = ?, updated_at = ?, published_at = ?,
+                            completed_at = ?, task_data = ?, result_metrics = ?
                         WHERE celery_task_id = ?
                         """,
                         (
                             status,
                             error_message,
-                            now_beijing_iso(),
-                            now_beijing_iso() if status == "success" else None,
+                            now,
+                            now if status == "success" else None,
+                            now,
                             task_data_json,
+                            result_json,
                             task_id
                         )
                     )
@@ -161,8 +166,9 @@ class CallbackTask(Task):
                         """
                         INSERT INTO publish_tasks (
                             celery_task_id, platform, account_id, material_id, title, tags,
-                            status, error_message, task_data, priority, created_at, updated_at, published_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            status, error_message, task_data, priority, created_at, updated_at,
+                            published_at, completed_at, result_metrics
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             task_id,
@@ -175,9 +181,11 @@ class CallbackTask(Task):
                             error_message,
                             task_data_json,  # 保存完整的 JSON 数据
                             5,  # 默认优先级
-                            now_beijing_iso(),
-                            now_beijing_iso(),
-                            now_beijing_iso() if status == "success" else None
+                            now,
+                            now,
+                            now if status == "success" else None,
+                            now,
+                            result_json,
                         )
                     )
 
@@ -234,7 +242,8 @@ def publish_single_task(self, task_data: Dict[str, Any]) -> Dict[str, Any]:
         with concurrency_controller.acquire(
             platform=platform_name,
             account_id=str(account_id) if account_id else None,
-            task_type="publish"
+            task_type="publish",
+            owner_task_id=task_id
         ):
             _ensure_backend_on_path()
             # 动态导入（避免循环依赖）

@@ -3,6 +3,7 @@
 支持各平台在登录、发布等场景下的短信/图形验证码处理
 """
 import asyncio
+import json
 import logging
 from queue import Queue, Empty
 from typing import Optional, Dict, Any
@@ -16,12 +17,32 @@ class VerificationManager:
     def __init__(self):
         self.otp_events = []  # 待处理的验证码事件列表
         self.input_queues: Dict[str, Queue] = {}  # 账号ID -> 验证码输入队列
+        self.redis_events_key = "synapse:verification:otp_events"
+        self.redis_pending_ids_key = "synapse:verification:pending_ids"
+        self.redis_event_prefix = "synapse:verification:event:"
+        self.redis_code_prefix = "synapse:verification:code:"
+
+    def _redis(self):
+        try:
+            from fastapi_app.cache.redis_client import get_redis
+            return get_redis()
+        except Exception as e:
+            logger.warning(f"[Verification] Redis unavailable, using in-memory fallback: {e}")
+            return None
+
+    def _code_key(self, account_id: str) -> str:
+        return f"{self.redis_code_prefix}{account_id}"
+
+    def _event_key(self, account_id: str) -> str:
+        return f"{self.redis_event_prefix}{account_id}"
 
     def request_verification(self,
                            account_id: str,
                            platform: int,
                            message: str = "请输入验证码",
-                           code_length: int = 6) -> Dict[str, Any]:
+                           code_length: int = 6,
+                           account_name: Optional[str] = None,
+                           task_title: Optional[str] = None) -> Dict[str, Any]:
         """
         发起验证码请求，通知前端弹窗
 
@@ -30,19 +51,45 @@ class VerificationManager:
             platform: 平台代码 (1=小红书, 2=视频号, 3=抖音, 4=快手, 5=B站)
             message: 提示信息
             code_length: 验证码长度
+            account_name: 账号展示名称
+            task_title: 当前发布任务标题
 
         Returns:
             事件对象
         """
+        display_name = account_name or account_id
+        # 清理同账号上一次未消费的验证码，避免新弹窗误读旧验证码。
+        if account_id in self.input_queues:
+            self.input_queues[account_id] = Queue()
+        redis = self._redis()
+        if redis:
+            try:
+                redis.delete(self._code_key(account_id))
+                redis.delete(self._event_key(account_id))
+            except Exception:
+                pass
+
         event = {
             "id": account_id,
             "platform": platform,
-            "account": account_id,
+            "account": display_name,
+            "account_id": account_id,
+            "account_name": display_name,
             "message": message,
             "code_length": code_length,
+            "task_title": task_title,
             "timestamp": datetime.now().isoformat()
         }
-        self.otp_events.append(event)
+        if redis:
+            try:
+                redis.setex(self._event_key(account_id), 3600, json.dumps(event, ensure_ascii=False))
+                redis.sadd(self.redis_pending_ids_key, account_id)
+                redis.expire(self.redis_pending_ids_key, 3600)
+            except Exception as e:
+                logger.warning(f"[Verification] Failed to write Redis event, using memory fallback: {e}")
+                self.otp_events.append(event)
+        else:
+            self.otp_events.append(event)
 
         # 确保该账号有对应的输入队列
         if account_id not in self.input_queues:
@@ -67,6 +114,17 @@ class VerificationManager:
         logger.info(f"[Verification] Waiting for code: {account_id} (timeout={timeout}s)")
 
         for _ in range(timeout):
+            redis = self._redis()
+            if redis:
+                try:
+                    code = redis.get(self._code_key(account_id))
+                    if code:
+                        redis.delete(self._code_key(account_id))
+                        logger.info(f"[Verification] Code received from Redis: {account_id}")
+                        return str(code)
+                except Exception as e:
+                    logger.warning(f"[Verification] Redis code read failed: {e}")
+
             if account_id in self.input_queues:
                 try:
                     code = self.input_queues[account_id].get(block=False)
@@ -90,10 +148,23 @@ class VerificationManager:
         Returns:
             是否成功提交
         """
+        redis = self._redis()
+        if redis:
+            try:
+                redis.setex(self._code_key(account_id), 600, code)
+                redis.delete(self._event_key(account_id))
+                redis.srem(self.redis_pending_ids_key, account_id)
+            except Exception as e:
+                logger.warning(f"[Verification] Redis code submit failed, using memory fallback: {e}")
+
         if account_id not in self.input_queues:
             self.input_queues[account_id] = Queue()
 
         self.input_queues[account_id].put(code)
+        self.otp_events = [
+            event for event in self.otp_events
+            if event.get("id") != account_id and event.get("account_id") != account_id
+        ]
         logger.info(f"[Verification] Code submitted: {account_id}")
         return True
 
@@ -102,17 +173,66 @@ class VerificationManager:
         获取待处理的验证码事件（前端轮询接口调用）
 
         Returns:
-            事件列表（获取后清空）
+            事件列表。验证码未提交前事件会持续保留，避免被其他页面/轮询抢先消费。
         """
-        events = self.otp_events[:]
-        self.otp_events = []
-        return events
+        redis = self._redis()
+        if redis:
+            try:
+                account_ids = list(redis.smembers(self.redis_pending_ids_key) or [])
+                # 兼容旧队列：把旧 rpush 事件迁移成持久事件，不再一次性丢弃。
+                legacy_events = redis.lrange(self.redis_events_key, 0, -1) or []
+                if legacy_events:
+                    redis.delete(self.redis_events_key)
+                    for raw in legacy_events:
+                        try:
+                            event = json.loads(raw)
+                            event_account_id = event.get("account_id") or event.get("id")
+                            if event_account_id:
+                                redis.setex(
+                                    self._event_key(event_account_id),
+                                    3600,
+                                    json.dumps(event, ensure_ascii=False),
+                                )
+                                redis.sadd(self.redis_pending_ids_key, event_account_id)
+                                account_ids.append(event_account_id)
+                        except Exception:
+                            logger.warning(f"[Verification] Invalid legacy Redis event ignored: {raw}")
+
+                events = []
+                seen = set()
+                for account_id in account_ids:
+                    if account_id in seen:
+                        continue
+                    seen.add(account_id)
+                    raw = redis.get(self._event_key(account_id))
+                    if not raw:
+                        redis.srem(self.redis_pending_ids_key, account_id)
+                        continue
+                    try:
+                        events.append(json.loads(raw))
+                    except Exception:
+                        logger.warning(f"[Verification] Invalid Redis event ignored: {raw}")
+                        redis.delete(self._event_key(account_id))
+                        redis.srem(self.redis_pending_ids_key, account_id)
+                return events
+            except Exception as e:
+                logger.warning(f"[Verification] Redis event read failed, using memory fallback: {e}")
+
+        return self.otp_events[:]
 
     def cleanup_queue(self, account_id: str):
         """清理指定账号的验证码队列"""
         if account_id in self.input_queues:
             del self.input_queues[account_id]
             logger.debug(f"[Verification] Queue cleaned: {account_id}")
+        redis = self._redis()
+        if redis:
+            try:
+                redis.delete(self._code_key(account_id))
+                redis.delete(self._event_key(account_id))
+                redis.srem(self.redis_pending_ids_key, account_id)
+            except Exception:
+                pass
 
 
 # 全局单例

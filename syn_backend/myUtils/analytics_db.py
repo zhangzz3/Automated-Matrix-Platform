@@ -114,6 +114,49 @@ def ensure_analytics_schema(db_path: Path):
         conn.commit()
 
 
+def build_platform_video_url(platform: str, video_id: str) -> Optional[str]:
+    """Build a public video URL when the collected id is a real platform id."""
+    platform = (platform or "").strip().lower()
+    video_id = str(video_id or "").strip()
+    if not platform:
+        return None
+
+    platform_manage_urls = {
+        "douyin": "https://creator.douyin.com/creator-micro/content/manage",
+        "kuaishou": "https://cp.kuaishou.com/article/manage/video",
+        "xiaohongshu": "https://creator.xiaohongshu.com/new/note-manager",
+        "channels": "https://channels.weixin.qq.com/platform/post/list",
+    }
+
+    if not video_id:
+        return platform_manage_urls.get(platform)
+
+    # DOM fallback ids are local synthetic keys. Open the creator list instead of
+    # producing a broken public detail URL.
+    if video_id.startswith(("dy_dom_", "ks_dom_", "xhs_dom_", "channels_dom_")):
+        return platform_manage_urls.get(platform)
+
+    if platform == "bilibili":
+        if video_id.upper().startswith("BV"):
+            return f"https://www.bilibili.com/video/{video_id}"
+        if video_id.isdigit():
+            return f"https://www.bilibili.com/video/av{video_id}"
+        return None
+    if platform == "douyin":
+        if video_id.isdigit():
+            return f"https://www.douyin.com/video/{video_id}"
+        return None
+    if platform == "xiaohongshu":
+        return f"https://www.xiaohongshu.com/explore/{video_id}"
+    if platform == "kuaishou":
+        return f"https://cp.kuaishou.com/statistics/work/{video_id}"
+    if platform == "channels":
+        # Channels does not expose a stable public web detail URL for every creator item.
+        # Open the creator post list instead of returning a fake broken detail URL.
+        return "https://channels.weixin.qq.com/platform/post/list"
+    return None
+
+
 def _build_filter_clause(
     start_date: Optional[str] = None,
     end_date: Optional[str] = None,
@@ -240,7 +283,16 @@ def get_analytics_videos(
             LIMIT ?
         """, params + [limit])
         
-        return [dict(row) for row in cursor.fetchall()]
+        videos = []
+        for row in cursor.fetchall():
+            item = dict(row)
+            if not item.get("videoUrl"):
+                item["videoUrl"] = build_platform_video_url(
+                    item.get("platform") or "",
+                    item.get("videoId") or "",
+                )
+            videos.append(item)
+        return videos
 
 
 def get_chart_data(
@@ -300,7 +352,7 @@ def insert_video_analytics(db_path: Path, data: Dict) -> int:
             data.get('account_id'),
             data['platform'],
             data.get('video_id'),
-            data.get('video_url'),
+            data.get('video_url') or build_platform_video_url(data.get('platform'), data.get('video_id')),
             data.get('title'),
             data.get('thumbnail'),
             data.get('publish_date'),
@@ -369,6 +421,7 @@ def upsert_video_analytics_by_key(db_path: Path, *, platform: str, video_id: str
         row = cursor.fetchone()
 
         raw_json = json.dumps(data.get("raw_data", {}))
+        video_url = data.get("video_url") or build_platform_video_url(platform, video_id)
 
         if row:
             row_id = int(row["id"])
@@ -396,7 +449,7 @@ def upsert_video_analytics_by_key(db_path: Path, *, platform: str, video_id: str
                 (
                     data.get("task_id"),
                     data.get("account_id"),
-                    data.get("video_url"),
+                    video_url,
                     data.get("title"),
                     data.get("thumbnail"),
                     data.get("publish_date"),
@@ -427,7 +480,7 @@ def upsert_video_analytics_by_key(db_path: Path, *, platform: str, video_id: str
                 data.get("account_id"),
                 platform,
                 video_id,
-                data.get("video_url"),
+                video_url,
                 data.get("title"),
                 data.get("thumbnail"),
                 data.get("publish_date"),

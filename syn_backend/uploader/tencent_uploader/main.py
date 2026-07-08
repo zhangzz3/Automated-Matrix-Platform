@@ -9,6 +9,7 @@ from datetime import datetime
 from utils.playwright_provider import Playwright, async_playwright
 import os
 import asyncio
+import socket
 from pathlib import Path
 
 from config.conf import LOCAL_CHROME_PATH
@@ -17,6 +18,76 @@ from myUtils.browser_context import build_context_options, build_browser_args, b
 from myUtils.close_guide import try_close_guide
 from utils.files_times import get_absolute_path
 from utils.log import tencent_logger
+
+
+def build_channels_browser_args(proxy=None):
+    browser_args = build_browser_args()
+    if proxy:
+        browser_args["proxy"] = proxy
+        return browser_args
+
+    try:
+        with socket.create_connection(("127.0.0.1", 7890), timeout=0.5):
+            browser_args["args"] = [
+                arg for arg in browser_args.get("args", [])
+                if not arg.startswith("--no-proxy") and not arg.startswith("--proxy-bypass")
+            ]
+            browser_args["proxy"] = {"server": "http://127.0.0.1:7890"}
+            tencent_logger.info("[+] 视频号浏览器启用本地代理: http://127.0.0.1:7890")
+    except OSError:
+        pass
+    return browser_args
+
+
+async def ensure_channels_post_create(page):
+    """Open the current video publish page even when Channels redirects to home."""
+    try:
+        if await page.locator("input[type='file']").count() > 0:
+            return
+        publish_entries = [
+            page.locator('button:has-text("发表视频")'),
+            page.get_by_text("发表视频"),
+        ]
+        for publish_entry in publish_entries:
+            try:
+                if await publish_entry.count() > 0:
+                    tencent_logger.info("[+] 检测到视频号首页，点击发表视频进入发布页")
+                    await publish_entry.first.click(timeout=10000)
+                    await page.wait_for_url("**/platform/post/create**", timeout=15000)
+                    await page.wait_for_timeout(1000)
+                    return
+            except Exception as e:
+                tencent_logger.debug(f"[+] 发表视频入口定位失败: {e}")
+        if "channels.weixin.qq.com/platform" in page.url and await page.locator("input[type='file']").count() == 0:
+            viewport = page.viewport_size or {"width": 1280, "height": 720}
+            tencent_logger.info("[+] 文本定位未命中，使用坐标兜底点击发表视频")
+            await page.mouse.click(max(0, viewport["width"] - 60), int(viewport["height"] * 0.70))
+            await page.wait_for_url("**/platform/post/create**", timeout=15000)
+            await page.wait_for_timeout(1000)
+    except Exception as e:
+        tencent_logger.warning(f"[+] 尝试进入视频号发布页失败，继续兜底检测: {e}")
+
+
+async def open_channels_publish_page(context, attempts: int = 5):
+    last_error = None
+    for attempt in range(1, attempts + 1):
+        page = await context.new_page()
+        page.set_default_timeout(20000)
+        page.set_default_navigation_timeout(30000)
+        try:
+            await page.goto("https://channels.weixin.qq.com/platform", timeout=30000, wait_until="commit")
+            await page.wait_for_timeout(8000)
+            await ensure_channels_post_create(page)
+            return page
+        except Exception as e:
+            last_error = e
+            tencent_logger.warning(f"[+] 打开视频号发布页失败({attempt}/{attempts}): {e}")
+            try:
+                await page.close()
+            except Exception:
+                pass
+            await asyncio.sleep(1)
+    raise last_error
 
 
 def format_str_for_short_title(origin_title: str) -> str:
@@ -41,23 +112,17 @@ def format_str_for_short_title(origin_title: str) -> str:
 
 async def cookie_auth(account_file):
     async with async_playwright() as playwright:
-        # 🦊 使用 Firefox 替代 Chromium（更快、更稳定）
-        firefox_args = build_firefox_args()
-        firefox_args['headless'] = HEADLESS_FLAG
-        # Do not pass empty executable_path, otherwise Playwright may try to spawn '.' (ENOENT)
-        if not firefox_args.get("executable_path"):
-            firefox_args.pop("executable_path", None)
-        browser = await playwright.firefox.launch(**firefox_args)
+        browser_args = build_channels_browser_args()
+        browser_args['headless'] = HEADLESS_FLAG
+        if not browser_args.get("executable_path"):
+            browser_args.pop("executable_path", None)
+        browser = await playwright.chromium.launch(**browser_args)
         context = await browser.new_context(**build_context_options(storage_state=account_file))
-        context = await set_init_script(context)
-        # 创建一个新的页面
-        page = await context.new_page()
+        # Channels closes the connection when stealth.min.js is injected in Chromium.
 
         try:
             # 访问指定的 URL
-            page.set_default_timeout(20000)
-            page.set_default_navigation_timeout(30000)
-            await page.goto("https://channels.weixin.qq.com/platform/post/create", timeout=30000, wait_until="domcontentloaded")
+            page = await open_channels_publish_page(context)
             
             # 2025 Fix: 使用与 upload() 中一致的逻辑
             # 优先看是否有上传入口（attached 即可）
@@ -92,7 +157,9 @@ async def cookie_auth(account_file):
 
             # 如果检测到 "登录" 文本，但也可能在首页顶部，所以我们要更谨慎
             # 只有在没有发现任何发布页元素的情况下，看到这类文本才认为失效
-            if await page.locator('button:has-text("登录"), text=请先登录').count() > 0:
+            login_button_count = await page.locator('button:has-text("登录")').count()
+            login_required_count = await page.get_by_text("请先登录").count()
+            if login_button_count > 0 or login_required_count > 0:
                  tencent_logger.warning("[+] 检测到登录引导文本且无发布元素，cookie可能失效")
                  await context.close()
                  await browser.close()
@@ -113,17 +180,16 @@ async def cookie_auth(account_file):
 
 async def get_tencent_cookie(account_file):
     async with async_playwright() as playwright:
-        browser_args = build_firefox_args()  # 使用 Firefox 配置
+        browser_args = build_channels_browser_args()
         browser_args['headless'] = HEADLESS_FLAG
         # Make sure to run headed.
         if not browser_args.get("executable_path"):
             browser_args.pop("executable_path", None)
-        # 🦊 使用 Firefox 替代 Chromium（更快、更稳定）
-        browser = await playwright.firefox.launch(**browser_args)
+        browser = await playwright.chromium.launch(**browser_args)
         # Setup context however you like.
         context = await browser.new_context(**build_context_options())  # Pass any options
         # Pause the page, and start recording manually.
-        context = await set_init_script(context)
+        # Channels closes the connection when stealth.min.js is injected in Chromium.
         page = await context.new_page()
         await page.goto("https://channels.weixin.qq.com")
         await page.pause()
@@ -203,7 +269,7 @@ class TencentVideo(object):
             pass
         # 视频号必须使用 Chrome for Testing（支持 H.265）
         # Playwright Chromium 不支持 H.265 会导致"浏览器不支持此视频格式"错误
-        browser_args = build_browser_args()
+        browser_args = build_channels_browser_args(self.proxy)
         browser_args['headless'] = HEADLESS_FLAG
 
         # Inject Proxy if available
@@ -268,31 +334,21 @@ class TencentVideo(object):
                             tencent_logger.info(f"[+] 自动找到 Chrome for Testing")
                         break
 
-        # 🦊 视频号改用 Firefox（比 Chrome for Testing 更快）
-        # Firefox 也支持 H.265 视频编解码
-        tencent_logger.info(f"[+] ✅ 使用 Firefox 浏览器（更快、更稳定）")
+        tencent_logger.info("[+] 使用 Chromium/Chrome 浏览器（视频号兼容模式）")
 
-        # 使用 Firefox 专用配置（会自动读取 LOCAL_FIREFOX_PATH）
-        firefox_args = build_firefox_args()
-        firefox_args['headless'] = browser_args.get('headless', False)
-        # 如果没有配置 executable_path，移除该字段让 Playwright 使用默认 Firefox
-        if not firefox_args.get('executable_path'):
-            firefox_args.pop('executable_path', None)
+        if not browser_args.get('executable_path'):
+            browser_args.pop('executable_path', None)
 
-        browser = await playwright.firefox.launch(**firefox_args)
+        browser = await playwright.chromium.launch(**browser_args)
         # 创建一个浏览器上下文，使用指定的 cookie 文件
         context = await browser.new_context(**build_context_options(storage_state=f"{self.account_file}"))
-        context = await set_init_script(context)
+        # Channels closes the connection when stealth.min.js is injected in Chromium.
 
-        # 创建一个新的页面
-        page = await context.new_page()
         # 访问指定的 URL
         tencent_logger.info(f'[+]正在访问发布页面...')
+        page = await open_channels_publish_page(context)
         page.set_default_timeout(10000)
         page.set_default_navigation_timeout(10000)
-        
-        # 优化1: 只要 commit 了就开始检查元素，不一定要等 domcontentloaded
-        await page.goto("https://channels.weixin.qq.com/platform/post/create", wait_until="commit")
 
         # 等待页面加载
         try:

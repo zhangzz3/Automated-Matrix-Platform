@@ -1,0 +1,77 @@
+$ErrorActionPreference = "Stop"
+
+$root = Split-Path -Parent $PSScriptRoot
+$backend = Join-Path $root "syn_backend"
+$frontend = Join-Path $root "syn_frontend_react"
+$desktop = Join-Path $root "desktop-electron"
+$python = Join-Path $root "synenv\Scripts\python.exe"
+$redis = Join-Path $backend "Redis\redis-server.exe"
+$logs = Join-Path $root "logs\startup"
+New-Item -ItemType Directory -Force -Path $logs | Out-Null
+
+function Test-ListeningPort([int]$Port) {
+  return [bool](Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue)
+}
+
+$env:PYTHONUTF8 = "1"
+$env:PYTHONIOENCODING = "utf-8"
+$env:SYNAPSE_APP_ROOT = $root
+$env:PLAYWRIGHT_BROWSERS_PATH = Join-Path $root "browsers"
+$env:PLAYWRIGHT_AUTO_INSTALL = "0"
+$env:BACKEND_PORT = "7000"
+$env:SYN_BACKEND_PORT = "7000"
+$env:SYN_BACKEND_URL = "http://127.0.0.1:7000"
+$env:NEXT_PUBLIC_API_BASE_URL = "http://127.0.0.1:7000"
+$env:PYTHONPATH = "$backend;$env:PYTHONPATH"
+
+if (-not (Test-ListeningPort 6379)) {
+  Start-Process -FilePath $redis -ArgumentList @("--port", "6379") -WorkingDirectory $backend -WindowStyle Hidden -RedirectStandardOutput (Join-Path $logs "redis.out.log") -RedirectStandardError (Join-Path $logs "redis.err.log")
+}
+
+Start-Sleep -Seconds 1
+
+if (-not (Test-ListeningPort 7000)) {
+  $env:PORT = "7000"
+  Start-Process -FilePath $python -ArgumentList @("-m", "uvicorn", "fastapi_app.main:app", "--host", "0.0.0.0", "--port", "7000", "--log-level", "info") -WorkingDirectory $backend -WindowStyle Hidden -RedirectStandardOutput (Join-Path $logs "backend.out.log") -RedirectStandardError (Join-Path $logs "backend.err.log")
+}
+
+if (-not (Test-ListeningPort 7001)) {
+  Start-Process -FilePath $python -ArgumentList @("playwright_worker\worker.py") -WorkingDirectory $backend -WindowStyle Hidden -RedirectStandardOutput (Join-Path $logs "playwright_worker.out.log") -RedirectStandardError (Join-Path $logs "playwright_worker.err.log")
+}
+
+$celeryRunning = Get-CimInstance Win32_Process | Where-Object {
+  $_.Name -eq "python.exe" -and
+  $_.CommandLine -like "*D:\SynapseAutomation*" -and
+  $_.CommandLine -like "*celery*"
+}
+if (-not $celeryRunning) {
+  Start-Process -FilePath $python -ArgumentList @("-m", "celery", "-A", "fastapi_app.tasks.celery_app", "worker", "--loglevel=info", "--pool=threads", "--concurrency=100") -WorkingDirectory $backend -WindowStyle Hidden -RedirectStandardOutput (Join-Path $logs "celery.out.log") -RedirectStandardError (Join-Path $logs "celery.err.log")
+}
+
+if (-not (Test-ListeningPort 3000)) {
+  $env:PORT = "3000"
+  Start-Process -FilePath "npm.cmd" -ArgumentList @("run", "dev") -WorkingDirectory $frontend -WindowStyle Hidden -RedirectStandardOutput (Join-Path $logs "frontend.out.log") -RedirectStandardError (Join-Path $logs "frontend.err.log")
+}
+
+for ($i = 0; $i -lt 45; $i++) {
+  if ((Test-ListeningPort 3000) -and (Test-ListeningPort 7000)) {
+    break
+  }
+  Start-Sleep -Seconds 1
+}
+
+$env:SYNAPSE_USE_EXTERNAL_STACK = "1"
+$env:SYNAPSE_START_SERVICES = "0"
+$env:SYNAPSE_START_FRONTEND = "0"
+$env:NEXT_PUBLIC_SYN_BACKEND_URL = "http://127.0.0.1:7000"
+$env:NEXT_PUBLIC_BACKEND_URL = "http://127.0.0.1:7000"
+
+$electronRunning = Get-CimInstance Win32_Process | Where-Object {
+  $_.Name -eq "electron.exe" -and $_.CommandLine -like "*desktop-electron*"
+}
+
+if ($electronRunning) {
+  Start-Process -FilePath (Join-Path $desktop "node_modules\electron\dist\electron.exe") -ArgumentList "." -WorkingDirectory $desktop
+} else {
+  Start-Process -FilePath "npm.cmd" -ArgumentList @("run", "start") -WorkingDirectory $desktop -WindowStyle Hidden -RedirectStandardOutput (Join-Path $logs "desktop-electron.out.log") -RedirectStandardError (Join-Path $logs "desktop-electron.err.log")
+}

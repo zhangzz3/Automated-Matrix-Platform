@@ -94,7 +94,7 @@ export function HermesEmbeddedHost({ active }: { active: boolean }) {
         const response = await fetch(`${baseUrl}/api/v1/agent/config/hermes/dashboard/start`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({}),
+          body: JSON.stringify({ backend: "webui" }),
           cache: "no-store",
         })
         const payload = await response.json().catch(() => ({}))

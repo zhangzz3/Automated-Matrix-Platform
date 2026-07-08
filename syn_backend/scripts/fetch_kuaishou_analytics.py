@@ -142,7 +142,7 @@ def fetch_kuaishou_video_detail(driver: webdriver.Chrome, video_id: str) -> Opti
     """
     try:
         # Navigate to video detail page
-        detail_url = f"https://cp.kuaishou.com/article/manage/video/detail?photoId={video_id}"
+        detail_url = f"https://cp.kuaishou.com/statistics/work/{video_id}"
         driver.get(detail_url)
         
         wait = WebDriverWait(driver, 10)

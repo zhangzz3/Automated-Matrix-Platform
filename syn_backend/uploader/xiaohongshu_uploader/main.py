@@ -4,6 +4,7 @@ from datetime import datetime
 from utils.playwright_provider import Playwright, async_playwright, Page
 import os
 import asyncio
+import socket
 
 from config.conf import LOCAL_CHROME_PATH
 from utils.base_social_media import set_init_script, HEADLESS_FLAG
@@ -103,11 +104,252 @@ async def dismiss_xhs_tour(page, max_attempts: int = 6):
             break
 
 
+XHS_PUBLISH_URLS = [
+    "https://creator.xiaohongshu.com/publish/publish?from=homepage&target=video",
+    "https://creator.xiaohongshu.com/creator-micro/content/upload",
+]
+
+XHS_UPLOAD_INPUT_SELECTORS = [
+    "div[class^='upload-content'] input[class='upload-input']",
+    "input.upload-input",
+    "input[type='file']",
+]
+
+XHS_UPLOAD_READY_SELECTORS = [
+    'button:has-text("重新上传")',
+    'div:has-text("上传成功")',
+    'input[placeholder*="填写标题"]',
+    'input[placeholder*="请输入标题"]',
+    ".title-container input",
+    ".ql-editor",
+    "div[contenteditable='true']",
+]
+
+XHS_UPLOAD_ERROR_TEXTS = [
+    "上传失败",
+    "上传出错",
+    "视频处理失败",
+    "文件格式不支持",
+]
+
+XHS_PUBLISH_SUCCESS_TEXTS = [
+    "发布成功",
+    "提交成功",
+    "已发布",
+    "审核中",
+]
+
+XHS_PUBLISH_ERROR_TEXTS = [
+    "发布失败",
+    "上传失败",
+    "验证码",
+    "滑块",
+    "风险验证",
+    "请稍后再试",
+]
+
+XHS_LOCAL_PROXY_CANDIDATES = [
+    ("127.0.0.1", 7890),
+    ("127.0.0.1", 7897),
+    ("127.0.0.1", 10808),
+    ("127.0.0.1", 10809),
+]
+
+
+def _normalize_proxy(proxy):
+    if not proxy:
+        return None
+    if isinstance(proxy, dict):
+        return proxy if proxy.get("server") else None
+    proxy_text = str(proxy).strip()
+    if not proxy_text:
+        return None
+    if "://" not in proxy_text:
+        proxy_text = f"http://{proxy_text}"
+    return {"server": proxy_text}
+
+
+def detect_xhs_proxy():
+    """小红书创作者中心在部分网络下直连会断开，优先复用本机代理。"""
+    for env_name in ("XHS_PROXY_SERVER", "HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY"):
+        proxy = _normalize_proxy(os.getenv(env_name))
+        if proxy:
+            return proxy
+
+    for host, port in XHS_LOCAL_PROXY_CANDIDATES:
+        try:
+            with socket.create_connection((host, port), timeout=0.3):
+                return {"server": f"http://{host}:{port}"}
+        except OSError:
+            continue
+    return None
+
+
+async def open_xhs_publish_page(page):
+    """打开小红书发布页；新版入口连接被关闭时回退到旧上传入口。"""
+    last_error = None
+    try:
+        xiaohongshu_logger.info("[-] 正在进入小红书创作服务平台首页...")
+        await page.goto("https://creator.xiaohongshu.com/", wait_until="domcontentloaded", timeout=30000)
+        await page.wait_for_timeout(1500)
+        await dismiss_xhs_tour(page)
+    except Exception as exc:
+        xiaohongshu_logger.warning(f"[!] 小红书首页预热失败，将继续尝试发布页: {exc}")
+
+    for url in XHS_PUBLISH_URLS:
+        try:
+            xiaohongshu_logger.info(f"[-] 正在打开小红书发布页: {url}")
+            await page.goto(url, wait_until="domcontentloaded", timeout=60000)
+            try:
+                await page.wait_for_load_state("networkidle", timeout=8000)
+            except Exception:
+                pass
+            await dismiss_xhs_tour(page)
+            await page.wait_for_selector(
+                ",".join(XHS_UPLOAD_INPUT_SELECTORS),
+                state="attached",
+                timeout=15000,
+            )
+            xiaohongshu_logger.info(f"[+] 小红书发布页已就绪: {url}")
+            return url
+        except Exception as exc:
+            last_error = exc
+            xiaohongshu_logger.warning(f"[!] 小红书发布页打开失败，尝试下一个入口: {url}，原因: {exc}")
+            await page.wait_for_timeout(1500)
+
+    raise last_error
+
+
+async def set_xhs_video_file(page, file_path: str):
+    """兼容小红书新旧发布页的视频上传 input。"""
+    last_error = None
+    for selector in XHS_UPLOAD_INPUT_SELECTORS:
+        try:
+            upload_input = page.locator(selector).first
+            await upload_input.wait_for(state="attached", timeout=10000)
+            await upload_input.set_input_files(file_path)
+            xiaohongshu_logger.info(f"[+] 已选择视频文件，选择器: {selector}")
+            return selector
+        except Exception as exc:
+            last_error = exc
+            xiaohongshu_logger.debug(f"[-] 视频上传选择器不可用 {selector}: {exc}")
+
+    raise last_error
+
+
+async def dump_xhs_debug(page, prefix: str):
+    """保存小红书发布页现场，方便定位平台页面变化。"""
+    os.makedirs("logs", exist_ok=True)
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    base = os.path.join("logs", f"{prefix}_{timestamp}")
+    try:
+        await page.screenshot(path=f"{base}.png", full_page=True)
+    except Exception as exc:
+        xiaohongshu_logger.warning(f"[!] 保存小红书截图失败: {exc}")
+    try:
+        with open(f"{base}.html", "w", encoding="utf-8") as f:
+            f.write(await page.content())
+    except Exception as exc:
+        xiaohongshu_logger.warning(f"[!] 保存小红书页面 HTML 失败: {exc}")
+
+
+async def get_xhs_body_text(page) -> str:
+    try:
+        return await page.locator("body").inner_text(timeout=2000)
+    except Exception:
+        return ""
+
+
+async def wait_xhs_upload_ready(page, timeout_ms: int = 180000):
+    """等待视频选择后进入可编辑/可发布状态，避免旧 DOM 判断导致无限运行中。"""
+    deadline = asyncio.get_event_loop().time() + timeout_ms / 1000
+    last_log_at = 0
+
+    while asyncio.get_event_loop().time() < deadline:
+        body_text = await get_xhs_body_text(page)
+        if any(text in body_text for text in XHS_UPLOAD_ERROR_TEXTS):
+            await dump_xhs_debug(page, "xhs_upload_error")
+            raise RuntimeError("小红书视频上传失败")
+
+        for selector in XHS_UPLOAD_READY_SELECTORS:
+            try:
+                locator = page.locator(selector).first
+                if await locator.count() > 0 and await locator.is_visible():
+                    xiaohongshu_logger.info(f"[+] 小红书上传阶段已进入可编辑状态: {selector}")
+                    return
+            except Exception:
+                continue
+
+        now = asyncio.get_event_loop().time()
+        if now - last_log_at >= 10:
+            xiaohongshu_logger.info("[-] 小红书视频上传处理中，继续等待...")
+            last_log_at = now
+        await page.wait_for_timeout(1500)
+
+    await dump_xhs_debug(page, "xhs_upload_timeout")
+    raise TimeoutError("小红书视频上传等待超时")
+
+
+async def wait_xhs_publish_button(page, selectors, timeout_ms: int = 180000):
+    deadline = asyncio.get_event_loop().time() + timeout_ms / 1000
+    last_log_at = 0
+
+    while asyncio.get_event_loop().time() < deadline:
+        body_text = await get_xhs_body_text(page)
+        if any(text in body_text for text in XHS_PUBLISH_ERROR_TEXTS):
+            await dump_xhs_debug(page, "xhs_before_publish_error")
+            raise RuntimeError("小红书发布前检测到平台错误或验证提示")
+
+        for selector in selectors:
+            try:
+                locator = page.locator(selector).first
+                if await locator.count() > 0 and await locator.is_visible() and not await locator.is_disabled():
+                    return selector, locator
+            except Exception:
+                continue
+
+        now = asyncio.get_event_loop().time()
+        if now - last_log_at >= 10:
+            xiaohongshu_logger.info("[-] 小红书发布按钮暂不可用，继续等待上传/表单校验完成...")
+            last_log_at = now
+        await page.wait_for_timeout(1500)
+
+    await dump_xhs_debug(page, "xhs_publish_button_timeout")
+    raise TimeoutError("小红书发布按钮等待超时")
+
+
+async def wait_xhs_publish_result(page, timeout_ms: int = 180000):
+    deadline = asyncio.get_event_loop().time() + timeout_ms / 1000
+    last_log_at = 0
+
+    while asyncio.get_event_loop().time() < deadline:
+        current_url = page.url
+        if "/publish/success" in current_url:
+            xiaohongshu_logger.success("  [-]视频发布成功")
+            return
+
+        body_text = await get_xhs_body_text(page)
+        if any(text in body_text for text in XHS_PUBLISH_SUCCESS_TEXTS):
+            xiaohongshu_logger.success("  [-]视频发布成功")
+            return
+        if any(text in body_text for text in XHS_PUBLISH_ERROR_TEXTS):
+            await dump_xhs_debug(page, "xhs_publish_result_error")
+            raise RuntimeError("小红书发布失败或触发平台验证")
+
+        now = asyncio.get_event_loop().time()
+        if now - last_log_at >= 10:
+            xiaohongshu_logger.info("  [-] 等待发布完成中...")
+            last_log_at = now
+        await page.wait_for_timeout(1500)
+
+    await dump_xhs_debug(page, "xhs_publish_result_timeout")
+    raise TimeoutError("小红书发布结果等待超时")
+
+
 async def cookie_auth(account_file):
     async with async_playwright() as playwright:
         browser = await playwright.chromium.launch(headless=HEADLESS_FLAG)
         context = await browser.new_context(**build_context_options(storage_state=account_file))
-        context = await set_init_script(context)
         # 创建一个新的页面
         page = await context.new_page()
         # 访问指定的 URL
@@ -211,9 +453,10 @@ class XiaoHongShuVideo(object):
         if self.local_executable_path:
             launch_kwargs["executable_path"] = self.local_executable_path
         
-        if self.proxy:
-            launch_kwargs["proxy"] = self.proxy
-            xiaohongshu_logger.info(f"Using Proxy: {self.proxy.get('server')}")
+        proxy_config = _normalize_proxy(self.proxy) or detect_xhs_proxy()
+        if proxy_config:
+            launch_kwargs["proxy"] = proxy_config
+            xiaohongshu_logger.info(f"Using Proxy: {proxy_config.get('server')}")
 
         browser = await playwright.chromium.launch(**launch_kwargs)
         # 创建一个浏览器上下文，使用指定的 cookie 文件
@@ -223,48 +466,14 @@ class XiaoHongShuVideo(object):
                 storage_state=f"{self.account_file}"
             )
         )
-        context = await set_init_script(context)
 
         # 创建一个新的页面
         page = await context.new_page()
-        # 访问指定的 URL
-        await page.goto("https://creator.xiaohongshu.com/publish/publish?from=homepage&target=video")
+        await open_xhs_publish_page(page)
         await dismiss_xhs_tour(page)
         xiaohongshu_logger.info(f'[+]正在上传-------{self.title}.mp4')
-        # 等待页面跳转到指定的 URL，没进入，则自动等待到超时
-        xiaohongshu_logger.info(f'[-] 正在打开主页...')
-        await page.wait_for_url("https://creator.xiaohongshu.com/publish/publish?from=homepage&target=video")
-        # 点击 "上传视频" 按钮
-        await page.locator("div[class^='upload-content'] input[class='upload-input']").set_input_files(self.file_path)
-
-        # 等待页面跳转到指定的 URL 2025.01.08修改在原有基础上兼容两种页面
-        while True:
-            try:
-                # 等待upload-input元素出现
-                upload_input = await page.wait_for_selector('input.upload-input', timeout=3000)
-                # 获取下一个兄弟元素
-                preview_new = await upload_input.query_selector(
-                    'xpath=following-sibling::div[contains(@class, "preview-new")]')
-                if preview_new:
-                    # 在preview-new元素中查找包含"上传成功"的stage元素
-                    stage_elements = await preview_new.query_selector_all('div.stage')
-                    upload_success = False
-                    for stage in stage_elements:
-                        text_content = await page.evaluate('(element) => element.textContent', stage)
-                        if '上传成功' in text_content:
-                            upload_success = True
-                            break
-                    if upload_success:
-                        xiaohongshu_logger.info("[+] 检测到上传成功标识!")
-                        break  # 成功检测到上传成功后跳出循环
-                    else:
-                        print("  [-] 未找到上传成功标识，继续等待...")
-                else:
-                    print("  [-] 未找到预览元素，继续等待...")
-                    await asyncio.sleep(1)
-            except Exception as e:
-                print(f"  [-] 检测过程出错: {str(e)}，重新尝试...")
-                await asyncio.sleep(0.5)  # 等待0.5秒后重新尝试
+        await set_xhs_video_file(page, self.file_path)
+        await wait_xhs_upload_ready(page)
 
         # 填充标题和话题
         # 检查是否存在包含输入框的元素
@@ -428,40 +637,18 @@ class XiaoHongShuVideo(object):
                 '.footer-btn button:has-text("发布")',
             ]
 
-        for selector in publish_button_selectors:
-            try:
-                publish_btn = page.locator(selector).first
-                if await publish_btn.count() > 0 and await publish_btn.is_visible():
-                    # 检查按钮是否可点击（未被禁用）
-                    is_disabled = await publish_btn.is_disabled()
-                    if not is_disabled:
-                        xiaohongshu_logger.info(f'  [+] 找到发布按钮，选择器: {selector}')
-                        await publish_btn.click()
-                        publish_clicked = True
-                        xiaohongshu_logger.info('  [+] 已点击发布按钮')
-                        break
-                    else:
-                        xiaohongshu_logger.debug(f'  [-] 按钮存在但被禁用: {selector}')
-            except Exception as e:
-                xiaohongshu_logger.debug(f'  [-] 发布按钮选择器 {selector} 失败: {str(e)}')
-                continue
+        selector, publish_btn = await wait_xhs_publish_button(page, publish_button_selectors)
+        xiaohongshu_logger.info(f'  [+] 找到发布按钮，选择器: {selector}')
+        await publish_btn.click()
+        publish_clicked = True
+        xiaohongshu_logger.info('  [+] 已点击发布按钮')
 
         if not publish_clicked:
-            xiaohongshu_logger.error('  [-] 所有发布按钮选择器失败，尝试截图保存当前页面状态')
-            await page.screenshot(path='logs/xhs_publish_fail.png', full_page=True)
+            xiaohongshu_logger.error('  [-] 所有发布按钮选择器失败，保存当前页面状态')
+            await dump_xhs_debug(page, "xhs_publish_fail")
+            raise RuntimeError("小红书发布按钮不可点击")
 
-        # 等待发布成功跳转
-        while True:
-            try:
-                await page.wait_for_url(
-                    "https://creator.xiaohongshu.com/publish/success?**",
-                    timeout=3000
-                )  # 如果自动跳转到作品页面，则代表发布成功
-                xiaohongshu_logger.success("  [-]视频发布成功")
-                break
-            except:
-                xiaohongshu_logger.info("  [-] 等待发布完成中...")
-                await asyncio.sleep(0.5)
+        await wait_xhs_publish_result(page)
 
         await context.storage_state(path=self.account_file)  # 保存cookie
         xiaohongshu_logger.success('  [-]cookie更新完毕！')

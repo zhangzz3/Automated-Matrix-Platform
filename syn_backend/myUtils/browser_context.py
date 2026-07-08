@@ -14,6 +14,13 @@ DEFAULT_CONTEXT_OPTS: Dict[str, Any] = {
 }
 
 
+def _safe_print(message: str) -> None:
+    try:
+        print(message)
+    except UnicodeEncodeError:
+        print(message.encode("gbk", errors="ignore").decode("gbk", errors="ignore"))
+
+
 def build_context_options(**overrides: Any) -> Dict[str, Any]:
     """返回带默认权限/时区的 context 配置，可用 storage_state 等覆盖。"""
     opts = DEFAULT_CONTEXT_OPTS.copy()
@@ -63,13 +70,13 @@ def build_browser_args() -> Dict[str, Any]:
 
             if chrome_path.is_file():
                 args["executable_path"] = str(chrome_path.resolve())
-                print(f"✅ 已加载Chrome")
+                _safe_print("[OK] 已加载Chrome")
             else:
-                print(f"⚠️ LOCAL_CHROME_PATH 路径无效: {LOCAL_CHROME_PATH}")
+                _safe_print(f"[WARN] LOCAL_CHROME_PATH 路径无效: {LOCAL_CHROME_PATH}")
         else:
-            print("ℹ️ LOCAL_CHROME_PATH 未配置，将使用 Playwright 默认的 Chromium")
+            _safe_print("[INFO] LOCAL_CHROME_PATH 未配置，将使用 Playwright 默认的 Chromium")
     except Exception as e:
-        print(f"⚠️ 加载 LOCAL_CHROME_PATH 配置失败: {e}")
+        _safe_print(f"[WARN] 加载 LOCAL_CHROME_PATH 配置失败: {e}")
 
     return args
 
@@ -82,6 +89,16 @@ def build_firefox_args() -> Dict[str, Any]:
         "headless": False,
         "args": [],
     }
+
+    def _find_bundled_firefox() -> Optional[Path]:
+        try:
+            from config.conf import APP_ROOT
+            matches = sorted((APP_ROOT / "browsers").glob("firefox-*/firefox/firefox.exe"))
+            if matches:
+                return matches[-1].resolve()
+        except Exception:
+            return None
+        return None
 
     # 自动配置 Firefox 路径（支持相对路径）
     # 优先使用环境变量 LOCAL_FIREFOX_PATH
@@ -107,14 +124,29 @@ def build_firefox_args() -> Dict[str, Any]:
 
             if firefox_path.is_file():
                 args["executable_path"] = str(firefox_path.resolve())
-                print(f"✅ 使用 Firefox 浏览器（项目根目录相对路径）")
+                _safe_print("[OK] 使用 Firefox 浏览器")
             else:
-                print(f"⚠️ LOCAL_FIREFOX_PATH 路径无效: {firefox_path_str}")
-                print(f"   完整路径: {firefox_path}")
+                bundled_firefox = _find_bundled_firefox()
+                if bundled_firefox:
+                    args["executable_path"] = str(bundled_firefox)
+                    _safe_print(f"[OK] 自动找到 Firefox 浏览器: {bundled_firefox}")
+                else:
+                    _safe_print(f"[WARN] LOCAL_FIREFOX_PATH 路径无效: {firefox_path_str}")
+                    _safe_print(f"   完整路径: {firefox_path}")
         else:
-            print("ℹ️ LOCAL_FIREFOX_PATH 未配置，将使用 Playwright 默认的 Firefox")
+            bundled_firefox = _find_bundled_firefox()
+            if bundled_firefox:
+                args["executable_path"] = str(bundled_firefox)
+                _safe_print(f"[OK] 自动找到 Firefox 浏览器: {bundled_firefox}")
+            else:
+                _safe_print("[INFO] LOCAL_FIREFOX_PATH 未配置，将使用 Playwright 默认的 Firefox")
     except Exception as e:
-        print(f"⚠️ 加载 LOCAL_FIREFOX_PATH 配置失败: {e}")
+        bundled_firefox = _find_bundled_firefox()
+        if bundled_firefox:
+            args["executable_path"] = str(bundled_firefox)
+            _safe_print(f"[OK] 自动找到 Firefox 浏览器: {bundled_firefox}")
+        else:
+            _safe_print(f"[WARN] 加载 LOCAL_FIREFOX_PATH 配置失败: {e}")
 
     return args
 

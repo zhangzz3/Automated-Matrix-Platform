@@ -2,14 +2,17 @@
 
 import { useMemo, useState, useCallback } from "react"
 import { useQuery } from "@tanstack/react-query"
-import { Play, Heart, MessageCircle, Bookmark, Calendar, TrendingUp } from "lucide-react"
+import { Play, Heart, MessageCircle, Bookmark, Calendar, TrendingUp, RefreshCw } from "lucide-react"
 
 import { PageHeader } from "@/components/layout/page-scaffold"
+import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { Badge } from "@/components/ui/badge"
 import { AnalyticsChart } from "../components/analytics-chart"
 import { StatsCard } from "../components/stats-card"
 import { AnalyticsSummary, VideoAnalytics } from "../types"
+import { useToast } from "@/components/ui/use-toast"
+import { cn } from "@/lib/utils"
 
 const METRICS = {
     play: { label: "播放量", key: "playCount", color: "#3b82f6", icon: <Play className="h-4 w-4" /> },
@@ -19,7 +22,9 @@ const METRICS = {
 }
 
 export default function TrendsPage() {
+    const { toast } = useToast()
     const [chartMetric, setChartMetric] = useState<keyof typeof METRICS>("play")
+    const [isCollecting, setIsCollecting] = useState(false)
 
     const accountIdOf = useCallback((account: any) => {
         const result = String(account?.id ?? "").trim()
@@ -46,7 +51,11 @@ export default function TrendsPage() {
         return accounts.map(accountIdOf).filter(Boolean)
     }, [accounts, accountIdOf])
 
-    const { data: analyticsData, isLoading } = useQuery({
+    const platforms = useMemo(() => {
+        return Array.from(new Set(accounts.map((account: any) => account?.platform).filter(Boolean)))
+    }, [accounts])
+
+    const { data: analyticsData, isLoading, refetch } = useQuery({
         queryKey: ["analytics-trends", accountIds],
         queryFn: async () => {
             const params = new URLSearchParams()
@@ -66,7 +75,7 @@ export default function TrendsPage() {
         avgPlayCount: 0,
     }
 
-    const videos: VideoAnalytics[] = analyticsData?.videos || []
+    const videos: VideoAnalytics[] = useMemo(() => analyticsData?.videos || [], [analyticsData?.videos])
     const chartData = analyticsData?.chartData || []
 
     const topVideos = useMemo(() => {
@@ -82,11 +91,61 @@ export default function TrendsPage() {
         return num.toLocaleString()
     }
 
+    const handleCollect = async () => {
+        if (accountIds.length === 0) {
+            toast({ variant: "destructive", title: "没有可采集的账号" })
+            return
+        }
+
+        setIsCollecting(true)
+        try {
+            const res = await fetch("/api/analytics/collect", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                    mode: "accounts",
+                    platforms,
+                    account_ids: accountIds,
+                }),
+            })
+            const data = await res.json()
+            const result = data?.data || {}
+            const successCount = Number(result?.success || 0)
+            const failedCount = Number(result?.failed || 0)
+
+            if (!res.ok || data?.success === false || successCount === 0) {
+                throw new Error(data?.error || data?.message || "采集失败")
+            }
+
+            toast({
+                title: "数据采集完成",
+                description: `成功 ${successCount} 个账号${failedCount ? `，失败 ${failedCount} 个账号` : ""}`,
+            })
+            await refetch()
+        } catch (error) {
+            toast({ variant: "destructive", title: "采集失败", description: String(error) })
+        } finally {
+            setIsCollecting(false)
+        }
+    }
+
     return (
         <div className="space-y-8 px-4 py-4 md:px-6 md:py-6">
             <PageHeader
                 title="数据趋势"
                 description="全账号实时指标概览。"
+                actions={
+                    <Button
+                        variant="outline"
+                        size="sm"
+                        className="h-9 border-white/10 bg-white/5 hover:bg-white/10"
+                        onClick={handleCollect}
+                        disabled={isCollecting || accountIds.length === 0}
+                    >
+                        <RefreshCw className={cn("mr-2 h-4 w-4", isCollecting && "animate-spin")} />
+                        刷新数据
+                    </Button>
+                }
             />
 
             <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-4">

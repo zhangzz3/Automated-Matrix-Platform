@@ -375,6 +375,36 @@ export default function PublishPage() {
     return unique.slice(0, 4)
   }, [])
 
+  const getAIErrorMessage = (payload: any, fallback: string) => {
+    const raw = payload?.detail || payload?.message || payload?.error || payload?.data?.error || fallback
+    if (typeof raw === "string") return raw
+    try {
+      return JSON.stringify(raw)
+    } catch {
+      return fallback
+    }
+  }
+
+  const readAIResponse = async (response: Response) => {
+    try {
+      return await response.json()
+    } catch {
+      return null
+    }
+  }
+
+  const parseAIMetadata = (content: string) => {
+    let cleanContent = content.replace(new RegExp("```json", "g"), "").replace(new RegExp("```", "g"), "").trim()
+    if (!cleanContent.startsWith("{")) cleanContent = "{" + cleanContent
+    if (!cleanContent.endsWith("}")) cleanContent = cleanContent + "}"
+
+    const json = JSON.parse(cleanContent)
+    return {
+      title: json.title,
+      tags: normalizeTags(json.tags)
+    }
+  }
+
   // 将 DB 中已有的素材元数据（title/description/tags/cover）注入到编辑态，保证“素材管理/矩阵发布互通”
   useEffect(() => {
     if (!materials || materials.length === 0) return
@@ -427,49 +457,62 @@ export default function PublishPage() {
               stream: false
             })
           })
-          const data = await response.json()
+          const data = await readAIResponse(response)
+          if (!response.ok) {
+            throw new Error(getAIErrorMessage(data, `AI 接口请求失败 (${response.status})`))
+          }
           if (data.status === "success" && data.content) {
-            let cleanContent = data.content.replace(new RegExp("```json", "g"), "").replace(new RegExp("```", "g"), "").trim()
-            if (!cleanContent.startsWith("{")) cleanContent = "{" + cleanContent
-            if (!cleanContent.endsWith("}")) cleanContent = cleanContent + "}"
-
-            const json = JSON.parse(cleanContent)
             return {
               id: String(material.id),
-              metadata: {
-                title: json.title,
-                tags: normalizeTags(json.tags)
-              }
+              metadata: parseAIMetadata(data.content)
             }
           }
+          throw new Error(getAIErrorMessage(data, "AI 未返回可用内容"))
         } catch (e) {
           console.error(`AI generation failed for ${material.filename}`, e)
+          return {
+            id: String(material.id),
+            error: e instanceof Error ? e.message : String(e)
+          }
         }
-        return null
       })
 
       const results = await Promise.all(promises)
+      const successfulResults = results.filter((res): res is { id: string; metadata: { title: any; tags: any } } => Boolean(res && "metadata" in res))
+      const failedResults = results.filter((res): res is { id: string; error: string } => Boolean(res && "error" in res))
 
       // 更新 plan 的 title (使用第一个生成的结果)
-      if (results.length > 0 && results[0]) {
+      if (successfulResults.length > 0 && successfulResults[0]) {
         setPlan(prev => ({
           ...prev,
-          title: results[0]!.metadata.title || prev.title,
-          tags: results[0]!.metadata.tags || prev.tags
+          title: successfulResults[0]!.metadata.title || prev.title,
+          tags: successfulResults[0]!.metadata.tags || prev.tags
         }))
       }
 
       setMaterialMetadata(prev => {
         const next = { ...prev }
-        results.forEach(res => {
-          if (res) {
-            next[res.id] = { ...next[res.id], ...res.metadata }
-          }
+        successfulResults.forEach(res => {
+          next[res.id] = { ...next[res.id], ...res.metadata }
         })
         return next
       })
 
-      toast({ title: "批量生成完成", description: `成功生成 ${results.filter(Boolean).length} 个素材的元数据` })
+      if (successfulResults.length === 0) {
+        toast({
+          title: "批量生成失败",
+          description: failedResults[0]?.error || "所有素材的 AI 元数据生成都失败了",
+          variant: "destructive"
+        })
+      } else if (failedResults.length > 0) {
+        toast({
+          title: "批量生成部分完成",
+          description: `成功 ${successfulResults.length} 个，失败 ${failedResults.length} 个。首个错误：${failedResults[0]?.error}`,
+          variant: "destructive"
+        })
+      } else {
+        toast({ title: "批量生成完成", description: `成功生成 ${successfulResults.length} 个素材的元数据` })
+      }
 
     } catch (e) {
       toast({ title: "生成出错", description: String(e), variant: "destructive" })
@@ -504,18 +547,12 @@ export default function PublishPage() {
         })
       })
 
-      const data = await response.json()
+      const data = await readAIResponse(response)
+      if (!response.ok) {
+        throw new Error(getAIErrorMessage(data, `AI 接口请求失败 (${response.status})`))
+      }
       if (data.status === "success" && data.content) {
-        let cleanContent = data.content.replace(new RegExp("```json", "g"), "").replace(new RegExp("```", "g"), "").trim()
-        if (!cleanContent.startsWith("{")) cleanContent = "{" + cleanContent
-        if (!cleanContent.endsWith("}")) cleanContent = cleanContent + "}"
-
-        const json = JSON.parse(cleanContent)
-
-        const nextMetadata = {
-          title: json.title,
-          tags: normalizeTags(json.tags)
-        }
+        const nextMetadata = parseAIMetadata(data.content)
         setMaterialMetadata(prev => ({
           ...prev,
           [materialId]: {
@@ -527,6 +564,7 @@ export default function PublishPage() {
         toast({ title: "生成成功", description: `已为 ${material.filename} 生成元数据` })
         return nextMetadata
       }
+      throw new Error(getAIErrorMessage(data, "AI 未返回可用内容"))
     } catch (e) {
       console.error(`AI generation failed for ${material.filename}`, e)
       toast({ title: "生成失败", description: String(e), variant: "destructive" })
@@ -821,10 +859,31 @@ export default function PublishPage() {
         throw new Error(error.detail || "发布失败")
       }
 
-      return response.json()
+      const result = await response.json()
+      const data = result?.data
+      const failedCount = Number(data?.failed_count ?? 0)
+      const successCount = Number(data?.success_count ?? 0)
+      if (failedCount > 0 || successCount === 0) {
+        const firstFailedTask = Array.isArray(data?.tasks)
+          ? data.tasks.find((task: any) => task?.status === "failed" || task?.error_message)
+          : null
+        const firstSkippedTask = Array.isArray(data?.tasks)
+          ? data.tasks.find((task: any) => task?.status === "skipped" || task?.message)
+          : null
+        const detail = firstFailedTask?.error_message || firstSkippedTask?.message || result?.message || "后端没有成功创建发布任务"
+        throw new Error(detail)
+      }
+
+      return result
     },
-    onSuccess: () => {
-      toast({ title: "发布成功", description: "任务已提交" })
+    onSuccess: (result: any) => {
+      const data = result?.data
+      const total = Number(data?.total_tasks ?? 0)
+      const pending = Number(data?.pending_count ?? 0)
+      toast({
+        title: "任务已创建",
+        description: `已提交 ${total} 个任务，待执行 ${pending} 个`
+      })
     },
     onError: (error: any) => {
       toast({ title: "发布失败", description: error?.message || "请稍后再试", variant: "destructive" })

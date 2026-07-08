@@ -698,7 +698,11 @@ async def start_hermes_dashboard(
     resolved_port = (
         port
         if isinstance(port, int) and port > 0
-        else _get_runtime_port("SYNAPSE_HERMES_DASHBOARD_PORT", 9119)
+        else (
+            _get_runtime_port("SYNAPSE_HERMES_WEBUI_PORT", 9131)
+            if backend == "webui"
+            else _get_runtime_port("SYNAPSE_HERMES_DASHBOARD_PORT", 9119)
+        )
     )
     return await _start_dashboard_backend(backend, resolved_port)
 
@@ -707,6 +711,7 @@ async def start_hermes_interfaces(
     dashboard_port: Optional[int] = None,
     webui_port: Optional[int] = None,
 ) -> Dict[str, Any]:
+    runtime = get_runtime_summary()
     resolved_dashboard_port = (
         dashboard_port
         if isinstance(dashboard_port, int) and dashboard_port > 0
@@ -717,7 +722,8 @@ async def start_hermes_interfaces(
         if isinstance(webui_port, int) and webui_port > 0
         else _get_runtime_port("SYNAPSE_HERMES_WEBUI_PORT", 9131)
     )
-    await _start_dashboard_backend("official", resolved_dashboard_port)
+    if runtime.get("official_dashboard_installed"):
+        await _start_dashboard_backend("official", resolved_dashboard_port)
     return await _start_dashboard_backend("webui", resolved_webui_port)
 
 

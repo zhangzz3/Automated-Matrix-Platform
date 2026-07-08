@@ -3,7 +3,7 @@ import { PageHeader } from "@/components/layout/page-scaffold"
 
 import { useEffect, useMemo, useState, useRef, useCallback } from "react"
 import { useQuery } from "@tanstack/react-query"
-import { Calendar, Download, Play, Heart, MessageCircle, Bookmark, X, Check, Search, Filter as FilterIcon } from "lucide-react"
+import { Calendar, Download, Play, Heart, MessageCircle, Bookmark, X, Check, Search, Filter as FilterIcon, RefreshCw } from "lucide-react"
 import Image from "next/image"
 
 import { Button } from "@/components/ui/button"
@@ -22,6 +22,8 @@ import { cn } from "@/lib/utils"
 
 const PLATFORMS = [
     { value: "douyin", label: "抖音", icon: "/Tiktok.svg" },
+    { value: "xiaohongshu", label: "小红书", icon: "/xiaoHongShu.svg" },
+    { value: "kuaishou", label: "快手", icon: "/kuaiShou.svg" },
     { value: "bilibili", label: "B站", icon: "/Bilibili.svg" },
 ]
 
@@ -52,6 +54,7 @@ export default function AnalyticsPage() {
 
     // Chart Metric Selection
     const [chartMetric, setChartMetric] = useState<"play" | "like" | "comment" | "collect">("play")
+    const [isCollecting, setIsCollecting] = useState(false)
 
     const metricConfig = {
         play: { label: "播放量", key: "playCount", color: "#3b82f6" },
@@ -113,7 +116,7 @@ export default function AnalyticsPage() {
 
     const accountIds = useMemo(
         () => filteredAccounts.map(accountIdOf).filter(Boolean),
-        [filteredAccounts]
+        [filteredAccounts, accountIdOf]
     )
 
     // Clean up selected accounts when platforms change
@@ -143,7 +146,7 @@ export default function AnalyticsPage() {
 
         const today = new Date()
         const end = today.toISOString().split('T')[0]
-        let start = new Date()
+        const start = new Date()
 
         switch (preset) {
             case "30d":
@@ -244,6 +247,44 @@ export default function AnalyticsPage() {
         }
     }
 
+    const handleCollect = async () => {
+        if (selectedAccounts.length === 0) {
+            toast({ variant: "destructive", title: "请选择要采集的账号" })
+            return
+        }
+
+        setIsCollecting(true)
+        try {
+            const res = await fetch('/api/analytics/collect', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    mode: 'accounts',
+                    platforms: selectedPlatforms,
+                    account_ids: selectedAccounts,
+                }),
+            })
+            const data = await res.json()
+            const result = data?.data || {}
+            const successCount = Number(result?.success || 0)
+            const failedCount = Number(result?.failed || 0)
+
+            if (!res.ok || data?.success === false || successCount === 0) {
+                throw new Error(data?.error || data?.message || "采集失败")
+            }
+
+            toast({
+                title: "数据采集完成",
+                description: `成功 ${successCount} 个账号${failedCount ? `，失败 ${failedCount} 个账号` : ""}`,
+            })
+            await refetch()
+        } catch (error) {
+            toast({ variant: "destructive", title: "采集失败", description: String(error) })
+        } finally {
+            setIsCollecting(false)
+        }
+    }
+
     const formatNumber = (num: number) => {
         if (num >= 10000) {
             return (num / 10000).toFixed(1) + 'w'
@@ -290,7 +331,7 @@ export default function AnalyticsPage() {
 
     const selectedAccountsList = useMemo(() => {
         return accounts.filter((acc: any) => selectedAccounts.includes(accountIdOf(acc)))
-    }, [accounts, selectedAccounts])
+    }, [accounts, selectedAccounts, accountIdOf])
 
     return (
         <div className="space-y-8 px-4 py-4 md:px-6 md:py-6">
@@ -298,6 +339,16 @@ export default function AnalyticsPage() {
                 title="数据中心"
                 actions={
                     <div className="flex gap-2">
+                        <Button
+                            variant="outline"
+                            size="sm"
+                            className="h-9 border-white/10 bg-white/5 hover:bg-white/10"
+                            onClick={handleCollect}
+                            disabled={isCollecting || selectedAccounts.length === 0}
+                        >
+                            <RefreshCw className={cn("mr-2 h-4 w-4", isCollecting && "animate-spin")} />
+                            刷新数据
+                        </Button>
                         <Button
                             variant="outline"
                             size="sm"
@@ -393,7 +444,7 @@ export default function AnalyticsPage() {
                             <div>
                                 <h3 className="text-lg font-semibold text-white/80 mb-2">请选择账号查看数据</h3>
                                 <p className="text-sm text-white/50 mb-4">
-                                    点击右上角"筛选账号"按钮选择要分析的账号
+                                    点击右上角&quot;筛选账号&quot;按钮选择要分析的账号
                                 </p>
                                 <Button
                                     variant="outline"

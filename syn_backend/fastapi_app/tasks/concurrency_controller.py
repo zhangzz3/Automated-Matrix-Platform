@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import time
 import uuid
+import json
 from contextlib import contextmanager
 from typing import Optional, Dict, Any
 from loguru import logger
@@ -48,13 +49,14 @@ class ConcurrencyController:
                 "bilibili": 0,
                 "channels": 0
             },
-            "account_max": 0,           # 每个账号最大1个并发（防止同账号冲突）
+            "account_max": 1,           # 每个账号最大1个并发（防止同账号多个发布流程互相抢页面）
             "task_type_max": {          # 任务类型级并发无限制
                 "publish": 0,           # 发布任务不限制
                 "batch_publish": 0      # 批量发布任务不限制
             },
             "enabled": True,            # 是否启用并发控制
-            "timeout": 300              # 令牌超时时间（秒）
+            "timeout": 1800,            # 令牌超时时间（秒）
+            "account_wait_timeout": 300 # 同账号排队最长等待时间（秒）
         }
 
     def update_config(self, config: Dict[str, Any]) -> bool:
@@ -81,7 +83,8 @@ class ConcurrencyController:
         platform: Optional[str] = None,
         account_id: Optional[str] = None,
         task_type: str = "publish",
-        timeout: Optional[int] = None
+        timeout: Optional[int] = None,
+        owner_task_id: Optional[str] = None
     ):
         """
         获取并发令牌（上下文管理器）
@@ -115,15 +118,22 @@ class ConcurrencyController:
         timeout = timeout or config.get("timeout", 300)
         token = str(uuid.uuid4())
         acquired_locks = []
+        owner_context = {
+            "owner_task_id": owner_task_id,
+            "platform": platform,
+            "account_id": account_id,
+            "task_type": task_type,
+            "created_at": time.time(),
+        }
 
         try:
             # 1. 尝试获取全局并发令牌（0表示无限制）
             global_max = config.get("global_max", 0)
             if global_max > 0:  # 只有大于0才进行限制
-                if not self._acquire_semaphore("global", global_max, token, timeout):
+                if not self._acquire_semaphore("global", global_max, token, timeout, owner_context):
                     logger.warning(f"[Concurrency] Global limit reached ({global_max}), waiting...")
                     # 等待获取
-                    if not self._wait_and_acquire("global", global_max, token, timeout, max_wait=30):
+                    if not self._wait_and_acquire("global", global_max, token, timeout, owner_context, max_wait=30):
                         raise ConcurrencyLimitException("全局并发限制，请稍后重试")
                 acquired_locks.append(("global", token))
             else:
@@ -134,9 +144,9 @@ class ConcurrencyController:
                 platform_max = config.get("platform_max", {}).get(platform, 0)
                 if platform_max > 0:  # 只有大于0才进行限制
                     semaphore_key = f"platform:{platform}"
-                    if not self._acquire_semaphore(semaphore_key, platform_max, token, timeout):
+                    if not self._acquire_semaphore(semaphore_key, platform_max, token, timeout, owner_context):
                         logger.warning(f"[Concurrency] Platform {platform} limit reached ({platform_max}), waiting...")
-                        if not self._wait_and_acquire(semaphore_key, platform_max, token, timeout, max_wait=30):
+                        if not self._wait_and_acquire(semaphore_key, platform_max, token, timeout, owner_context, max_wait=30):
                             raise ConcurrencyLimitException(f"平台 {platform} 并发限制，请稍后重试")
                     acquired_locks.append((semaphore_key, token))
 
@@ -145,9 +155,10 @@ class ConcurrencyController:
                 account_max = config.get("account_max", 1)
                 if account_max > 0:  # 只有大于0才进行限制
                     semaphore_key = f"account:{account_id}"
-                    if not self._acquire_semaphore(semaphore_key, account_max, token, timeout):
+                    if not self._acquire_semaphore(semaphore_key, account_max, token, timeout, owner_context):
                         logger.warning(f"[Concurrency] Account {account_id} is busy, waiting...")
-                        if not self._wait_and_acquire(semaphore_key, account_max, token, timeout, max_wait=60):
+                        account_wait = int(config.get("account_wait_timeout", timeout))
+                        if not self._wait_and_acquire(semaphore_key, account_max, token, timeout, owner_context, max_wait=account_wait):
                             raise ConcurrencyLimitException(f"账号 {account_id} 正在执行任务，请稍后重试")
                     acquired_locks.append((semaphore_key, token))
 
@@ -156,9 +167,9 @@ class ConcurrencyController:
                 task_type_max = config.get("task_type_max", {}).get(task_type, 0)
                 if task_type_max > 0:  # 只有大于0才进行限制
                     semaphore_key = f"task_type:{task_type}"
-                    if not self._acquire_semaphore(semaphore_key, task_type_max, token, timeout):
+                    if not self._acquire_semaphore(semaphore_key, task_type_max, token, timeout, owner_context):
                         logger.warning(f"[Concurrency] Task type {task_type} limit reached ({task_type_max})")
-                        if not self._wait_and_acquire(semaphore_key, task_type_max, token, timeout, max_wait=30):
+                        if not self._wait_and_acquire(semaphore_key, task_type_max, token, timeout, owner_context, max_wait=30):
                             raise ConcurrencyLimitException(f"任务类型 {task_type} 并发限制")
                     acquired_locks.append((semaphore_key, token))
 
@@ -182,7 +193,48 @@ class ConcurrencyController:
             if acquired_locks:
                 self._record_stats(platform, account_id, task_type, "released")
 
-    def _acquire_semaphore(self, key: str, max_count: int, token: str, timeout: int) -> bool:
+    def _owner_key(self, semaphore_key: str) -> str:
+        return f"{semaphore_key}:owners"
+
+    def _cleanup_stale_owner_tokens(self, semaphore_key: str, now: float):
+        owner_key = self._owner_key(semaphore_key)
+        try:
+            owners = self.redis.hgetall(owner_key)
+            if not owners:
+                return
+
+            from fastapi_app.tasks.task_state_manager import task_state_manager
+
+            for token, raw_owner in owners.items():
+                try:
+                    owner = json.loads(raw_owner)
+                except Exception:
+                    owner = {}
+
+                owner_task_id = owner.get("owner_task_id")
+                if not owner_task_id:
+                    continue
+
+                state = task_state_manager.get_task_state(owner_task_id)
+                status = state.get("status") if state else None
+                if status not in ("pending", "running", "retry"):
+                    removed = self.redis.zrem(semaphore_key, token)
+                    self.redis.hdel(owner_key, token)
+                    if removed:
+                        logger.warning(
+                            f"[Concurrency] Removed stale lock token for task={owner_task_id}, status={status}"
+                        )
+        except Exception as e:
+            logger.warning(f"[Concurrency] Stale owner cleanup failed: {e}")
+
+    def _acquire_semaphore(
+        self,
+        key: str,
+        max_count: int,
+        token: str,
+        timeout: int,
+        owner_context: Optional[Dict[str, Any]] = None
+    ) -> bool:
         """
         尝试获取信号量令牌
 
@@ -202,11 +254,19 @@ class ConcurrencyController:
         try:
             # 清理过期的令牌
             self.redis.zremrangebyscore(semaphore_key, 0, now)
+            self._cleanup_stale_owner_tokens(semaphore_key, now)
 
             # 尝试添加令牌
             current_count = self.redis.zcard(semaphore_key)
             if current_count < max_count:
                 self.redis.zadd(semaphore_key, {token: expire_time})
+                if owner_context:
+                    self.redis.hset(
+                        self._owner_key(semaphore_key),
+                        token,
+                        json.dumps(owner_context, ensure_ascii=False)
+                    )
+                    self.redis.expire(self._owner_key(semaphore_key), timeout + 60)
                 self.redis.expire(semaphore_key, timeout + 60)  # 额外60秒确保清理
                 logger.debug(f"[Concurrency] Acquired {key}: {current_count + 1}/{max_count}")
                 return True
@@ -222,6 +282,7 @@ class ConcurrencyController:
         max_count: int,
         token: str,
         timeout: int,
+        owner_context: Optional[Dict[str, Any]] = None,
         max_wait: int = 30,
         poll_interval: float = 0.5
     ) -> bool:
@@ -241,7 +302,7 @@ class ConcurrencyController:
         """
         start_time = time.time()
         while time.time() - start_time < max_wait:
-            if self._acquire_semaphore(key, max_count, token, timeout):
+            if self._acquire_semaphore(key, max_count, token, timeout, owner_context):
                 return True
             time.sleep(poll_interval)
 
@@ -252,6 +313,7 @@ class ConcurrencyController:
         semaphore_key = f"{self.semaphore_prefix}{key}"
         try:
             removed = self.redis.zrem(semaphore_key, token)
+            self.redis.hdel(self._owner_key(semaphore_key), token)
             if removed:
                 logger.debug(f"[Concurrency] Released {key}")
         except Exception as e:

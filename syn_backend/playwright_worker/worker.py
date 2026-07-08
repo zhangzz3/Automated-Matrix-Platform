@@ -1170,6 +1170,9 @@ async def generate_qrcode(platform: str, account_id: str, headless: bool | None 
 
         if headless is None:
             headless = _env_bool("PLAYWRIGHT_HEADLESS", True)
+        if platform.lower() == "douyin" and headless:
+            logger.info("[Worker] Forcing visible browser for Douyin QR login")
+            headless = False
 
         # 创建适配器实例
         adapter = adapter_class(config={"headless": headless, "account_id": account_id})
@@ -1273,6 +1276,76 @@ async def poll_qrcode_status(session_id: str):
             status_code=500,
             content={"success": False, "error": err}
         )
+
+
+@app.get("/qrcode/debug/{session_id}")
+async def debug_qrcode_session(session_id: str):
+    """Inspect an active QR login session without changing its state."""
+    try:
+        async with sessions_lock:
+            session = sessions.get(session_id)
+        if not session:
+            return JSONResponse(status_code=404, content={"success": False, "error": "Session not found"})
+
+        adapter = session.get("adapter")
+        page = getattr(adapter, "page", None) or None
+        if not page and hasattr(adapter, "platform_name") and adapter.platform_name == "douyin":
+            try:
+                from app_new.session_manager import douyin_session_manager
+
+                platform_session = douyin_session_manager.get_session(session_id)
+                if platform_session:
+                    page = platform_session.get("page")
+                    context = platform_session.get("context")
+                else:
+                    context = None
+            except Exception:
+                context = None
+        else:
+            context = getattr(page, "context", None) if page else None
+
+        if not page:
+            return {"success": True, "session": session_id, "has_page": False}
+
+        cookies = []
+        try:
+            cookies = await context.cookies() if context else []
+        except Exception:
+            cookies = []
+        cookie_names = sorted({str(c.get("name")) for c in cookies if isinstance(c, dict) and c.get("name")})
+
+        body_text = ""
+        try:
+            body_text = (await page.inner_text("body", timeout=1000))[:1000]
+        except Exception:
+            body_text = ""
+
+        try:
+            title = await page.title()
+        except Exception:
+            title = ""
+
+        markers = ["扫码", "扫描", "确认", "登录", "授权", "成功", "失败", "过期", "刷新"]
+        return {
+            "success": True,
+            "session": session_id,
+            "platform": session.get("platform"),
+            "account_id": session.get("account_id"),
+            "url": page.url,
+            "title": title,
+            "cookie_names": cookie_names,
+            "auth_cookie_names": [name for name in cookie_names if name in {
+                "sessionid", "sessionid_ss", "sid_guard", "sid_tt", "passport_auth_id",
+                "passport_auth_id_ss", "uid_tt", "uid_tt_ss", "sso_uid_tt", "sso_uid_tt_ss", "n_mh",
+            }],
+            "body_markers": [marker for marker in markers if marker in body_text],
+            "body_preview": body_text[:300],
+        }
+
+    except Exception as e:
+        err = str(e) or type(e).__name__
+        logger.error(f"[Worker] Debug QR session failed: {err}", exc_info=True)
+        return JSONResponse(status_code=500, content={"success": False, "error": err})
 
 
 @app.delete("/qrcode/cancel/{session_id}")

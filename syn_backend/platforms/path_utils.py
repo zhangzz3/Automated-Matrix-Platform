@@ -13,6 +13,7 @@ from pathlib import PureWindowsPath
 from typing import Optional
 import os
 import re
+import shutil
 
 
 _SYN_BACKEND_DIR = Path(__file__).resolve().parent.parent
@@ -60,6 +61,7 @@ def _load_settings_dirs() -> tuple[Path, Path]:
 _COOKIES_DIR, _VIDEOS_DIR = _load_settings_dirs()
 
 _WIN_ABS_RE = re.compile(r"^[A-Za-z]:[\\/]")
+_VIDEO_SUFFIXES = {".mp4", ".mov", ".m4v", ".webm", ".avi", ".mkv"}
 
 
 def _is_windows_abs_path(value: str) -> bool:
@@ -134,6 +136,56 @@ def _fallback_to_dir_by_segment(value: str, base_dir: Path, segment_name: str) -
     return value
 
 
+def _looks_like_mp4(path: Path) -> bool:
+    try:
+        with path.open("rb") as f:
+            header = f.read(32)
+        return b"ftyp" in header[:16]
+    except Exception:
+        return False
+
+
+def _first_video_file(path: Path) -> Path:
+    if path.is_file():
+        return path
+    if not path.is_dir():
+        return path
+    try:
+        for child in sorted(path.rglob("*")):
+            if child.is_file() and child.suffix.lower() in _VIDEO_SUFFIXES:
+                return child
+        for child in sorted(path.rglob("*")):
+            if child.is_file() and _looks_like_mp4(child):
+                return child
+    except Exception:
+        return path
+    return path
+
+
+def _with_browser_video_extension(path: Path) -> Path:
+    """
+    Browser file inputs commonly filter by filename extension. Some imported MP4s
+    are stored extensionless, so expose a stable .mp4 sibling for upload.
+    """
+    if not path.is_file() or path.suffix:
+        return path
+    if not _looks_like_mp4(path):
+        return path
+
+    target = path.with_name(f"{path.name}.mp4")
+    if target.exists():
+        return target
+
+    try:
+        os.link(path, target)
+    except Exception:
+        try:
+            shutil.copy2(path, target)
+        except Exception:
+            return path
+    return target
+
+
 def resolve_cookie_file(value: str) -> str:
     if not value:
         return value
@@ -159,14 +211,19 @@ def resolve_video_file(value: str) -> str:
     p = Path(value)
     if p.is_absolute() or _is_windows_abs_path(value):
         if p.exists():
-            return str(p)
+            return str(_with_browser_video_extension(_first_video_file(p)))
         # Repo moved / path stale: fall back to current videoFile by segment then basename.
         value = _fallback_to_dir_by_segment(str(value), _VIDEOS_DIR, "videoFile")
         value = _fallback_to_dir_by_name(value, _VIDEOS_DIR)
-        return str(value)
+        p = Path(value)
+        if p.exists():
+            return str(_with_browser_video_extension(_first_video_file(p)))
+        return str(p)
     # If already contains "videoFile/...", normalize to base dir.
     value = _fallback_to_dir_by_segment(str(value), _VIDEOS_DIR, "videoFile")
     candidate = _VIDEOS_DIR / value
+    if candidate.exists():
+        return str(_with_browser_video_extension(_first_video_file(candidate)))
     return str(candidate)
 
 

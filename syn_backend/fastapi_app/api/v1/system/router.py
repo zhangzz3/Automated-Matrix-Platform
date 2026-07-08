@@ -11,6 +11,7 @@ import subprocess
 import sys
 from pathlib import Path
 from datetime import datetime, timedelta
+import socket
 
 # 导入子路由
 from .browser_profiles import router as browser_profiles_router
@@ -155,6 +156,120 @@ def _get_browser_runtime_info() -> Dict[str, Any]:
                 "uninstallable": True,
             },
         },
+    }
+
+
+def _port_pid(port: int) -> Optional[int]:
+    try:
+        import psutil
+
+        for conn in psutil.net_connections(kind="inet"):
+            if conn.status == psutil.CONN_LISTEN and conn.laddr and conn.laddr.port == port and conn.pid:
+                return int(conn.pid)
+    except Exception:
+        return None
+    return None
+
+
+def _is_port_open(port: int, host: str = "127.0.0.1", timeout: float = 0.25) -> bool:
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def _find_process_by_command(*needles: str) -> Optional[int]:
+    lowered_needles = [needle.lower() for needle in needles if needle]
+    if not lowered_needles:
+        return None
+
+    try:
+        import psutil
+
+        for proc in psutil.process_iter(["pid", "cmdline"]):
+            try:
+                cmdline = " ".join(proc.info.get("cmdline") or []).lower()
+            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                continue
+            if cmdline and all(needle in cmdline for needle in lowered_needles):
+                return int(proc.info["pid"])
+    except Exception:
+        return None
+    return None
+
+
+def _service_status(
+    *,
+    port: Optional[int] = None,
+    command_needles: tuple[str, ...] = (),
+    url: Optional[str] = None,
+) -> Dict[str, Any]:
+    port_pid = _port_pid(port) if port else None
+    command_pid = _find_process_by_command(*command_needles) if command_needles else None
+    pid = port_pid or command_pid
+    port_open = _is_port_open(port) if port else False
+    running = bool(port_open or pid)
+
+    return {
+        "running": running,
+        "pid": pid,
+        "external": running,
+        "managed": False,
+        "source": "external" if running else "stopped",
+        **({"port": port, "url": url or f"http://127.0.0.1:{port}"} if port else {}),
+    }
+
+
+def get_local_runtime_status_payload() -> Dict[str, Any]:
+    """Best-effort status for services started outside Electron/Supervisor."""
+    return {
+        "frontend": _service_status(
+            port=int(os.getenv("FRONTEND_PORT", "3000")),
+            command_needles=("next", "start-server"),
+            url=f"http://127.0.0.1:{int(os.getenv('FRONTEND_PORT', '3000'))}",
+        ),
+        "backend": _service_status(
+            port=int(os.getenv("BACKEND_PORT", os.getenv("SYN_BACKEND_PORT", "7000"))),
+            command_needles=("uvicorn", "fastapi_app.main:app"),
+            url=f"http://127.0.0.1:{int(os.getenv('BACKEND_PORT', os.getenv('SYN_BACKEND_PORT', '7000')))}",
+        ),
+        "supervisor": _service_status(
+            port=7002,
+            command_needles=("supervisor.py",),
+            url="http://127.0.0.1:7002",
+        ),
+        "playwright_worker": _service_status(
+            port=int(os.getenv("PLAYWRIGHT_WORKER_PORT", os.getenv("SYN_PLAYWRIGHT_WORKER_PORT", "7001"))),
+            command_needles=("playwright_worker", "worker.py"),
+            url=f"http://127.0.0.1:{int(os.getenv('PLAYWRIGHT_WORKER_PORT', os.getenv('SYN_PLAYWRIGHT_WORKER_PORT', '7001')))}",
+        ),
+        "celery_worker": _service_status(
+            command_needles=("celery", "fastapi_app.tasks.celery_app"),
+        ),
+        "hermes_gateway": _service_status(
+            command_needles=("gateway", "hermes"),
+        ),
+        "hermes_dashboard": _service_status(
+            port=int(os.getenv("SYNAPSE_HERMES_DASHBOARD_PORT", "9119")),
+            command_needles=("hermes", "dashboard"),
+            url=f"http://127.0.0.1:{int(os.getenv('SYNAPSE_HERMES_DASHBOARD_PORT', '9119'))}",
+        ),
+        "hermes_webui": _service_status(
+            port=int(os.getenv("SYNAPSE_HERMES_WEBUI_PORT", "9131")),
+            command_needles=("hermes-webui", "server.py"),
+            url=f"http://127.0.0.1:{int(os.getenv('SYNAPSE_HERMES_WEBUI_PORT', '9131'))}",
+        ),
+    }
+
+
+@router.get("/runtime-status", summary="获取本机真实运行状态")
+async def get_runtime_status():
+    """Detect services even when they were started outside Supervisor/Electron."""
+    return {
+        "status": "success",
+        "source": "local_probe",
+        "data": get_local_runtime_status_payload(),
     }
 
 
@@ -997,8 +1112,18 @@ async def get_supervisor_status():
     """
     获取 Supervisor 管理的所有服务状态
     """
-    result = await call_supervisor_api("/status")
-    return result
+    try:
+        result = await call_supervisor_api("/status")
+        return result
+    except HTTPException as exc:
+        if exc.status_code != 503:
+            raise
+        return {
+            "status": "success",
+            "source": "local_probe",
+            "message": "Supervisor 未运行，已改用本机端口和进程探测结果。",
+            "data": get_local_runtime_status_payload(),
+        }
 
 
 @router.get("/supervisor/health", summary="Supervisor 健康检查")

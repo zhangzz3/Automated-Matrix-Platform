@@ -32,7 +32,6 @@ import {
   tasksResponseSchema,
 } from "@/lib/schemas"
 import { formatBeijingDateTime } from "@/lib/time"
-import { PublishOtpDialog } from "@/components/publish/publish-otp-dialog"
 import { PageHeader } from "@/components/layout/page-scaffold"
 
 export default function DashboardPage() {
@@ -243,8 +242,6 @@ export default function DashboardPage() {
           )
         })}
       </section>
-
-      <PublishOtpDialog />
 
       <section className="grid gap-6">
         <Card className="border-white/10 bg-black text-white">

@@ -52,6 +52,7 @@ class CollectTask(BaseModel):
 class CollectPayload(BaseModel):
     mode: Optional[str] = Field(None, description="采集模式 accounts/works，默认按账号采集")
     platform: Optional[str] = Field(None, description="平台，可选：douyin/xiaohongshu/kuaishou/channels/all")
+    platforms: Optional[List[str]] = Field(None, description="平台列表，空为按账号自动识别")
     account_ids: Optional[List[str]] = Field(None, description="账号ID列表，空为所有有效账号")
     work_ids: Optional[List[str]] = Field(None, description="作品 ID 列表，若提供 platform 则全部使用该平台")
     tasks: Optional[List[CollectTask]] = Field(None, description="自定义任务列表，含平台与作品 ID")
@@ -174,7 +175,7 @@ def _normalize_kuaishou_item(account_id: str, item: Dict[str, Any]) -> Optional[
         "account_id": account_id,
         "platform": "kuaishou",
         "video_id": str(photo_id),
-        "video_url": f"https://www.kuaishou.com/short-video/{photo_id}",
+        "video_url": f"https://cp.kuaishou.com/statistics/work/{photo_id}",
         "title": photo.get("caption") or photo.get("title") or "",
         "thumbnail": cover,
         "publish_date": _to_date_str(photo.get("timestamp") or photo.get("time")),
@@ -517,12 +518,136 @@ async def _collect_douyin_tiktok_accounts(
     return {"success": success, "failed": len(failed), "errors": failed}
 
 
+COLLECTOR_PLATFORMS = {"douyin", "bilibili", "xiaohongshu", "kuaishou", "channels"}
+PLATFORM_LABELS = {
+    "all": "全部平台",
+    "douyin": "抖音",
+    "bilibili": "B站",
+    "xiaohongshu": "小红书",
+    "kuaishou": "快手",
+    "channels": "视频号",
+}
+
+
+def _safe_int(value: Any) -> int:
+    try:
+        return int(value or 0)
+    except Exception:
+        return 0
+
+
+def _collection_counts(result: Dict[str, Any]) -> Dict[str, int]:
+    success = _safe_int(result.get("success"))
+    failed = _safe_int(result.get("failed"))
+    total = _safe_int(result.get("total"))
+    if total == 0:
+        total = success + failed
+    return {"total": total, "success": success, "failed": failed}
+
+
+def _first_collection_error(result: Dict[str, Any]) -> Optional[str]:
+    for key in ("errors", "details"):
+        items = result.get(key)
+        if not isinstance(items, list):
+            continue
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            if item.get("success") is False or item.get("error"):
+                account = item.get("account") or item.get("account_id") or ""
+                error = item.get("error") or item.get("detail") or "采集失败"
+                return f"{account}: {error}" if account else str(error)
+    return None
+
+
+def _collection_response(platform: str, result: Dict[str, Any]) -> Dict[str, Any]:
+    counts = _collection_counts(result)
+    label = PLATFORM_LABELS.get(platform, platform)
+    ok = counts["success"] > 0
+    if ok:
+        message = f"{label}采集完成：成功 {counts['success']} 个账号"
+        if counts["failed"]:
+            message += f"，失败 {counts['failed']} 个账号"
+        return {"success": True, "data": result, "message": message}
+
+    error = _first_collection_error(result)
+    if not error:
+        error = f"{label}没有采集到数据，请确认该平台账号已登录且有已发布作品"
+    return {"success": False, "data": result, "message": error, "error": error}
+
+
+async def _collect_local_collector_accounts(
+    platform: str,
+    account_ids: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    try:
+        from myUtils.video_collector import collector
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=500, detail=f"Video collector import failed: {exc}")
+
+    return await collector.collect_all_accounts(
+        account_ids=account_ids,
+        platform_filter=platform,
+    )
+
+
+async def _collect_platform_data(
+    platform: str,
+    account_ids: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    if platform == "bilibili":
+        return await _collect_bilibili_accounts(account_ids=account_ids)
+    if platform == "douyin":
+        return await _collect_local_collector_accounts("douyin", account_ids=account_ids)
+    if platform == "xiaohongshu":
+        return await _collect_xhs_mediacrawler_accounts(account_ids=account_ids)
+    if platform == "kuaishou":
+        return await _collect_kuaishou_mediacrawler_accounts(account_ids=account_ids)
+    if platform == "channels":
+        return await _collect_local_collector_accounts("channels", account_ids=account_ids)
+    raise HTTPException(status_code=501, detail=f"{platform} analytics collection is not implemented")
+
+
+def _platforms_from_accounts(account_ids: Optional[List[str]] = None) -> List[str]:
+    wanted = set(account_ids or [])
+    platforms = []
+    for account in cookie_manager.list_flat_accounts():
+        if account.get("status") != "valid":
+            continue
+        if wanted and account.get("account_id") not in wanted:
+            continue
+        platform = str(account.get("platform") or "").lower()
+        if platform in COLLECTOR_PLATFORMS and platform not in platforms:
+            platforms.append(platform)
+    return platforms
+
+
+def _requested_platforms(payload: Optional[CollectPayload]) -> List[str]:
+    if not payload:
+        return []
+
+    values: List[str] = []
+    if payload.platforms:
+        values.extend(payload.platforms)
+    if payload.platform:
+        values.extend([part.strip() for part in payload.platform.split(",")])
+
+    platforms = []
+    for value in values:
+        platform = str(value or "").lower().strip()
+        if not platform or platform == "all":
+            continue
+        if platform in COLLECTOR_PLATFORMS and platform not in platforms:
+            platforms.append(platform)
+    return platforms
+
+
 async def _collect_xhs_mediacrawler_accounts(account_ids: Optional[List[str]] = None) -> Dict[str, Any]:
-    return {"success": 0, "failed": 0, "errors": []}
+    return await _collect_local_collector_accounts("xiaohongshu", account_ids=account_ids)
 
 
 async def _collect_kuaishou_mediacrawler_accounts(account_ids: Optional[List[str]] = None) -> Dict[str, Any]:
-    return {"success": 0, "failed": 0, "errors": []}
+    return await _collect_local_collector_accounts("kuaishou", account_ids=account_ids)
 
 @router.get("/", summary="获取分析数据", include_in_schema=True)
 @router.get("", include_in_schema=False)
@@ -698,25 +823,49 @@ async def update_video(video_id: int, payload: dict):
         raise HTTPException(status_code=500, detail=str(e))
 
 
+@router.post("/collect", summary="Collect analytics for selected accounts/platforms")
+async def collect_analytics(payload: Optional[CollectPayload] = Body(default=None)):
+    if payload and payload.mode and payload.mode != "accounts":
+        raise HTTPException(status_code=501, detail="Only account-based analytics collection is implemented")
+
+    account_ids = payload.account_ids if payload else None
+    platforms = _requested_platforms(payload)
+    if not platforms:
+        platforms = _platforms_from_accounts(account_ids=account_ids)
+
+    if not platforms:
+        return {
+            "success": False,
+            "data": {"total": 0, "success": 0, "failed": 0, "details": []},
+            "message": "没有找到可采集的有效账号",
+            "error": "没有找到可采集的有效账号",
+        }
+
+    combined: Dict[str, Any] = {"total": 0, "success": 0, "failed": 0, "details": []}
+    for platform in platforms:
+        result = await _collect_platform_data(platform, account_ids=account_ids)
+        counts = _collection_counts(result)
+        combined["total"] += counts["total"]
+        combined["success"] += counts["success"]
+        combined["failed"] += counts["failed"]
+        combined["details"].append(
+            {
+                "platform": platform,
+                "label": PLATFORM_LABELS.get(platform, platform),
+                **result,
+            }
+        )
+
+    return _collection_response("all", combined)
+
+
 @router.post("/collect/{platform}", summary="Platform-specific analytics collection (Bilibili ready)")
 async def collect_platform(platform: str, payload: Optional[CollectPayload] = Body(default=None)):
     platform = (platform or "").lower()
     account_ids = payload.account_ids if payload else None
 
-    if platform == "bilibili":
-        result = await _collect_bilibili_accounts(account_ids=account_ids)
-        return {"success": True, "data": result, "message": "Bilibili collection completed"}
-    if platform == "douyin":
-        result = await _collect_douyin_tiktok_accounts(account_ids=account_ids)
-        return {"success": True, "data": result, "message": "Douyin collection completed"}
-    if platform == "xiaohongshu":
-        result = await _collect_xhs_mediacrawler_accounts(account_ids=account_ids)
-        return {"success": True, "data": result, "message": "Xiaohongshu collection completed"}
-    if platform == "kuaishou":
-        result = await _collect_kuaishou_mediacrawler_accounts(account_ids=account_ids)
-        return {"success": True, "data": result, "message": "Kuaishou collection completed"}
-
-    raise HTTPException(status_code=501, detail="Not implemented")
+    result = await _collect_platform_data(platform, account_ids=account_ids)
+    return _collection_response(platform, result)
 
 
 class DouyinTiktokCollectPayload(BaseModel):

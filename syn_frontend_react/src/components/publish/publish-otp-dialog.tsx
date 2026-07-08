@@ -11,7 +11,11 @@ type OtpEvent = {
   id: string
   platform?: number
   account?: string
+  account_id?: string
+  account_name?: string
   message?: string
+  code_length?: number
+  task_title?: string
 }
 
 export function PublishOtpDialog() {
@@ -19,15 +23,18 @@ export function PublishOtpDialog() {
   const [event, setEvent] = useState<OtpEvent | null>(null)
   const [code, setCode] = useState("")
   const [submitting, setSubmitting] = useState(false)
+  const expectedLength = event?.code_length || 6
 
-  /*
   useEffect(() => {
-    const timer = setInterval(async () => {
+    let alive = true
+
+    const poll = async () => {
+      if (open || submitting) return
       try {
         const res = await fetch("/api/v1/verification/otp-events", { cache: "no-store" })
         const payload = await res.json().catch(() => ({}))
         const rows: OtpEvent[] = Array.isArray(payload?.events) ? payload.events : []
-        if (rows.length) {
+        if (alive && rows.length) {
           setEvent(rows[0])
           setOpen(true)
           setCode("")
@@ -35,13 +42,20 @@ export function PublishOtpDialog() {
       } catch (error) {
         console.error("Failed to poll otp events", error)
       }
+    }
+
+    poll()
+    const timer = setInterval(async () => {
+      await poll()
     }, 2000)
-    return () => clearInterval(timer)
-  }, [])
-  */
+    return () => {
+      alive = false
+      clearInterval(timer)
+    }
+  }, [open, submitting])
 
   const handleSubmit = async () => {
-    if (!event?.id || code.length !== 6) return
+    if (!event?.id || code.length !== expectedLength) return
     setSubmitting(true)
     try {
       const res = await fetch("/api/v1/verification/submit-code", {
@@ -61,6 +75,8 @@ export function PublishOtpDialog() {
     }
   }
 
+  const accountLabel = event?.account_name || event?.account || event?.id
+
   return (
     <Dialog open={open} onOpenChange={setOpen}>
       <DialogContent className=" border-white/10 max-w-md">
@@ -69,9 +85,17 @@ export function PublishOtpDialog() {
           <p className="text-sm text-white/60">
             {event?.message || "发布需要短信验证，请输入 6 位验证码"}
           </p>
+          {accountLabel ? (
+            <p className="text-sm text-white/80">
+              账号：<span className="font-medium text-white">{accountLabel}</span>
+            </p>
+          ) : null}
+          {event?.task_title ? (
+            <p className="truncate text-xs text-white/50">任务：{event.task_title}</p>
+          ) : null}
         </DialogHeader>
         <div className="flex flex-col items-center gap-4 py-4">
-          <InputOTP maxLength={6} value={code} onChange={setCode}>
+          <InputOTP maxLength={expectedLength} value={code} onChange={setCode}>
             <InputOTPGroup>
               <InputOTPSlot index={0} className="h-12 w-10 rounded-xl border-white/10 bg-neutral-900 text-white" />
               <InputOTPSlot index={1} className="h-12 w-10 rounded-xl border-white/10 bg-neutral-900 text-white" />
@@ -89,7 +113,7 @@ export function PublishOtpDialog() {
           <Button variant="ghost" className="rounded-xl" onClick={() => setOpen(false)}>
             取消
           </Button>
-          <Button className="rounded-xl" disabled={code.length !== 6 || submitting} onClick={handleSubmit}>
+          <Button className="rounded-xl" disabled={code.length !== expectedLength || submitting} onClick={handleSubmit}>
             {submitting ? (
               <>
                 <Loader2 className="mr-2 h-4 w-4 animate-spin" />

@@ -22,6 +22,19 @@ class SubmitCodeRequest(BaseModel):
     code: str
 
 
+@router.get("/otp-events")
+async def get_otp_events():
+    """
+    获取待输入验证码事件
+    前端定时轮询该接口，拿到事件后弹出验证码输入框
+    """
+    events = verification_manager.get_pending_events()
+    return {
+        "success": True,
+        "events": events
+    }
+
+
 
 
 @router.post("/submit-code")

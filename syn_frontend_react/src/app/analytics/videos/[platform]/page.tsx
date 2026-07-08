@@ -1,6 +1,7 @@
 "use client"
 
-import { useEffect, useState, useMemo, Fragment } from "react"
+import { useCallback, useEffect, useState, useMemo, Fragment } from "react"
+import type { ReactNode } from "react"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { useParams, useRouter } from "next/navigation"
 import {
@@ -143,18 +144,18 @@ export default function PlatformVideosPage() {
         refetchInterval: 30000,
     })
 
-    const rawVideos = videosData?.data || []
+    const rawVideos = useMemo(() => videosData?.data || [], [videosData?.data])
     const summary = videosData?.summary || null
 
-    const normalizeCoverUrl = (raw: any) => {
+    const normalizeCoverUrl = useCallback((raw: any) => {
         const url = String(raw || "").trim()
         if (!url) return ""
         if (url.startsWith("//")) return `https:${url}`
         if (url.startsWith("http://")) return `https://${url.slice(7)}`
         return url
-    }
+    }, [])
 
-    const parseRawData = (value: any) => {
+    const parseRawData = useCallback((value: any) => {
         if (!value) return null
         if (typeof value === "object") return value
         if (typeof value !== "string") return null
@@ -163,9 +164,9 @@ export default function PlatformVideosPage() {
         } catch {
             return null
         }
-    }
+    }, [])
 
-    const normalizeVideo = (video: any) => ({
+    const normalizeVideo = useCallback((video: any) => ({
         ...video,
         views: video.views || video.playCount || video.play_count || 0,
         likes: video.likes || video.likeCount || video.like_count || 0,
@@ -189,9 +190,9 @@ export default function PlatformVideosPage() {
         status: video.status || "",
         collected_at: video.collectedAt || video.collected_at || "",
         raw_data: parseRawData(video.raw_data || video.rawData || video.rawData || video.raw_data),
-    })
+    }), [normalizeCoverUrl, parseRawData, platform])
 
-    const videos = useMemo(() => rawVideos.map(normalizeVideo), [rawVideos])
+    const videos = useMemo(() => rawVideos.map(normalizeVideo), [rawVideos, normalizeVideo])
 
     const summaryStats = useMemo(() => {
         if (!summary) {
@@ -256,7 +257,7 @@ export default function PlatformVideosPage() {
     }, [summaryStats, statsFromVideos, videos.length])
 
     // 多维度评分算法 - 综合考虑播放、点赞、评论、收藏、分享
-    const calculateVideoScore = (video: any) => {
+    const calculateVideoScore = useCallback((video: any) => {
         const weights = {
             views: 0.3,      // 播放量权重30%
             likes: 0.25,     // 点赞权重25%
@@ -288,7 +289,7 @@ export default function PlatformVideosPage() {
             normalizedShares * weights.shares
 
         return score
-    }
+    }, [videos])
 
     const sortedVideos = useMemo(() => {
         return [...videos].sort((a: any, b: any) => {
@@ -296,7 +297,7 @@ export default function PlatformVideosPage() {
             const scoreB = calculateVideoScore(b)
             return scoreB - scoreA
         })
-    }, [videos])
+    }, [videos, calculateVideoScore])
 
     const sheetTotalPages = Math.max(1, Math.ceil(sortedVideos.length / sheetPageSize))
     const sheetVideos = useMemo(() => {
@@ -340,15 +341,18 @@ export default function PlatformVideosPage() {
                 body: JSON.stringify({ mode: "accounts", platform }),
             })
             const data = await res.json()
+            const result = data?.data || {}
+            const successCount = Number(result?.success || 0)
+            const failedCount = Number(result?.failed || 0)
 
-            if (data.success || res.ok) {
+            if (res.ok && data?.success !== false && successCount > 0) {
                 toast({
                     title: `${config.label} 数据采集完成`,
-                    description: `已成功同步最新的视频表现数据`,
+                    description: `成功 ${successCount} 个账号${failedCount ? `，失败 ${failedCount} 个账号` : ""}`,
                 })
                 refetch()
             } else {
-                throw new Error(data.error || "采集失败")
+                throw new Error(data?.error || data?.message || "采集失败")
             }
         } catch (error) {
             toast({
@@ -932,7 +936,7 @@ export default function PlatformVideosPage() {
     )
 }
 
-function ScrollArea({ children, className }: { children: React.ReactNode; className?: string }) {
+function ScrollArea({ children, className }: { children: ReactNode; className?: string }) {
     return (
         <div className={cn("overflow-auto", className)}>
             {children}

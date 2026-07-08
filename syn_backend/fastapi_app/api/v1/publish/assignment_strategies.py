@@ -116,7 +116,10 @@ class AssignmentEngine:
     ) -> List[TaskAssignment]:
         """
         策略1: 账号单次发布
-        每个账号只发布1个视频 (min(M, N))
+        每个账号只发布1个视频。
+
+        当素材数少于账号数时，素材会按所选模式复用，保证每个账号都能生成任务。
+        例如：1个视频 + 3个账号 => 3个任务，三个账号各发一次同一个视频。
 
         Args:
             mode: 分配模式
@@ -125,13 +128,15 @@ class AssignmentEngine:
                 - sequential: 顺序分配
         """
         tasks = []
-        num_tasks = min(len(file_ids), len(accounts))
+        if not file_ids or not accounts:
+            return tasks
 
         if mode == "random":
-            # 随机打乱视频，前N个分配给N个账号
-            shuffled_videos = random.sample(file_ids, num_tasks)
-            for account_idx, account in enumerate(accounts[:num_tasks]):
-                file_id = shuffled_videos[account_idx]
+            # 随机打乱视频后分配给每个账号；素材不够时循环复用。
+            shuffled_videos = file_ids[:]
+            random.shuffle(shuffled_videos)
+            for account_idx, account in enumerate(accounts):
+                file_id = shuffled_videos[account_idx % len(shuffled_videos)]
                 file_idx = file_ids.index(file_id)
                 tasks.append(TaskAssignment(
                     file_id=file_id,
@@ -140,7 +145,7 @@ class AssignmentEngine:
                     account_index=account_idx,
                     file_index=file_idx
                 ))
-            logger.debug(f"[AssignmentEngine.one_per_account] Random mode: {num_tasks} tasks")
+            logger.debug(f"[AssignmentEngine.one_per_account] Random mode: {len(tasks)} tasks")
 
         elif mode == "round_robin":
             # 轮询分配：account_0 → video_0, account_1 → video_1, account_2 → video_0, ...
@@ -157,18 +162,18 @@ class AssignmentEngine:
             logger.debug(f"[AssignmentEngine.one_per_account] Round-robin mode: {len(accounts)} tasks")
 
         elif mode == "sequential":
-            # 顺序分配：account_0 → video_0, account_1 → video_1, ...
-            for i in range(num_tasks):
-                account = accounts[i]
-                file_id = file_ids[i]
+            # 顺序分配：account_0 → video_0, account_1 → video_1；素材不够时循环复用。
+            for i, account in enumerate(accounts):
+                file_idx = i % len(file_ids)
+                file_id = file_ids[file_idx]
                 tasks.append(TaskAssignment(
                     file_id=file_id,
                     account_id=account['account_id'],
                     platform=account.get('platform_code', 0),
                     account_index=i,
-                    file_index=i
+                    file_index=file_idx
                 ))
-            logger.debug(f"[AssignmentEngine.one_per_account] Sequential mode: {num_tasks} tasks")
+            logger.debug(f"[AssignmentEngine.one_per_account] Sequential mode: {len(tasks)} tasks")
 
         else:
             logger.warning(f"[AssignmentEngine.one_per_account] Unknown mode '{mode}', using random")

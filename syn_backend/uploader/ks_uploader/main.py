@@ -508,7 +508,8 @@ class KSVideo(object):
 
         browser = await playwright.chromium.launch(**launch_kwargs)
         context = await browser.new_context(**build_context_options(storage_state=f"{self.account_file}"))
-        context = await set_init_script(context)
+        # Kuaishou closes the connection when the shared stealth script is injected.
+        # Keep this uploader on a plain context so the publish page can load reliably.
 
         # 创建一个新的页面
         page = await context.new_page()

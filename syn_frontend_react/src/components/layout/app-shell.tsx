@@ -5,6 +5,7 @@ import { usePathname } from "next/navigation"
 import { HermesEmbeddedHost } from "@/components/hermes/hermes-embedded-host"
 import { SidebarNew } from "@/components/layout/sidebar-new"
 import { NavbarNew } from "@/components/layout/navbar-new"
+import { PublishOtpDialog } from "@/components/publish/publish-otp-dialog"
 import { Sheet, SheetContent } from "@/components/ui/sheet"
 
 export function AppShell({ children }: { children: React.ReactNode }) {
@@ -56,6 +57,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           <HermesEmbeddedHost active={hermesActive} />
         </main>
       </div>
+      <PublishOtpDialog />
     </div>
   )
 }

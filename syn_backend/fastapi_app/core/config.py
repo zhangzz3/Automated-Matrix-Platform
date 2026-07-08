@@ -117,6 +117,7 @@ class Settings(BaseSettings):
     # 安全配置（可选）
     SECRET_KEY: str = "your-secret-key-change-in-production"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 60 * 24  # 24小时
+    PUBLISH_API_KEY: str = ""  # 外部视频创作系统调用发布接口时使用；为空则不校验
     
     # AI 服务配置
     SILICONFLOW_API_KEY: str = ""  # 硅基流动 API Key（请通过环境变量注入）

@@ -19,6 +19,22 @@ from ..session_manager import douyin_session_manager
 class DouyinAdapter(PlatformAdapter):
     """抖音登录适配器 (Playwright扫码)"""
 
+    # High-confidence cookies that appear only after Douyin account auth.
+    # Do not include odin_tt here; it can be present before QR confirmation.
+    AUTH_COOKIE_NAMES = {
+        "sessionid",
+        "sessionid_ss",
+        "sid_guard",
+        "sid_tt",
+        "passport_auth_id",
+        "passport_auth_id_ss",
+        "uid_tt",
+        "uid_tt_ss",
+        "sso_uid_tt",
+        "sso_uid_tt_ss",
+        "n_mh",
+    }
+
     def __init__(self, config: Dict[str, Any] = None):
         super().__init__(config)
         self.platform_name = "douyin"
@@ -158,25 +174,53 @@ class DouyinAdapter(PlatformAdapter):
 
         try:
             cookies_list = await context.cookies()
-            cookies_dict = {c["name"]: c["value"] for c in cookies_list}
+            cookies_dict = self._cookies_to_dict(cookies_list)
 
             # 检查关键Cookie
             auth_cookies = {
                 k: v for k, v in cookies_dict.items()
-                if k in ["sessionid", "sessionid_ss", "sid_guard", "sid_tt", "passport_auth_id", "odin_tt"]
-                and v
+                if k in self.AUTH_COOKIE_NAMES and v
             }
 
             # 检查URL状态
             is_on_creator = "creator.douyin.com" in page.url
             on_login_page = "login" in page.url.lower()
 
-            # 提取用户信息
-            user_info = await self._extract_user_info(page, cookies_list)
+            # Extract user info only after auth signals appear. Running DOM
+            # extraction on every QR poll can block the status endpoint.
+            user_info = UserInfo()
+            should_extract_user = bool(auth_cookies) or (is_on_creator and not on_login_page)
+            if should_extract_user:
+                try:
+                    user_info = await asyncio.wait_for(
+                        self._extract_user_info(page, cookies_list),
+                        timeout=5,
+                    )
+                except asyncio.TimeoutError:
+                    logger.warning(f"[Douyin] user_info extraction timed out: session={session_id[:8]}")
+                except Exception as e:
+                    logger.warning(f"[Douyin] user_info extraction failed: {e}")
+
+            if auth_cookies and not user_info.user_id:
+                user_info.user_id = self.account_id or session_id
+            if auth_cookies and not user_info.name:
+                user_info.name = user_info.user_id
+
             has_user = bool(user_info.user_id)
 
+            if not auth_cookies and on_login_page:
+                try:
+                    body_text = await page.inner_text("body", timeout=1000)
+                    if "需在手机上进行确认" in body_text or "取消登录" in body_text:
+                        return LoginResult(
+                            status=LoginStatus.SCANNED,
+                            message="Scanned, confirm login on your phone",
+                        )
+                except Exception:
+                    pass
+
             # 判断登录成功
-            if is_on_creator and not on_login_page and (auth_cookies or has_user):
+            if auth_cookies or (is_on_creator and not on_login_page and has_user):
                 try:
                     full_state = await context.storage_state()
                 except Exception as e:
@@ -227,6 +271,18 @@ class DouyinAdapter(PlatformAdapter):
         return False  # 需要Playwright
 
     # ========== Helper Methods ==========
+
+    @staticmethod
+    def _cookies_to_dict(cookies_list: list) -> Dict[str, str]:
+        cookies: Dict[str, str] = {}
+        for cookie in cookies_list or []:
+            if not isinstance(cookie, dict):
+                continue
+            name = cookie.get("name")
+            value = cookie.get("value")
+            if name and value:
+                cookies[str(name)] = str(value)
+        return cookies
 
     async def _extract_user_info(self, page: Page, cookies_list: list) -> UserInfo:
         """Extract user info from page (DOM + JS)."""
@@ -282,8 +338,24 @@ class DouyinAdapter(PlatformAdapter):
                         user_info.user_id = (
                             js_info.get("uniqueId")
                             or js_info.get("unique_id")
+                            or js_info.get("shortId")
+                            or js_info.get("short_id")
+                            or js_info.get("douyinId")
+                            or js_info.get("douyin_id")
                             or js_info.get("userId")
                             or ""
+                        )
+                        user_info.name = (
+                            js_info.get("nickname")
+                            or js_info.get("name")
+                            or js_info.get("userName")
+                            or user_info.name
+                        )
+                        user_info.avatar = (
+                            js_info.get("avatar")
+                            or js_info.get("avatarUrl")
+                            or js_info.get("avatar_url")
+                            or user_info.avatar
                         )
                         logger.info(f"[Douyin] Fallback to JS userId: {user_info.user_id}")
                 except Exception as e:
