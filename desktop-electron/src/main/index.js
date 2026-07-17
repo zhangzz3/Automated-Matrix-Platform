@@ -14,8 +14,8 @@ log.transports.console.level = 'debug';
 const gotTheLock = app.requestSingleInstanceLock();
 
 if (!gotTheLock) {
-  console.log('Another SynapseAutomation instance is already running. Exiting.');
-  log.info('Another SynapseAutomation instance is already running. Exiting.');
+  console.log('Another 数智自动化平台 instance is already running. Exiting.');
+  log.info('Another 数智自动化平台 instance is already running. Exiting.');
   app.quit();
   process.exit(0);
 }
@@ -57,8 +57,8 @@ class SynapseApp {
   }
 
   async initialize() {
-    console.log('SynapseAutomation is starting...');
-    log.info('SynapseAutomation is starting...');
+    console.log('数智自动化平台 is starting...');
+    log.info('数智自动化平台 is starting...');
 
     // 绛夊緟 Electron 鍑嗗灏辩华
     await app.whenReady();
@@ -119,7 +119,7 @@ class SynapseApp {
     // 5. 璁剧疆搴旂敤浜嬩欢
     this.setupAppEvents();
 
-    log.info('SynapseAutomation startup complete');
+    log.info('数智自动化平台 startup complete');
   }
 
   setupPlaywrightPath() {
@@ -533,7 +533,7 @@ class SynapseApp {
       return false;
     }
 
-    if (this.pythonRuntimeCache.source !== 'synenv') {
+    if (!['embedded', 'synenv'].includes(this.pythonRuntimeCache.source)) {
       return false;
     }
 
@@ -545,8 +545,12 @@ class SynapseApp {
       return this.pythonRuntimeCache;
     }
 
+    const embeddedPython = path.join(this.getResourcesRoot(), 'synenv', '_python', 'python.exe');
     const packagedPython = path.join(this.getResourcesRoot(), 'synenv', 'Scripts', 'python.exe');
     const candidates = [];
+    if (fs.existsSync(embeddedPython)) {
+      candidates.push({ path: embeddedPython, args: [], source: 'embedded' });
+    }
     if (fs.existsSync(packagedPython)) {
       candidates.push({ path: packagedPython, args: [], source: 'synenv' });
     }
@@ -564,7 +568,7 @@ class SynapseApp {
           sitePackagesPath: this.getSynenvSitePackagesPath(),
           error: null
         };
-        if (candidate.source !== 'synenv') {
+        if (!['embedded', 'synenv'].includes(candidate.source)) {
           log.warn('Packaged synenv Python is unavailable; using fallback Python:', candidate.path);
         }
         return this.pythonRuntimeCache;
@@ -1195,7 +1199,7 @@ class SynapseApp {
     }
 
     this.tray = new Tray(this.appIconPath);
-    this.tray.setToolTip('SynapseAutomation');
+    this.tray.setToolTip('数智自动化平台');
     this.refreshTrayMenu();
 
     this.tray.on('click', () => {
@@ -1395,9 +1399,6 @@ class SynapseApp {
         const celeryReady = isServiceReady(status.celery_worker || status.celery);
         const restartInProgress = Boolean(restartState?.data?.restart_in_progress);
 
-        // Hermes sidecars are non-blocking for desktop startup. They may be
-        // absent, disabled, or recover asynchronously, but the packaged app
-        // should still finish booting once the core automation stack is ready.
         if (
           backendReady &&
           workerReady &&
@@ -1549,7 +1550,6 @@ class SynapseApp {
       PYTHONIOENCODING: 'utf-8',
       SYNAPSE_APP_ROOT: appRoot,
       SYNAPSE_RESOURCES_PATH: appRoot,
-      SYNAPSE_HERMES_PYTHON: pythonPath,
       SYNAPSE_RUNTIME_SETTINGS_PATH: this.getRuntimeSettingsPath(),
       PLAYWRIGHT_BROWSERS_PATH: browsersRoot,
       PLAYWRIGHT_HEADLESS: this.runtimeSettings.browserHeadless ? 'true' : 'false',
@@ -1580,20 +1580,6 @@ class SynapseApp {
           fs.mkdirSync(dataDir, { recursive: true });
         }
         env.SYNAPSE_DATA_DIR = dataDir;
-        const hermesRoot = path.join(userDataDir, 'hermes');
-        const hermesHome = path.join(hermesRoot, 'home');
-        const hermesWebUiState = path.join(hermesRoot, 'webui');
-        const hermesWorkspace = path.join(hermesRoot, 'workspace');
-        const hermesConfigRoot = path.join(userDataDir, 'config');
-        [hermesHome, hermesWebUiState, hermesWorkspace, hermesConfigRoot].forEach((dirPath) => {
-          if (!fs.existsSync(dirPath)) {
-            fs.mkdirSync(dirPath, { recursive: true });
-          }
-        });
-        env.SYNAPSE_HERMES_HOME = hermesHome;
-        env.SYNAPSE_HERMES_WEBUI_STATE_DIR = hermesWebUiState;
-        env.SYNAPSE_HERMES_WORKSPACE = hermesWorkspace;
-        env.SYNAPSE_HERMES_CONFIG_ROOT = hermesConfigRoot;
         log.info('  - SYNAPSE_DATA_DIR:', dataDir);
       }
     }
@@ -1816,11 +1802,7 @@ class SynapseApp {
     const candidates = [
       this.repoRoot,
       path.join(this.repoRoot, 'syn_backend'),
-      path.join(this.repoRoot, 'tools', 'hermes-agent'),
-      path.join(this.repoRoot, 'tools', 'hermes-webui'),
       path.join(process.resourcesPath, 'syn_backend'),
-      path.join(process.resourcesPath, 'tools', 'hermes-agent'),
-      path.join(process.resourcesPath, 'tools', 'hermes-webui'),
       path.join(process.resourcesPath, 'services', 'backend'),
       path.join(process.resourcesPath, 'supervisor'),
       path.join(this.repoRoot, 'desktop-electron', 'resources', 'supervisor')
@@ -1847,9 +1829,10 @@ class SynapseApp {
         `$markers = @(${markers})`,
         '$keywords = @(',
         "  'fastapi_app\\\\run.py',",
+        "  'fastapi_app/run.py',",
+        "  'fastapi_app.main:app',",
         "  'playwright_worker\\\\worker.py',",
-        "  'tools\\\\hermes-webui\\\\server.py',",
-        "  'hermes_cli.main',",
+        "  'playwright_worker/worker.py',",
         "  'celery_app',",
         "  'supervisor.py'",
         ')',
@@ -2064,7 +2047,7 @@ class SynapseApp {
     console.log('Using supervisor to manage backend services...');
     log.info('Using supervisor to manage backend services...');
     this.startSupervisor();
-    await this.waitForSupervisorServices(90000, 1500);
+    await this.waitForSupervisorServices(180000, 1500);
     await this.startFrontend(this.buildServiceEnv());
     this.servicesStarted = true;
   }
@@ -2396,8 +2379,28 @@ class SynapseApp {
     }
     const backendPort = this.getBackendPort();
     if (await this.isSynapseBackendOnPort(backendPort)) {
-      log.warn(`Backend already running on port ${backendPort}; skipping start.`);
-      return;
+      const stalePids = this.listListeningPidsByPort(backendPort);
+      const terminated = [];
+      for (const pid of stalePids) {
+        const details = this.getProcessDetails(pid);
+        const commandLine = String(details?.commandLine || '').toLowerCase();
+        const executablePath = String(details?.executablePath || '').toLowerCase();
+        const looksLikeBackend = (
+          commandLine.includes('fastapi_app/run.py') ||
+          commandLine.includes('fastapi_app\\run.py') ||
+          commandLine.includes('fastapi_app.main:app') ||
+          executablePath.includes('backend.exe')
+        );
+        if (looksLikeBackend && this.terminateProcessByPid(pid)) {
+          terminated.push(pid);
+        }
+      }
+      if (terminated.length === 0) {
+        log.warn(`Backend already running on port ${backendPort}; skipping start.`);
+        return;
+      }
+      log.warn(`Terminated stale backend process(es) on port ${backendPort}: ${terminated.join(', ')}`);
+      await new Promise((resolve) => setTimeout(resolve, 1000));
     }
     const backendDir = this.getBackendDir();
     const backendExe = this.getServiceExe('backend');
@@ -2864,18 +2867,6 @@ class SynapseApp {
         celery_worker: {
           running: this.celeryProcess !== null && !this.celeryProcess.killed,
           pid: this.celeryProcess?.pid
-        },
-        hermes_gateway: {
-          running: false,
-          pid: null,
-        },
-        hermes_dashboard: {
-          running: false,
-          pid: null,
-        },
-        hermes_webui: {
-          running: false,
-          pid: null,
         }
       };
     });
@@ -2906,18 +2897,6 @@ class SynapseApp {
             celery_worker: {
               running: this.celeryProcess !== null && !this.celeryProcess.killed,
               pid: this.celeryProcess?.pid
-            },
-            hermes_gateway: {
-              running: false,
-              pid: null,
-            },
-            hermes_dashboard: {
-              running: false,
-              pid: null,
-            },
-            hermes_webui: {
-              running: false,
-              pid: null,
             }
           };
         }
@@ -2930,16 +2909,10 @@ class SynapseApp {
         };
         const workerStatus = payload.playwright_worker || payload.worker || { running: false, pid: null, external: false };
         const celeryStatus = payload.celery_worker || payload.celery || { running: false, pid: null, external: false };
-        const gatewayStatus = payload.hermes_gateway || payload.gateway || { running: false, pid: null, external: false };
-        const hermesDashboardStatus = payload.hermes_dashboard || payload.dashboard || { running: false, pid: null, external: false };
-        const hermesWebuiStatus = payload.hermes_webui || payload.webui || { running: false, pid: null, external: false };
         return {
           backend: payload.backend || { running: false, pid: null, external: false },
           playwright_worker: workerStatus,
           celery_worker: celeryStatus,
-          hermes_gateway: gatewayStatus,
-          hermes_dashboard: hermesDashboardStatus,
-          hermes_webui: hermesWebuiStatus,
           frontend: payload.frontend,
           supervisor: {
             running: this.supervisorProcess !== null && !this.supervisorProcess.killed,

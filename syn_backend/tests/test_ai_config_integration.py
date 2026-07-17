@@ -58,8 +58,8 @@ def test_model_manager():
         raise AssertionError("Provider instance was not created")
 
 
-async def test_openclaw_agent_config():
-    print("\n--- Test OpenClaw agent config ---")
+async def test_function_calling_config():
+    print("\n--- Test function-calling config ---")
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
     cursor = conn.cursor()
@@ -83,4 +83,4 @@ if __name__ == "__main__":
     setup_test_db()
     test_get_ai_config()
     test_model_manager()
-    asyncio.run(test_openclaw_agent_config())
+    asyncio.run(test_function_calling_config())

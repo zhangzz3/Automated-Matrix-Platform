@@ -27,7 +27,7 @@ export default function TrendsPage() {
     const [isCollecting, setIsCollecting] = useState(false)
 
     const accountIdOf = useCallback((account: any) => {
-        const result = String(account?.id ?? "").trim()
+        const result = String(account?.id ?? account?.account_id ?? account?.accountId ?? "").trim()
         return result
     }, [])
 
@@ -44,6 +44,7 @@ export default function TrendsPage() {
     const accounts = useMemo(() => {
         if (Array.isArray(accountsData)) return accountsData
         if (Array.isArray((accountsData as any)?.data)) return (accountsData as any).data
+        if (Array.isArray((accountsData as any)?.items)) return (accountsData as any).items
         return []
     }, [accountsData])
 
@@ -76,7 +77,12 @@ export default function TrendsPage() {
     }
 
     const videos: VideoAnalytics[] = useMemo(() => analyticsData?.videos || [], [analyticsData?.videos])
-    const chartData = analyticsData?.chartData || []
+    const chartData = useMemo(() => {
+        return (analyticsData?.chartData || []).filter((item: any) => {
+            const dateValue = item?.date
+            return typeof dateValue === "string" && dateValue.trim() && !Number.isNaN(Date.parse(dateValue))
+        })
+    }, [analyticsData?.chartData])
 
     const topVideos = useMemo(() => {
         return [...videos]
@@ -210,12 +216,12 @@ export default function TrendsPage() {
                     </div>
                 </CardHeader>
                 <CardContent>
-                    <AnalyticsChart
-                        data={chartData}
-                        dataKey={METRICS[chartMetric].key}
-                        color={METRICS[chartMetric].color}
-                        title={METRICS[chartMetric].label}
-                    />
+                        <AnalyticsChart
+                            data={chartData}
+                            dataKey={METRICS[chartMetric].key}
+                            color={METRICS[chartMetric].color}
+                            title={METRICS[chartMetric].label}
+                        />
                 </CardContent>
             </Card>
 

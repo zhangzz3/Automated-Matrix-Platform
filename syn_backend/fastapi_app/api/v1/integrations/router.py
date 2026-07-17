@@ -42,6 +42,8 @@ PLATFORM_CODE_MAP = {
     "tiktok_cn": 3,
     "kuaishou": 4,
     "bilibili": 5,
+    "tiktok": 6,
+    "tk": 6,
 }
 
 PLATFORM_NAME_BY_CODE = {
@@ -50,10 +52,11 @@ PLATFORM_NAME_BY_CODE = {
     "3": "douyin",
     "4": "kuaishou",
     "5": "bilibili",
+    "6": "tiktok",
 }
 
 ANALYTICS_DB_PATH = Path(settings.DATABASE_PATH)
-WORK_SYNC_PLATFORMS = {"douyin", "xiaohongshu", "kuaishou"}
+WORK_SYNC_PLATFORMS = {"douyin", "xiaohongshu", "kuaishou", "tiktok"}
 
 
 def require_publish_api_key(
@@ -79,15 +82,15 @@ def normalize_platform(platform: Optional[int | str]) -> Optional[int]:
     if platform is None or platform == "":
         return None
     if isinstance(platform, int):
-        if platform < 1 or platform > 5:
-            raise BadRequestException("platform 必须在 1-5 之间")
+        if platform < 1 or platform > 6:
+            raise BadRequestException("platform 必须在 1-6 之间")
         return platform
 
     value = str(platform).strip().lower()
     if value.isdigit():
         code = int(value)
-        if code < 1 or code > 5:
-            raise BadRequestException("platform 必须在 1-5 之间")
+        if code < 1 or code > 6:
+            raise BadRequestException("platform 必须在 1-6 之间")
         return code
 
     code = PLATFORM_CODE_MAP.get(value)
@@ -218,11 +221,19 @@ def _find_work_for_task(task: Dict[str, Any]) -> Optional[Dict[str, Any]]:
                 FROM video_analytics
                 WHERE platform = ?
                   AND account_id = ?
+                  AND COALESCE(title, '') != ''
                   AND (title = ? OR title LIKE ? OR ? LIKE '%' || title || '%')
-                ORDER BY COALESCE(publish_date, collected_at, last_updated) DESC, id DESC
+                ORDER BY
+                  CASE
+                    WHEN title = ? THEN 0
+                    WHEN title LIKE ? THEN 1
+                    ELSE 2
+                  END,
+                  COALESCE(publish_date, collected_at, last_updated) DESC,
+                  id DESC
                 LIMIT 1
                 """,
-                (platform, account_id, title, f"%{title}%", title),
+                (platform, account_id, title, f"%{title}%", title, title, f"%{title}%"),
             ).fetchone()
             if row:
                 return dict(row)

@@ -10,8 +10,10 @@ import {
   LayoutDashboard,
   LayoutGrid,
   Menu,
+  MessageCircleReply,
   Search,
   Settings,
+  Sparkles,
   TrendingUp,
   UsersRound,
   Video,
@@ -20,7 +22,6 @@ import { usePathname, useRouter, useSearchParams } from "next/navigation"
 import { motion } from "framer-motion"
 import debounce from "lodash.debounce"
 
-import { HermesLogoIcon } from "@/components/hermes-logo-icon"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -74,6 +75,14 @@ const ROUTE_CATALOG: SearchRoute[] = [
     href: "/ip-pool",
     icon: Globe,
     keywords: ["ip", "proxy", "network", "资源池", "代理"],
+  },
+  {
+    category: "养号",
+    label: "养号管理",
+    description: "管理人设、账号关联、关键词辅助任务和养号记录",
+    href: "/account-warmup",
+    icon: Sparkles,
+    keywords: ["warmup", "persona", "douyin", "养号", "人设", "账号关联"],
   },
   {
     category: "分发",
@@ -141,6 +150,14 @@ const ROUTE_CATALOG: SearchRoute[] = [
   },
   {
     category: "数据",
+    label: "TikTok 视频数据",
+    description: "打开 TikTok 视频分析页",
+    href: "/analytics/videos/tiktok",
+    icon: Video,
+    keywords: ["tiktok", "tk", "video", "analytics", "视频数据"],
+  },
+  {
+    category: "数据",
     label: "数据趋势",
     description: "查看趋势和变化曲线",
     href: "/analytics/trends",
@@ -149,11 +166,11 @@ const ROUTE_CATALOG: SearchRoute[] = [
   },
   {
     category: "智能",
-    label: "Hermes Agent",
-    description: "进入 Hermes 智能助手",
-    href: "/ai-agent",
-    icon: HermesLogoIcon,
-    keywords: ["hermes", "agent", "ai", "助手", "智能"],
+    label: "评论回复",
+    description: "打开评论自动回复",
+    href: "/comment-replies",
+    icon: MessageCircleReply,
+    keywords: ["comments", "reply", "auto reply", "评论", "回复", "自动回复"],
   },
   {
     category: "系统",
@@ -165,7 +182,7 @@ const ROUTE_CATALOG: SearchRoute[] = [
   },
 ]
 
-const CATEGORY_ORDER = ["概览", "资源", "分发", "数据", "智能", "系统"] as const
+const CATEGORY_ORDER = ["概览", "资源", "养号", "分发", "数据", "智能", "系统"] as const
 
 function buildSearchUrl(pathname: string, searchParams: URLSearchParams, term: string) {
   const params = new URLSearchParams(searchParams.toString())

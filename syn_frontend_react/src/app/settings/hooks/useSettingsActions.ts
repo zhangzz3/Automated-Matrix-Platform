@@ -44,9 +44,6 @@ interface RuntimeStatus {
   supervisor?: ServiceStatus
   playwright_worker?: ServiceStatus
   celery_worker?: ServiceStatus
-  hermes_gateway?: ServiceStatus
-  hermes_dashboard?: ServiceStatus
-  hermes_webui?: ServiceStatus
   [key: string]: ServiceStatus | undefined
 }
 

@@ -31,6 +31,7 @@ PLATFORM_BROWSER_DEFAULTS: Dict[str, str] = {
     "xiaohongshu": "chromium",
     "channels": "chromium",
     "bilibili": "chromium",
+    "tiktok": "chromium",
 }
 
 

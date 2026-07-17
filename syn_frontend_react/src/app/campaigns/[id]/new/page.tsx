@@ -23,6 +23,7 @@ const PLATFORM_OPTIONS = [
   { value: "redbook", label: "小红书", code: 1 },
   { value: "tencent", label: "视频号", code: 2 },
   { value: "bilibili", label: "B站", code: 5 },
+  { value: "tiktok", label: "TikTok", code: 6 },
 ] as const
 
 type PlatformValue = (typeof PLATFORM_OPTIONS)[number]["value"]
@@ -77,8 +78,8 @@ export default function CampaignPackageBuilderPage() {
   })
 
   const plan = planResponse
-  const accounts = accountsResponse ?? []
-  const materials = materialsResponse ?? []
+  const accounts = useMemo(() => accountsResponse ?? [], [accountsResponse])
+  const materials = useMemo(() => materialsResponse ?? [], [materialsResponse])
 
   const planPlatforms: PlatformValue[] = useMemo(() => {
     const raw = plan?.platforms ?? []

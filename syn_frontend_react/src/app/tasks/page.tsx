@@ -906,7 +906,10 @@ export default function TasksPage() {
                             {task.material_name || task.material_id || "-"}
                           </TableCell>
                           <TableCell className="text-xs text-white/70">
-                            {new Date(task.created_at).toLocaleString()}
+                            {(() => {
+                              const date = new Date(task.created_at)
+                              return Number.isNaN(date.getTime()) ? "-" : date.toLocaleString()
+                            })()}
                           </TableCell>
                           <TableCell className="text-right">
                             <div className="flex justify-end gap-2">

@@ -308,6 +308,7 @@ async def poll_login_status(session_id: str = Query(..., description="鐧诲綍�
                 "user_info": result.get("user_info", {}) or {},
                 "full_state": result.get("full_state")
             }
+            user_info = data["user_info"] or {}
 
             # 鈿狅笍 淇2: 浼樺寲 enrich_account 璋冪敤閫昏緫锛岄伩鍏嶄笉蹇呰鐨勪簩娆℃祻瑙堝櫒鍚姩
             # 璇存槑锛歱oll_status 涓凡缁忓湪棣栨娴忚鍣ㄤ細璇濅腑鎻愬彇浜?user_info锛?
@@ -315,7 +316,6 @@ async def poll_login_status(session_id: str = Query(..., description="鐧诲綍�
             try:
                 from config.conf import PLAYWRIGHT_HEADLESS
 
-                user_info = data["user_info"] or {}
                 full_state = data.get("full_state")
 
                 def _is_blank(value: Any) -> bool:
@@ -441,6 +441,8 @@ async def poll_login_status(session_id: str = Query(..., description="鐧诲綍�
                 await _save_kuaishou_login(session, data)
             elif platform == PlatformType.TENCENT:
                 await _save_tencent_login(session, data)
+            elif platform == PlatformType.TIKTOK:
+                await _save_tiktok_login(session, data)
 
             del login_sessions[session_id]
 
@@ -754,6 +756,71 @@ async def _save_kuaishou_login(session: dict, login_data: dict):
 
     except Exception as e:
         logger.error(f"[Login] Save Kuaishou login failed: {e}")
+        raise
+
+
+async def _save_tiktok_login(session: dict, login_data: dict):
+    """Save TikTok login data."""
+    try:
+        account_id = session["account_id"]
+        cookies_list = _normalize_cookie_list(login_data.get("cookies"))
+        user_info = login_data.get("user_info", {}) or {}
+        full_state = login_data.get("full_state")
+
+        cookies_dir = Path(settings.COOKIE_FILES_DIR)
+        cookies_dir.mkdir(parents=True, exist_ok=True)
+        account_file = cookies_dir / f"tiktok_{account_id}.json"
+
+        if full_state:
+            cookie_data = full_state
+            cookie_data["user_info"] = user_info
+        else:
+            cookie_data = {
+                "cookies": cookies_list,
+                "user_info": user_info,
+            }
+
+        user_info = _fill_user_info_from_cookie("tiktok", cookie_data, user_info)
+
+        final_user_id = user_info.get("user_id") or ""
+        if final_user_id:
+            final_file = cookies_dir / f"tiktok_{final_user_id}.json"
+        else:
+            final_file = account_file
+
+        with open(account_file, "w", encoding="utf-8") as f:
+            json.dump(cookie_data, f, ensure_ascii=False, indent=2)
+
+        if final_file != account_file:
+            try:
+                if final_file.exists():
+                    final_file.unlink()
+                account_file.replace(final_file)
+            except Exception:
+                pass
+            account_file = final_file
+
+        account_details = {
+            "id": account_id,
+            "name": _choose_name(user_info, "tiktok", account_id),
+            "status": "valid",
+            "cookie": cookie_data,
+            "user_id": user_info.get("user_id", ""),
+            "avatar": user_info.get("avatar", ""),
+            "note": "-",
+        }
+        _merge_from_cookie_file(account_details, account_file, "tiktok")
+
+        try:
+            from myUtils.cookie_manager import cookie_manager
+
+            cookie_manager.add_account(platform_name="tiktok", account_details=account_details)
+        except Exception as e:
+            logger.warning(f"[Login] Cookie manager update failed: {e}")
+        _ensure_account_persisted("tiktok", account_id, account_details, account_file)
+
+    except Exception as e:
+        logger.error(f"[Login] Save TikTok login failed: {e}")
         raise
 
 async def _save_tencent_login(session: dict, login_data: dict):

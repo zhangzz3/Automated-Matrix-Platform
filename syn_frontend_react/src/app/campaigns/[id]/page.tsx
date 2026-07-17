@@ -52,6 +52,7 @@ export default function CampaignDetailPage() {
         xiaohongshu: "小红书",
         bilibili: "B站",
         channels: "视频号",
+        tiktok: "TikTok",
     }
 
     // Group tasks by platform

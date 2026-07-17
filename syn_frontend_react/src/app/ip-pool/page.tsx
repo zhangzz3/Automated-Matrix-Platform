@@ -98,6 +98,8 @@ interface ProxyIP {
 
 interface IPStats {
     total: number
+    total_with_direct?: number
+    direct?: number
     available: number
     in_use: number
     failed: number
@@ -108,8 +110,10 @@ interface IPStats {
 
 interface Account {
     id: string
+    account_id?: string | number
     platform: string
     name: string
+    nickname?: string
     avatar_url?: string
 }
 
@@ -294,6 +298,13 @@ export default function IPPoolPage() {
 
     const ips: ProxyIP[] = ipListResponse?.result?.items || []
     const accounts: Account[] = accountsResponse?.result?.items || accountsResponse?.items || []
+    const isDirectIP = (ip: ProxyIP) => ip.protocol === "direct"
+    const directCount = stats?.direct ?? ips.filter(isDirectIP).length
+    const healthPercent = (ip: ProxyIP) => {
+        if (isDirectIP(ip)) return 0
+        if (ip.total_used === 0) return 0
+        return ip.success_rate || 0
+    }
 
     // Add IP Form State
     const [addForm, setAddForm] = useState({
@@ -306,7 +317,7 @@ export default function IPPoolPage() {
         max_bindings: 30
     })
 
-    const [qgLink, setQgLink] = useState("https://exclusive.proxy.qg.net/replace?key=880E8B24&num=1&area=&isp=0&format=json&distinct=false&keep_alive=1440")
+    const [qgLink, setQgLink] = useState("")
 
     return (
         <div className="space-y-8 px-4 py-4 md:px-6 md:py-6">
@@ -338,10 +349,10 @@ export default function IPPoolPage() {
             {/* Stats */}
             <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-4">
                 <StatsCard
-                    title="总IP数量"
+                    title="代理IP数量"
                     value={stats?.total || 0}
                     icon={Server}
-                    description={`${stats?.available || 0} 可用`}
+                    description={`${stats?.available || 0} 可用，${directCount} 直连配置`}
                 />
                 <StatsCard
                     title="总绑定账号"
@@ -387,8 +398,12 @@ export default function IPPoolPage() {
                                 <TableRow key={ip.id} className="hover:bg-white/5 border-white/10">
                                     <TableCell>
                                         <div className="flex flex-col">
-                                            <span className="font-medium">{ip.ip}:{ip.port}</span>
-                                            <span className="text-xs text-muted-foreground uppercase">{ip.protocol}</span>
+                                            <span className="font-medium">
+                                                {isDirectIP(ip) ? "本机直连" : `${ip.ip}:${ip.port}`}
+                                            </span>
+                                            <span className="text-xs text-muted-foreground uppercase">
+                                                {isDirectIP(ip) ? "DIRECT - 不使用代理" : ip.protocol}
+                                            </span>
                                         </div>
                                     </TableCell>
                                     <TableCell>
@@ -409,12 +424,14 @@ export default function IPPoolPage() {
                                             variant="secondary"
                                             className={cn(
                                                 "text-xs",
-                                                ip.status === 'available' && "bg-emerald-500/15 text-emerald-400 border-emerald-500/30",
+                                                isDirectIP(ip) && "bg-zinc-500/15 text-zinc-300 border-zinc-500/30",
+                                                !isDirectIP(ip) && ip.status === 'available' && "bg-emerald-500/15 text-emerald-400 border-emerald-500/30",
                                                 ip.status === 'failed' && "bg-red-500/15 text-red-400 border-red-500/30",
                                                 ip.status === 'banned' && "bg-orange-500/15 text-orange-400 border-orange-500/30",
                                             )}
                                         >
-                                            {ip.status === 'available' ? '可用' :
+                                            {isDirectIP(ip) ? '直连' :
+                                                ip.status === 'available' ? '可用' :
                                                 ip.status === 'failed' ? '失效' :
                                                     ip.status === 'banned' ? '封禁' : ip.status}
                                         </Badge>
@@ -425,14 +442,15 @@ export default function IPPoolPage() {
                                                 <div
                                                     className={cn(
                                                         "h-full rounded-full",
-                                                        (ip.success_rate > 80 || (ip.status === 'available' && ip.total_used === 0)) ? "bg-emerald-500" :
-                                                            ip.success_rate > 50 ? "bg-yellow-500" : "bg-red-500"
+                                                        isDirectIP(ip) ? "bg-zinc-500" :
+                                                            healthPercent(ip) > 80 ? "bg-emerald-500" :
+                                                                healthPercent(ip) > 50 ? "bg-yellow-500" : "bg-red-500"
                                                     )}
-                                                    style={{ width: `${(ip.status === 'available' && ip.total_used === 0) ? 100 : ip.success_rate}%` }}
+                                                    style={{ width: `${isDirectIP(ip) ? 100 : healthPercent(ip)}%` }}
                                                 />
                                             </div>
                                             <span className="text-xs text-muted-foreground">
-                                                {(ip.status === 'available' && ip.total_used === 0) ? '100' : ip.success_rate}%
+                                                {isDirectIP(ip) ? '不计入' : `${healthPercent(ip)}%`}
                                             </span>
                                         </div>
                                     </TableCell>
@@ -444,7 +462,11 @@ export default function IPPoolPage() {
                                         </div>
                                     </TableCell>
                                     <TableCell className="text-xs text-muted-foreground">
-                                        {ip.last_check_at ? new Date(ip.last_check_at).toLocaleString() : '-'}
+                                        {(() => {
+                                            if (!ip.last_check_at) return '-'
+                                            const date = new Date(ip.last_check_at)
+                                            return Number.isNaN(date.getTime()) ? '-' : date.toLocaleString()
+                                        })()}
                                     </TableCell>
                                     <TableCell className="text-right">
                                         <DropdownMenu>
@@ -518,23 +540,23 @@ export default function IPPoolPage() {
                     <DialogHeader>
                         <DialogTitle>{replaceTargetIP ? `更换 IP: ${replaceTargetIP.ip}` : "添加代理IP"}</DialogTitle>
                         <DialogDescription>
-                            {replaceTargetIP ? "提取新IP后，系统将自动迁移原IP绑定的账号并删除原IP。" : "支持本机直连、青果API提取或手动添加方式。"}
+                            {replaceTargetIP ? "提取新IP后，系统将自动迁移原IP绑定的账号并删除原IP。" : "支持代理服务商API提取、手动添加代理，或登记本机直连。"}
                         </DialogDescription>
                     </DialogHeader>
 
                     {/* Quick Action for Local Direct */}
-                    <div className="bg-emerald-500/10 border border-emerald-500/20 rounded-lg p-3 mb-4 flex items-center justify-between">
+                    <div className="bg-zinc-500/10 border border-white/10 rounded-lg p-3 mb-4 flex items-center justify-between">
                         <div className="flex items-center gap-2">
-                            <ShieldCheck className="h-5 w-5 text-emerald-400" />
+                            <ShieldCheck className="h-5 w-5 text-zinc-300" />
                             <div className="text-sm">
-                                <span className="font-medium text-emerald-400 block">推荐方案：本机直连</span>
-                                <span className="text-white/50 text-xs">使用本地宽带，最安全稳定的防关联方案</span>
+                                <span className="font-medium text-zinc-200 block">本机直连不是代理IP</span>
+                                <span className="text-white/50 text-xs">仅用于登记账号不走代理的绑定关系</span>
                             </div>
                         </div>
                         <Button
                             size="sm"
                             variant="secondary"
-                            className="bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-400 border-none"
+                            className="bg-white/10 hover:bg-white/15 text-zinc-100 border-none"
                             onClick={() => {
                                 setAddForm({
                                     ip: "127.0.0.1",
@@ -621,6 +643,7 @@ export default function IPPoolPage() {
                                         </SelectTrigger>
                                         <SelectContent>
                                             <SelectItem value="http">HTTP</SelectItem>
+                                            <SelectItem value="https">HTTPS</SelectItem>
                                             <SelectItem value="socks5">SOCKS5</SelectItem>
                                             <SelectItem value="direct">本机直连 (Direct)</SelectItem>
                                         </SelectContent>
@@ -644,6 +667,30 @@ export default function IPPoolPage() {
                                 </div>
                             </div>
 
+                            {addForm.protocol !== "direct" && (
+                                <div className="grid grid-cols-2 gap-4">
+                                    <div className="space-y-2">
+                                        <Label>代理用户名（可选）</Label>
+                                        <Input
+                                            value={addForm.username}
+                                            onChange={e => setAddForm(prev => ({ ...prev, username: e.target.value }))}
+                                            placeholder="需要账号密码时填写"
+                                            autoComplete="off"
+                                        />
+                                    </div>
+                                    <div className="space-y-2">
+                                        <Label>代理密码（可选）</Label>
+                                        <Input
+                                            type="password"
+                                            value={addForm.password}
+                                            onChange={e => setAddForm(prev => ({ ...prev, password: e.target.value }))}
+                                            placeholder="需要账号密码时填写"
+                                            autoComplete="new-password"
+                                        />
+                                    </div>
+                                </div>
+                            )}
+
                             <div className="space-y-2">
                                 <Label>最大绑定数</Label>
                                 <Input
@@ -660,7 +707,7 @@ export default function IPPoolPage() {
                         {addMode === 'qingguo' ? (
                             <Button
                                 onClick={() => fetchQingGuoMutation.mutate({ url: qgLink })}
-                                disabled={fetchQingGuoMutation.isPending}
+                                disabled={fetchQingGuoMutation.isPending || !qgLink.trim()}
                             >
                                 {fetchQingGuoMutation.isPending ? (
                                     <RefreshCcw className="mr-2 h-4 w-4 animate-spin" />
@@ -670,10 +717,16 @@ export default function IPPoolPage() {
                                 立即提取
                             </Button>
                         ) : (
-                            <Button onClick={() => addIPMutation.mutate({
-                                ...addForm,
-                                port: addForm.port === "" ? 0 : parseInt(addForm.port)
-                            })}>
+                            <Button onClick={() => {
+                                const { type, username, password, ...rest } = addForm
+                                addIPMutation.mutate({
+                                    ...rest,
+                                    username: username.trim() || null,
+                                    password: password.trim() || null,
+                                    ip_type: type,
+                                    port: addForm.port === "" ? 0 : parseInt(addForm.port)
+                                })
+                            }}>
                                 确认添加
                             </Button>
                         )}
@@ -727,26 +780,23 @@ function BindAccountSheet({
         }
 
         allAccounts.forEach(acc => {
-            // 兼容 account_id (API返回) 和 id (类型定义)
-            // @ts-ignore
-            const rawId = acc.account_id || acc.id
+            const rawId = acc.account_id ?? acc.id
             if (rawId === undefined || rawId === null) return
             const idStr = String(rawId)
 
             if (seenIds.has(idStr)) return
 
-            // Ensure ID is set on object for display
-            if (!acc.id) {
-                // @ts-ignore
-                acc.id = idStr
+            const normalizedAccount: Account = {
+                ...acc,
+                id: idStr,
+                name: acc.name || acc.nickname || idStr
             }
 
             // 搜索过滤
             if (searchTerm) {
                 const term = searchTerm.toLowerCase()
 
-                // @ts-ignore
-                const name = acc.name || acc.nickname || ''
+                const name = normalizedAccount.name
                 const matchName = name.toLowerCase().includes(term)
 
                 const matchId = idStr.toLowerCase().includes(term)
@@ -758,7 +808,7 @@ function BindAccountSheet({
 
             const p = acc.platform || 'other'
             if (!groups[p]) groups[p] = []
-            groups[p].push(acc)
+            groups[p].push(normalizedAccount)
         })
         return groups
     }, [allAccounts, searchTerm])

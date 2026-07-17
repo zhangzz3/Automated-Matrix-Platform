@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import type { Metadata, Viewport } from "next";
 import "./globals.css";
 import MSWComponent from "@/components/msw-component";
@@ -7,12 +8,16 @@ import { ThemeProvider } from "@/components/theme-provider";
 import { Toaster } from "@/components/ui/toaster";
 
 export const metadata: Metadata = {
-  title: "SynapseAutomation - 矩阵发布控制台",
-  description: "Synapse Engine · 多平台矩阵调度中心",
+  title: "数智自动化平台",
+  description: "多平台矩阵调度中心",
   appleWebApp: {
     capable: true,
     statusBarStyle: "black-translucent",
-    title: "SynapseAutomation",
+    title: "数智自动化平台",
+  },
+  icons: {
+    icon: "/app-logo.svg",
+    apple: "/logo.png",
   },
 };
 
@@ -27,7 +32,7 @@ export const viewport: Viewport = {
 export default function RootLayout({
   children,
 }: Readonly<{
-  children: React.ReactNode;
+  children: ReactNode;
 }>) {
   return (
     <html lang="zh-CN" suppressHydrationWarning>

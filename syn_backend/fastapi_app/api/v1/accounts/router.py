@@ -33,6 +33,7 @@ _PLATFORM_PROFILE_URLS = {
     "xiaohongshu": "https://creator.xiaohongshu.com/new/home",
     "tencent": "https://channels.weixin.qq.com/platform",
     "channels": "https://channels.weixin.qq.com/platform",
+    "tiktok": "https://www.tiktok.com/tiktokstudio/content",
 }
 
 
@@ -53,7 +54,7 @@ async def list_accounts(
     """
     获取账号列表
 
-    - **platform**: 平台过滤（xiaohongshu/channels/douyin/kuaishou/bilibili）
+    - **platform**: 平台过滤（xiaohongshu/channels/douyin/kuaishou/bilibili/tiktok）
     - **status**: 状态过滤（valid/expired/error/file_missing）
     - **skip**: 跳过数量
     - **limit**: 限制数量（最大1000）

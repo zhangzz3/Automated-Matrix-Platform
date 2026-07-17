@@ -126,6 +126,7 @@ def build_platform_video_url(platform: str, video_id: str) -> Optional[str]:
         "kuaishou": "https://cp.kuaishou.com/article/manage/video",
         "xiaohongshu": "https://creator.xiaohongshu.com/new/note-manager",
         "channels": "https://channels.weixin.qq.com/platform/post/list",
+        "tiktok": "https://www.tiktok.com/tiktokstudio/content",
     }
 
     if not video_id:
@@ -133,7 +134,7 @@ def build_platform_video_url(platform: str, video_id: str) -> Optional[str]:
 
     # DOM fallback ids are local synthetic keys. Open the creator list instead of
     # producing a broken public detail URL.
-    if video_id.startswith(("dy_dom_", "ks_dom_", "xhs_dom_", "channels_dom_")):
+    if video_id.startswith(("dy_dom_", "ks_dom_", "xhs_dom_", "channels_dom_", "tk_dom_")):
         return platform_manage_urls.get(platform)
 
     if platform == "bilibili":
@@ -154,6 +155,8 @@ def build_platform_video_url(platform: str, video_id: str) -> Optional[str]:
         # Channels does not expose a stable public web detail URL for every creator item.
         # Open the creator post list instead of returning a fake broken detail URL.
         return "https://channels.weixin.qq.com/platform/post/list"
+    if platform == "tiktok":
+        return platform_manage_urls.get(platform)
     return None
 
 
@@ -265,11 +268,16 @@ def get_analytics_videos(
                 id,
                 account_id as accountId,
                 video_id as videoId,
-                title,
+                COALESCE(NULLIF(title, ''), '未命名视频') as title,
                 platform,
                 thumbnail,
                 video_url as videoUrl,
-                publish_date as publishDate,
+                COALESCE(
+                    NULLIF(publish_date, ''),
+                    substr(NULLIF(collected_at, ''), 1, 10),
+                    substr(NULLIF(last_updated, ''), 1, 10),
+                    date('now')
+                ) as publishDate,
                 play_count as playCount,
                 like_count as likeCount,
                 comment_count as commentCount,
@@ -279,7 +287,7 @@ def get_analytics_videos(
                 last_updated as lastUpdated
             FROM video_analytics
             {where_clause}
-            ORDER BY publish_date DESC
+            ORDER BY publishDate DESC
             LIMIT ?
         """, params + [limit])
         
@@ -315,15 +323,20 @@ def get_chart_data(
         
         cursor.execute(f"""
             SELECT 
-                publish_date as date,
+                COALESCE(
+                    NULLIF(publish_date, ''),
+                    substr(NULLIF(collected_at, ''), 1, 10),
+                    substr(NULLIF(last_updated, ''), 1, 10),
+                    date('now')
+                ) as date,
                 SUM(play_count) as playCount,
                 SUM(like_count) as likeCount,
                 SUM(comment_count) as commentCount,
                 SUM(collect_count) as collectCount
             FROM video_analytics
             {where_clause}
-            GROUP BY publish_date
-            ORDER BY publish_date ASC
+            GROUP BY date
+            ORDER BY date ASC
         """, params)
         
         rows = cursor.fetchall()
@@ -422,6 +435,7 @@ def upsert_video_analytics_by_key(db_path: Path, *, platform: str, video_id: str
 
         raw_json = json.dumps(data.get("raw_data", {}))
         video_url = data.get("video_url") or build_platform_video_url(platform, video_id)
+        normalized_title = str(data.get("title") or "").strip() or "未命名视频"
 
         if row:
             row_id = int(row["id"])
@@ -432,9 +446,9 @@ def upsert_video_analytics_by_key(db_path: Path, *, platform: str, video_id: str
                     task_id = COALESCE(?, task_id),
                     account_id = COALESCE(?, account_id),
                     video_url = COALESCE(?, video_url),
-                    title = COALESCE(?, title),
-                    thumbnail = COALESCE(?, thumbnail),
-                    publish_date = COALESCE(?, publish_date),
+                    title = COALESCE(NULLIF(?, ''), title, '未命名视频'),
+                    thumbnail = COALESCE(NULLIF(?, ''), thumbnail),
+                    publish_date = COALESCE(NULLIF(?, ''), publish_date),
                     collected_at = ?,
                     play_count = ?,
                     like_count = ?,
@@ -450,7 +464,7 @@ def upsert_video_analytics_by_key(db_path: Path, *, platform: str, video_id: str
                     data.get("task_id"),
                     data.get("account_id"),
                     video_url,
-                    data.get("title"),
+                    normalized_title,
                     data.get("thumbnail"),
                     data.get("publish_date"),
                     data.get("collected_at") or now_beijing_naive().isoformat(sep=" ", timespec="seconds"),
@@ -481,7 +495,7 @@ def upsert_video_analytics_by_key(db_path: Path, *, platform: str, video_id: str
                 platform,
                 video_id,
                 video_url,
-                data.get("title"),
+                normalized_title,
                 data.get("thumbnail"),
                 data.get("publish_date"),
                 data.get("collected_at") or now_beijing_naive().isoformat(sep=" ", timespec="seconds"),

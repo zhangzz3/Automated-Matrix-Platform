@@ -247,19 +247,6 @@ def get_local_runtime_status_payload() -> Dict[str, Any]:
         "celery_worker": _service_status(
             command_needles=("celery", "fastapi_app.tasks.celery_app"),
         ),
-        "hermes_gateway": _service_status(
-            command_needles=("gateway", "hermes"),
-        ),
-        "hermes_dashboard": _service_status(
-            port=int(os.getenv("SYNAPSE_HERMES_DASHBOARD_PORT", "9119")),
-            command_needles=("hermes", "dashboard"),
-            url=f"http://127.0.0.1:{int(os.getenv('SYNAPSE_HERMES_DASHBOARD_PORT', '9119'))}",
-        ),
-        "hermes_webui": _service_status(
-            port=int(os.getenv("SYNAPSE_HERMES_WEBUI_PORT", "9131")),
-            command_needles=("hermes-webui", "server.py"),
-            url=f"http://127.0.0.1:{int(os.getenv('SYNAPSE_HERMES_WEBUI_PORT', '9131'))}",
-        ),
     }
 
 
@@ -1166,7 +1153,7 @@ async def restart_all_services():
 async def restart_service(service_name: str):
     """
     重启指定的服务
-    可用服务: backend, playwright-worker, celery-worker, hermes-gateway
+    可用服务: backend, playwright-worker, celery-worker
     """
     result = await call_supervisor_api(f"/restart/{service_name}", method="POST")
     return result

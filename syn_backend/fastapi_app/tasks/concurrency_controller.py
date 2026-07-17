@@ -47,7 +47,8 @@ class ConcurrencyController:
                 "xiaohongshu": 0,       # 小红书不限制
                 "kuaishou": 0,
                 "bilibili": 0,
-                "channels": 0
+                "channels": 0,
+                "tiktok": 0
             },
             "account_max": 1,           # 每个账号最大1个并发（防止同账号多个发布流程互相抢页面）
             "task_type_max": {          # 任务类型级并发无限制

@@ -1,0 +1,3397 @@
+"""Account warmup accessibility workspace.
+
+The automation in this module is user-started assistive browser control. It is
+bounded by the selected account, persona rules, duration limits, and task records.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import random
+import threading
+import time
+import uuid
+from copy import deepcopy
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+from urllib.parse import quote, unquote
+
+from fastapi import APIRouter, HTTPException, Query
+from pydantic import BaseModel, Field
+
+from ....core import logger, settings
+from myUtils.cookie_manager import cookie_manager
+from platforms.path_utils import resolve_cookie_file
+from utils.playwright_provider import async_playwright
+
+
+router = APIRouter(prefix="/account-warmup", tags=["养号管理"])
+
+BEIJING_TZ = timezone(timedelta(hours=8))
+DATA_PATH = Path(settings.DATA_DIR) / "db" / "account_warmup.json"
+ERROR_SCREENSHOT_DIR = Path(settings.DATA_DIR) / "logs" / "account_warmup_errors"
+_LOCK = threading.RLock()
+_RUNNING_LOCK = threading.RLock()
+_RUNNING_RECORDS: Dict[str, asyncio.Task] = {}
+_WARMUP_RUN_SEMAPHORE: Optional[asyncio.Semaphore] = None
+_WARMUP_BROWSER_START_LOCK: Optional[asyncio.Lock] = None
+_LAST_WARMUP_BROWSER_START_AT = 0.0
+
+
+def _get_warmup_max_concurrency() -> int:
+    raw_value = os.getenv("ACCOUNT_WARMUP_MAX_CONCURRENCY", "10")
+    try:
+        return max(1, int(raw_value))
+    except (TypeError, ValueError):
+        return 10
+
+
+def _get_warmup_start_stagger_range_seconds() -> tuple[int, int]:
+    raw_value = os.getenv("ACCOUNT_WARMUP_START_STAGGER_SECONDS", "10-15")
+    text = str(raw_value or "").strip()
+    if "-" in text:
+        left, right = text.split("-", 1)
+        try:
+            min_seconds = max(0, int(left.strip()))
+            max_seconds = max(min_seconds, int(right.strip()))
+            return min_seconds, max_seconds
+        except (TypeError, ValueError):
+            return 10, 15
+    try:
+        seconds = max(0, int(text))
+        return seconds, seconds
+    except (TypeError, ValueError):
+        return 10, 15
+
+
+def _get_warmup_run_semaphore() -> asyncio.Semaphore:
+    global _WARMUP_RUN_SEMAPHORE
+    if _WARMUP_RUN_SEMAPHORE is None:
+        _WARMUP_RUN_SEMAPHORE = asyncio.Semaphore(_get_warmup_max_concurrency())
+    return _WARMUP_RUN_SEMAPHORE
+
+
+def _get_warmup_browser_start_lock() -> asyncio.Lock:
+    global _WARMUP_BROWSER_START_LOCK
+    if _WARMUP_BROWSER_START_LOCK is None:
+        _WARMUP_BROWSER_START_LOCK = asyncio.Lock()
+    return _WARMUP_BROWSER_START_LOCK
+
+
+async def _wait_for_warmup_browser_start_slot(record_id: str) -> None:
+    global _LAST_WARMUP_BROWSER_START_AT
+    min_seconds, max_seconds = _get_warmup_start_stagger_range_seconds()
+    async with _get_warmup_browser_start_lock():
+        now = time.monotonic()
+        if _LAST_WARMUP_BROWSER_START_AT > 0 and max_seconds > 0:
+            delay_seconds = random.randint(min_seconds, max_seconds)
+            wait_seconds = max(0.0, (_LAST_WARMUP_BROWSER_START_AT + delay_seconds) - now)
+            if wait_seconds > 0:
+                logger.info(
+                    f"[AccountWarmup] browser start stagger record={record_id} wait_seconds={wait_seconds:.1f}"
+                )
+                _update_record_fields(
+                    record_id,
+                    content_note=f"等待浏览器错峰启动，约 {int(wait_seconds)} 秒后打开",
+                )
+                await asyncio.sleep(wait_seconds)
+        _LAST_WARMUP_BROWSER_START_AT = time.monotonic()
+
+
+def _now() -> str:
+    return datetime.now(BEIJING_TZ).isoformat(timespec="seconds")
+
+
+async def _save_error_screenshot(page: Any, record_id: str) -> Optional[str]:
+    if not page:
+        return None
+    try:
+        if getattr(page, "is_closed", None) and page.is_closed():
+            return None
+    except Exception:
+        pass
+    try:
+        ERROR_SCREENSHOT_DIR.mkdir(parents=True, exist_ok=True)
+        timestamp = datetime.now(BEIJING_TZ).strftime("%Y%m%d_%H%M%S")
+        screenshot_path = ERROR_SCREENSHOT_DIR / f"{record_id}_{timestamp}.png"
+        await page.screenshot(path=str(screenshot_path), full_page=False)
+        return str(screenshot_path)
+    except Exception as screenshot_error:
+        logger.warning(f"[AccountWarmup] failed to save error screenshot record={record_id}: {screenshot_error}")
+        return None
+
+
+async def _douyin_comment_verification_required(page: Any) -> bool:
+    try:
+        return bool(await page.evaluate(
+            """() => {
+                const text = document.body.innerText || "";
+                return text.includes("接收短信验证码") ||
+                    text.includes("获取验证码") ||
+                    text.includes("使用原设备扫码") ||
+                    (text.includes("为确保是本人操作") && text.includes("验证码"));
+            }"""
+        ))
+    except Exception:
+        return False
+
+
+async def _wait_for_douyin_comment_verification(page: Any, timeout_seconds: int = 180) -> bool:
+    deadline = time.monotonic() + timeout_seconds
+    while time.monotonic() < deadline:
+        if not await _douyin_comment_verification_required(page):
+            return True
+        await page.wait_for_timeout(3000)
+    return not await _douyin_comment_verification_required(page)
+
+
+DEFAULT_RULES: Dict[str, Any] = {
+    "platform": "douyin",
+    "interaction_mode": "accessibility_auto_assist",
+    "suggestions": {
+        "like": True,
+        "favorite": True,
+        "comment": True,
+        "follow": True,
+        "browse_comment": True,
+        "live_visit": True,
+        "publish": False,
+    },
+    "probabilities": {
+        "like": 0.23,
+        "comment": 0.11,
+        "favorite": 0.12,
+        "follow": 0.1,
+        "browse_comment": 0.5,
+    },
+    "timing": {
+        "browse_min_minutes": 20,
+        "browse_max_minutes": 30,
+        "video_min_seconds": 8,
+        "video_max_seconds": 25,
+        "live_min_seconds": 180,
+        "live_max_seconds": 300,
+        "qualified_watch_seconds": 0,
+        "keyword_switch_min_swipes": 4,
+        "keyword_switch_max_swipes": 8,
+    },
+    "boosts": {
+        "like": 1.15,
+        "comment": 1,
+        "favorite": 1.1,
+        "follow": 1,
+        "browse_comment": 1,
+    },
+    "runtime": {
+        "max_daily_minutes": 60,
+        "allowed_windows": [{"start": "00:00", "end": "12:00"}, {"start": "12:00", "end": "24:00"}],
+        "forbidden_windows": [{"start": "00:00", "end": "06:00"}],
+        "publish_min_time": "19:00",
+        "publish_max_time": "20:00",
+    },
+    "copy_library": {
+        "comment_templates": [
+            "这个知识点讲得很清楚，感谢分享。",
+            "内容比较实用，已经记下来了。",
+        ],
+        "search_keywords": [
+            "育儿科普",
+            "儿童营养",
+            "家庭教育",
+            "宝妈干货",
+            "学习习惯",
+            "儿童健康辟谣",
+            "家庭护理常识",
+            "科学育儿",
+        ],
+        "blocked_keywords": [
+            "搞笑",
+            "娱乐",
+            "剧情",
+            "带货",
+            "直播切片",
+            "玄学",
+            "偏方",
+            "相亲",
+            "电影解说",
+            "游戏",
+        ],
+    },
+}
+
+DEFAULT_STAGE_RULE: Dict[str, Any] = {
+    "suggestions": DEFAULT_RULES["suggestions"],
+    "probabilities": {
+        "like": 0.13,
+        "comment": 0.11,
+        "favorite": 0.12,
+        "follow": 0.1,
+        "browse_comment": 0.11,
+    },
+    "timing": DEFAULT_RULES["timing"],
+    "boosts": DEFAULT_RULES["boosts"],
+    "runtime": DEFAULT_RULES["runtime"],
+}
+
+DEFAULT_RULES["rule_sets"] = {
+    "douyin_1_3": deepcopy(DEFAULT_STAGE_RULE),
+    "douyin_4_7": deepcopy(DEFAULT_STAGE_RULE),
+    "xiaohongshu_1_3": deepcopy(DEFAULT_STAGE_RULE),
+    "xiaohongshu_4_7": deepcopy(DEFAULT_STAGE_RULE),
+}
+DEFAULT_RULES["active_stage"] = "1_3"
+
+
+DEFAULT_PERSONA: Dict[str, Any] = {
+    "id": "persona_baoma_growth",
+    "name": "宝妈-长高",
+    "positioning": "90 后普通工薪全职宝妈，家里有一名 6 岁男宝",
+    "description": "定位于儿童记忆力提升与家庭学习教育领域，面向 3-12 岁孩子家长，持续输出记忆训练、背诵技巧、专注力等内容。",
+    "status": "normal",
+    "sort_order": 0,
+    "business_unit": "",
+    "creator": "系统",
+    "remark": "",
+    "rules": DEFAULT_RULES,
+}
+
+
+def _deep_merge(base: Dict[str, Any], override: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    result = deepcopy(base)
+    if not isinstance(override, dict):
+        return result
+    for key, value in override.items():
+        if isinstance(value, dict) and isinstance(result.get(key), dict):
+            result[key] = _deep_merge(result[key], value)
+        else:
+            result[key] = value
+    return result
+
+
+def _default_store() -> Dict[str, Any]:
+    now = _now()
+    persona = deepcopy(DEFAULT_PERSONA)
+    persona["created_at"] = now
+    persona["updated_at"] = now
+    return {
+        "version": 1,
+        "personas": [persona],
+        "bindings": [],
+        "records": [],
+        "updated_at": now,
+    }
+
+
+def _load_store() -> Dict[str, Any]:
+    with _LOCK:
+        if not DATA_PATH.exists():
+            store = _default_store()
+            _save_store(store)
+            return store
+        try:
+            store = json.loads(DATA_PATH.read_text(encoding="utf-8"))
+            if not isinstance(store, dict):
+                raise ValueError("warmup store root must be object")
+        except Exception as exc:
+            logger.error(f"[AccountWarmup] Failed to read store: {exc}")
+            raise HTTPException(status_code=500, detail="养号配置读取失败")
+
+        store.setdefault("personas", [])
+        store.setdefault("bindings", [])
+        store.setdefault("records", [])
+        if not store["personas"]:
+            seeded = _default_store()
+            store["personas"] = seeded["personas"]
+            store["updated_at"] = _now()
+            _save_store(store)
+        return store
+
+
+def _save_store(store: Dict[str, Any]) -> None:
+    with _LOCK:
+        DATA_PATH.parent.mkdir(parents=True, exist_ok=True)
+        store["updated_at"] = _now()
+        DATA_PATH.write_text(json.dumps(store, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def _public_persona(item: Dict[str, Any]) -> Dict[str, Any]:
+    persona = deepcopy(item)
+    persona["rules"] = _deep_merge(DEFAULT_RULES, persona.get("rules"))
+    for stage_rule in persona["rules"].get("rule_sets", {}).values():
+        if isinstance(stage_rule, dict):
+            stage_rule.pop("copy_library", None)
+    return persona
+
+
+def _find_by_id(items: List[Dict[str, Any]], item_id: str) -> Optional[Dict[str, Any]]:
+    return next((item for item in items if item.get("id") == item_id), None)
+
+
+def _parse_beijing_time(value: Any) -> Optional[datetime]:
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(str(value))
+    except Exception:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=BEIJING_TZ)
+    return parsed.astimezone(BEIJING_TZ)
+
+
+def _warmup_stage_for_account(store: Dict[str, Any], account_id: str) -> tuple[str, int]:
+    account_id = str(account_id or "")
+    started_dates: List[datetime] = []
+    for record in store.get("records", []):
+        if str(record.get("account_id") or "") != account_id:
+            continue
+        started_at = _parse_beijing_time(record.get("started_at") or record.get("created_at"))
+        if started_at:
+            started_dates.append(started_at)
+    if not started_dates:
+        return "1_3", 1
+    first_day = min(started_dates).date()
+    warmup_day = max(1, (datetime.now(BEIJING_TZ).date() - first_day).days + 1)
+    return ("1_3" if warmup_day <= 3 else "4_7"), warmup_day
+
+
+def _stage_label(active_stage: str, warmup_day: int) -> str:
+    stage_name = "1-3 天策略" if active_stage == "1_3" else "4-7 天策略"
+    return f"全自动 · 第 {warmup_day} 天 · {stage_name}"
+
+
+def _reconcile_warmup_records(store: Dict[str, Any]) -> bool:
+    """Close stale running records so the UI and account locks do not get stuck."""
+    now_dt = datetime.now(BEIJING_TZ)
+    changed = False
+    tasks_to_cancel: List[asyncio.Task] = []
+
+    with _RUNNING_LOCK:
+        running_tasks = dict(_RUNNING_RECORDS)
+
+    for record in store.get("records", []):
+        if record.get("status") not in {"queued", "running"}:
+            continue
+
+        record_id = str(record.get("id") or "")
+        task = running_tasks.get(record_id)
+        task_active = bool(task and not task.done())
+        started_at = _parse_beijing_time(record.get("started_at") or record.get("created_at"))
+        updated_at = _parse_beijing_time(record.get("updated_at"))
+        planned_minutes = max(1, min(_safe_int(record.get("planned_minutes"), 20), 240))
+        deadline = started_at + timedelta(minutes=planned_minutes) if started_at else None
+        overdue = record.get("status") == "running" and bool(deadline and now_dt >= deadline + timedelta(seconds=15))
+        orphaned = not task_active and bool(updated_at and now_dt >= updated_at + timedelta(minutes=3))
+
+        if overdue:
+            if task_active and task:
+                tasks_to_cancel.append(task)
+            record["status"] = "finished"
+            record["summary"] = record.get("summary") or "自动辅助执行完成"
+            if str(record.get("summary") or "").startswith("自动辅助执行已启动"):
+                record["summary"] = "自动辅助执行完成"
+            record["content_note"] = "已达到计划时长，自动结束任务"
+            record["finished_at"] = record.get("finished_at") or _now()
+            record["updated_at"] = _now()
+            changed = True
+        elif orphaned:
+            counts = record.get("action_counts") if isinstance(record.get("action_counts"), dict) else {}
+            has_actions = any(int(value or 0) > 0 for value in counts.values())
+            record["status"] = "finished" if has_actions else "failed"
+            record["summary"] = "自动辅助执行完成" if has_actions else "自动辅助执行中断"
+            record["content_note"] = (
+                "任务执行进程已结束，已按现有操作记录自动收口"
+                if has_actions
+                else "后端任务已停止或重启，记录已自动结束，请重新启动任务"
+            )
+            record["finished_at"] = record.get("finished_at") or _now()
+            record["updated_at"] = _now()
+            changed = True
+
+    if tasks_to_cancel:
+        with _RUNNING_LOCK:
+            for task in tasks_to_cancel:
+                try:
+                    task.cancel()
+                except Exception:
+                    pass
+            for record_id, task in list(_RUNNING_RECORDS.items()):
+                if task in tasks_to_cancel:
+                    _RUNNING_RECORDS.pop(record_id, None)
+
+    return changed
+
+
+def _record_status(record_id: str) -> str:
+    try:
+        store = _load_store()
+        if _reconcile_warmup_records(store):
+            _save_store(store)
+        record = _find_by_id(store["records"], record_id)
+        return str(record.get("status") or "") if record else ""
+    except Exception:
+        return ""
+
+
+def _update_record_fields(record_id: str, **updates: Any) -> Optional[Dict[str, Any]]:
+    store = _load_store()
+    record = _find_by_id(store["records"], record_id)
+    if not record:
+        return None
+    counts = updates.pop("action_counts", None)
+    if isinstance(counts, dict):
+        merged = dict(record.get("action_counts") or {})
+        for key, value in counts.items():
+            try:
+                merged[key] = int(value)
+            except Exception:
+                continue
+        record["action_counts"] = merged
+    for key, value in updates.items():
+        if value is not None:
+            record[key] = value
+    record["updated_at"] = _now()
+    _save_store(store)
+    return record
+
+
+def _account_display_name(account: Dict[str, Any]) -> str:
+    for key in ("original_name", "name", "user_id", "account_id"):
+        value = account.get(key)
+        if value:
+            return str(value)
+    return "未命名账号"
+
+
+SUPPORTED_WARMUP_PLATFORMS = {"douyin", "xiaohongshu"}
+PLATFORM_LABELS = {
+    "douyin": "抖音",
+    "xiaohongshu": "小红书",
+}
+PLATFORM_SEARCH_URLS = {
+    "douyin": "https://www.douyin.com/search/{keyword}?type=video",
+    "xiaohongshu": "https://www.xiaohongshu.com/search_result?keyword={keyword}&source=web_search_result_notes",
+}
+PLATFORM_HOME_URLS = {
+    "douyin": "https://creator.douyin.com/creator-micro/home",
+    "xiaohongshu": "https://creator.xiaohongshu.com",
+}
+
+
+def _platform_accounts(platforms: Optional[set[str]] = None) -> List[Dict[str, Any]]:
+    rows = cookie_manager.list_flat_accounts()
+    accounts = []
+    for row in rows:
+        platform = str(row.get("platform") or "").strip().lower()
+        if platforms is not None and platform not in platforms:
+            continue
+        account_id = str(row.get("account_id") or "")
+        if not account_id:
+            continue
+        accounts.append({
+            "account_id": account_id,
+            "name": _account_display_name(row),
+            "user_id": row.get("user_id") or "",
+            "cookie_file": row.get("cookie_file") or row.get("cookieFile") or "",
+            "avatar": row.get("avatar") or "",
+            "status": row.get("status") or "",
+            "platform": platform,
+            "platform_name": PLATFORM_LABELS.get(platform, platform),
+        })
+    return accounts
+
+
+def _douyin_accounts() -> List[Dict[str, Any]]:
+    return _platform_accounts({"douyin"})
+
+
+def _warmup_accounts() -> List[Dict[str, Any]]:
+    return _platform_accounts(SUPPORTED_WARMUP_PLATFORMS)
+
+
+def _account_identity(account: Dict[str, Any]) -> Dict[str, str]:
+    return {
+        "account_id": str(account.get("account_id") or ""),
+        "account_name": str(account.get("name") or ""),
+        "user_id": str(account.get("user_id") or ""),
+        "cookie_file": str(account.get("cookie_file") or account.get("cookieFile") or ""),
+        "platform": str(account.get("platform") or "").strip().lower(),
+    }
+
+
+def _sync_binding_account(binding: Dict[str, Any], account: Dict[str, Any]) -> bool:
+    identity = _account_identity(account)
+    changed = False
+    for source_key, target_key in (
+        ("account_id", "account_id"),
+        ("account_name", "account_name"),
+        ("user_id", "user_id"),
+        ("cookie_file", "cookie_file"),
+        ("platform", "platform"),
+    ):
+        value = identity.get(source_key) or ""
+        if value and binding.get(target_key) != value:
+            binding[target_key] = value
+            changed = True
+    if changed:
+        binding["updated_at"] = _now()
+    return changed
+
+
+def _resolve_binding_account(binding: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    accounts = _warmup_accounts()
+    account_id = str(binding.get("account_id") or "")
+    for account in accounts:
+        if account.get("account_id") == account_id:
+            return account
+
+    platform = str(binding.get("platform") or "").strip().lower()
+    candidates = [item for item in accounts if str(item.get("platform") or "").strip().lower() == platform]
+    if not candidates:
+        return None
+
+    user_id = str(binding.get("user_id") or "")
+    if user_id:
+        matched = [item for item in candidates if str(item.get("user_id") or "") == user_id]
+        if len(matched) == 1:
+            return matched[0]
+
+    cookie_file = str(binding.get("cookie_file") or "")
+    if cookie_file:
+        matched = [
+            item for item in candidates
+            if str(item.get("cookie_file") or item.get("cookieFile") or "") == cookie_file
+        ]
+        if len(matched) == 1:
+            return matched[0]
+
+    account_name = str(binding.get("account_name") or "")
+    if account_name:
+        matched = [item for item in candidates if str(item.get("name") or "") == account_name]
+        if len(matched) == 1:
+            return matched[0]
+
+    if len(candidates) == 1:
+        return candidates[0]
+    return None
+
+
+def _repair_binding_account(store: Dict[str, Any], binding: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    account = _resolve_binding_account(binding)
+    if not account:
+        return None
+    changed = _sync_binding_account(binding, account)
+    new_account_id = str(binding.get("account_id") or "")
+    for record in store.get("records", []):
+        if record.get("binding_id") != binding.get("id"):
+            continue
+        if record.get("account_id") != new_account_id:
+            record["account_id"] = new_account_id
+            record["account_name"] = binding.get("account_name") or record.get("account_name") or ""
+            record["platform"] = binding.get("platform") or record.get("platform") or ""
+            record["updated_at"] = _now()
+            changed = True
+        if record.get("content_note") == "账号不存在；浏览器将保留 3 分钟方便查看卡住位置":
+            record["content_note"] = "账号已重新关联，可重新执行"
+            record["updated_at"] = _now()
+            changed = True
+    if changed:
+        _save_store(store)
+    return account
+
+
+def _safe_int(value: Any, fallback: int) -> int:
+    try:
+        return int(value)
+    except Exception:
+        return fallback
+
+
+def _safe_float(value: Any, fallback: float) -> float:
+    try:
+        return float(value)
+    except Exception:
+        return fallback
+
+
+def _should_act(probability: Any) -> bool:
+    return random.random() < max(0.0, min(1.0, _safe_float(probability, 0.0)))
+
+
+def _choose_comment(rules: Dict[str, Any]) -> str:
+    comments = rules.get("copy_library", {}).get("comment_templates") or []
+    comments = [str(item).strip() for item in comments if str(item).strip()]
+    return random.choice(comments) if comments else ""
+
+
+def _random_ms(min_ms: int, max_ms: int) -> int:
+    return random.randint(max(0, min_ms), max(min_ms, max_ms))
+
+
+async def _human_delay(page: Any, min_ms: int = 300, max_ms: int = 1200) -> None:
+    await page.wait_for_timeout(_random_ms(min_ms, max_ms))
+
+
+def _typing_delay() -> int:
+    return _random_ms(35, 120)
+
+
+def _next_watch_seconds(min_watch: int, max_watch: int, deadline: float) -> int:
+    remaining_seconds = max(0, int(deadline - time.monotonic()))
+    if remaining_seconds <= 0:
+        return 0
+    return min(random.randint(min_watch, max_watch), remaining_seconds)
+
+
+async def _watch_with_natural_motion(page: Any, seconds: int) -> None:
+    if seconds <= 1:
+        await page.wait_for_timeout(max(0, seconds) * 1000)
+        return
+    first_wait = random.randint(1, max(1, seconds - 1))
+    await page.wait_for_timeout(first_wait * 1000)
+    try:
+        size = page.viewport_size or {"width": 1280, "height": 720}
+        await page.mouse.move(
+            random.randint(int(size["width"] * 0.25), int(size["width"] * 0.78)),
+            random.randint(int(size["height"] * 0.22), int(size["height"] * 0.78)),
+            steps=random.randint(4, 12),
+        )
+    except Exception:
+        pass
+    await page.wait_for_timeout(max(1, seconds - first_wait) * 1000)
+
+
+async def _douyin_video_signature(page: Any) -> str:
+    try:
+        return str(await page.evaluate(
+            """() => {
+                const video = document.querySelector('video');
+                const src = video ? (video.currentSrc || video.src || '') : '';
+                const text = (document.body.innerText || '').slice(0, 600);
+                return `${location.href}||${src}||${text}`;
+            }"""
+        ))
+    except Exception:
+        return ""
+
+
+async def _advance_douyin_video(page: Any) -> bool:
+    before = await _douyin_video_signature(page)
+    size = page.viewport_size or {"width": 1280, "height": 720}
+
+    async def changed() -> bool:
+        await _human_delay(page, 1400, 2600)
+        after = await _douyin_video_signature(page)
+        return bool(after and after != before and await _is_douyin_video_page(page))
+
+    try:
+        await page.evaluate("""() => {
+            const active = document.activeElement;
+            if (active && active.blur) active.blur();
+        }""")
+    except Exception:
+        pass
+
+    attempts = [
+        ("click_arrow", None),
+        ("wheel", None),
+        ("pagedown", None),
+        ("js_key", None),
+    ]
+    for action, _ in attempts:
+        try:
+            if action == "click_arrow":
+                await page.mouse.click(int(size["width"] * 0.45), int(size["height"] * 0.45))
+                await _human_delay(page, 250, 800)
+                await page.keyboard.press("ArrowDown")
+            elif action == "wheel":
+                await page.mouse.move(int(size["width"] * 0.46), int(size["height"] * 0.50))
+                await page.mouse.wheel(0, random.randint(850, 1400))
+            elif action == "pagedown":
+                await page.keyboard.press("PageDown")
+            elif action == "js_key":
+                await page.evaluate(
+                    """() => {
+                        for (const target of [document.activeElement, document.body, document, window]) {
+                            if (!target) continue;
+                            target.dispatchEvent(new KeyboardEvent('keydown', {
+                                key: 'ArrowDown',
+                                code: 'ArrowDown',
+                                keyCode: 40,
+                                which: 40,
+                                bubbles: true,
+                                cancelable: true
+                            }));
+                        }
+                    }"""
+                )
+            if await changed():
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def _copy_library_keywords(rules: Dict[str, Any]) -> List[str]:
+    keywords = rules.get("copy_library", {}).get("search_keywords") or []
+    return [str(item).strip() for item in keywords if str(item).strip()]
+
+
+def _copy_library_blocked_keywords(rules: Dict[str, Any]) -> List[str]:
+    keywords = rules.get("copy_library", {}).get("blocked_keywords") or []
+    return [str(item).strip() for item in keywords if str(item).strip()]
+
+
+def _stage_rule_for_platform(rules: Dict[str, Any], platform: str, active_stage: str) -> Dict[str, Any]:
+    rule_sets = rules.get("rule_sets") or {}
+    return (
+        rule_sets.get(f"{platform}_{active_stage}")
+        or rule_sets.get(f"{platform}_1_3")
+        or rules
+    )
+
+
+def _parse_clock_minutes(value: Any) -> Optional[int]:
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        hour_text, minute_text = text.split(":", 1)
+        hour = int(hour_text)
+        minute = int(minute_text)
+    except Exception:
+        return None
+    if hour == 24 and minute == 0:
+        return 24 * 60
+    if hour < 0 or hour > 23 or minute < 0 or minute > 59:
+        return None
+    return hour * 60 + minute
+
+
+def _minute_in_window(minute_of_day: int, start: int, end: int) -> bool:
+    if start == end:
+        return True
+    if start < end:
+        return start <= minute_of_day < end
+    return minute_of_day >= start or minute_of_day < end
+
+
+def _window_active(windows: Any, minute_of_day: int, *, default: bool) -> bool:
+    if not isinstance(windows, list) or not windows:
+        return default
+    matched = False
+    for item in windows:
+        if not isinstance(item, dict):
+            continue
+        start = _parse_clock_minutes(item.get("start"))
+        end = _parse_clock_minutes(item.get("end"))
+        if start is None or end is None:
+            continue
+        if _minute_in_window(minute_of_day, start, end):
+            matched = True
+            break
+    return matched
+
+
+def _runtime_block_reason(rules: Dict[str, Any], platform: str, active_stage: str) -> str:
+    stage_rule = _stage_rule_for_platform(rules, platform, active_stage)
+    runtime = stage_rule.get("runtime") or rules.get("runtime") or {}
+    now_dt = datetime.now(BEIJING_TZ)
+    minute_of_day = now_dt.hour * 60 + now_dt.minute
+    if _window_active(runtime.get("forbidden_windows"), minute_of_day, default=False):
+        return "当前处于禁止运行时段"
+    if not _window_active(runtime.get("allowed_windows"), minute_of_day, default=True):
+        return "当前不在允许运行时段"
+    return ""
+
+
+def _record_day(value: Any) -> str:
+    text = str(value or "")
+    return text[:10] if len(text) >= 10 else ""
+
+
+def _daily_used_minutes(store: Dict[str, Any], account_id: str, *, exclude_record_id: str = "") -> int:
+    today = datetime.now(BEIJING_TZ).date().isoformat()
+    used = 0
+    for record in store.get("records", []):
+        if exclude_record_id and record.get("id") == exclude_record_id:
+            continue
+        if str(record.get("account_id") or "") != account_id:
+            continue
+        if record.get("status") not in {"queued", "running", "finished"}:
+            continue
+        day = _record_day(record.get("started_at") or record.get("created_at"))
+        if day != today:
+            continue
+        used += max(0, _safe_int(record.get("planned_minutes"), 0))
+    return used
+
+
+def _daily_limit_block_reason(
+    store: Dict[str, Any],
+    rules: Dict[str, Any],
+    platform: str,
+    active_stage: str,
+    account_id: str,
+    planned_minutes: int,
+    *,
+    exclude_record_id: str = "",
+) -> str:
+    stage_rule = _stage_rule_for_platform(rules, platform, active_stage)
+    runtime = stage_rule.get("runtime") or rules.get("runtime") or {}
+    max_daily_minutes = _safe_int(runtime.get("max_daily_minutes"), 0)
+    if max_daily_minutes <= 0:
+        return ""
+    used = _daily_used_minutes(store, account_id, exclude_record_id=exclude_record_id)
+    if used + planned_minutes > max_daily_minutes:
+        return f"今日该账号已使用 {used} 分钟，超过每日最多 {max_daily_minutes} 分钟限制"
+    return ""
+
+
+def _validate_record_can_start(
+    store: Dict[str, Any],
+    persona: Dict[str, Any],
+    *,
+    platform: str,
+    active_stage: str,
+    account_id: str,
+    planned_minutes: int,
+    exclude_record_id: str = "",
+) -> str:
+    rules = _public_persona(persona)["rules"]
+    reason = _runtime_block_reason(rules, platform, active_stage)
+    if reason:
+        return reason
+    return _daily_limit_block_reason(
+        store,
+        rules,
+        platform,
+        active_stage,
+        account_id,
+        planned_minutes,
+        exclude_record_id=exclude_record_id,
+    )
+
+
+async def _page_contains_blocked_keyword(page: Any, rules: Dict[str, Any]) -> str:
+    keywords = _copy_library_blocked_keywords(rules)
+    if not keywords:
+        return ""
+    try:
+        page_text = str(await page.evaluate(
+            """() => {
+                const texts = [];
+                const seen = new Set();
+                const viewportWidth = window.innerWidth || 1280;
+                const viewportHeight = window.innerHeight || 720;
+
+                const isVisible = (el) => {
+                    if (!el || el === document.body || el === document.documentElement) return false;
+                    const style = window.getComputedStyle(el);
+                    if (!style || style.display === "none" || style.visibility === "hidden" || Number(style.opacity || 1) === 0) return false;
+                    const rect = el.getBoundingClientRect();
+                    return rect.width > 0 && rect.height > 0 &&
+                        rect.bottom > 0 && rect.right > 0 &&
+                        rect.top < viewportHeight && rect.left < viewportWidth;
+                };
+
+                const addText = (el) => {
+                    if (!isVisible(el) || seen.has(el)) return;
+                    seen.add(el);
+                    const text = (el.innerText || el.textContent || "").replace(/\\s+/g, " ").trim();
+                    if (text.length >= 2 && text.length <= 3000) texts.push(text);
+                };
+
+                const video = document.querySelector("video");
+                if (video) {
+                    let node = video.parentElement;
+                    for (let depth = 0; node && depth < 8; depth += 1, node = node.parentElement) {
+                        addText(node);
+                    }
+                }
+
+                if (texts.length === 0) {
+                    const candidates = Array.from(document.querySelectorAll(
+                        "h1,h2,h3,p,span,a,[class*='title'],[class*='desc'],[class*='caption'],[data-e2e*='title'],[data-e2e*='desc']"
+                    ));
+                    for (const el of candidates) {
+                        if (texts.length >= 80) break;
+                        addText(el);
+                    }
+                }
+
+                return texts.join("\\n").slice(0, 12000);
+            }"""
+        ) or "").lower()
+    except Exception:
+        return ""
+    for keyword in keywords:
+        if keyword.lower() in page_text:
+            return keyword
+    return ""
+
+
+async def _nudge_search_results(page: Any) -> None:
+    """Short scroll used only to load more result cards, not as a viewing action."""
+    try:
+        await page.mouse.wheel(0, random.randint(550, 950))
+    except Exception:
+        pass
+    await _human_delay(page, 900, 1800)
+
+
+async def _click_first(page: Any, selectors: List[str], *, timeout: int = 1200) -> bool:
+    for selector in selectors:
+        try:
+            locator = page.locator(selector)
+            count = await locator.count()
+            if count <= 0:
+                continue
+            for index in range(min(count, 6)):
+                target = locator.nth(index)
+                try:
+                    await target.wait_for(state="visible", timeout=timeout)
+                    await target.click(timeout=timeout)
+                    return True
+                except Exception:
+                    continue
+        except Exception:
+            continue
+    return False
+
+
+async def _fill_first(page: Any, selectors: List[str], text: str, *, timeout: int = 1200) -> bool:
+    for selector in selectors:
+        try:
+            locator = page.locator(selector)
+            count = await locator.count()
+            if count <= 0:
+                continue
+            for index in range(min(count, 6)):
+                target = locator.nth(index)
+                try:
+                    await target.wait_for(state="visible", timeout=timeout)
+                    await target.fill(text, timeout=timeout)
+                    return True
+                except Exception:
+                    try:
+                        await target.click(timeout=timeout)
+                        await _human_delay(page, 250, 900)
+                        await page.keyboard.type(text, delay=_typing_delay())
+                        return True
+                    except Exception:
+                        continue
+        except Exception:
+            continue
+    return False
+
+
+async def _dismiss_douyin_overlays(page: Any) -> None:
+    for selector in [
+        'button:has-text("我知道了")',
+        'button:has-text("知道了")',
+        'text=我知道了',
+        'text=知道了',
+    ]:
+        try:
+            locator = page.locator(selector)
+            count = await locator.count()
+            if count <= 0:
+                continue
+            await _human_delay(page, 150, 700)
+            await locator.nth(0).click(timeout=1200)
+            await _human_delay(page, 400, 1200)
+            return
+        except Exception:
+            continue
+
+
+async def _click_viewport_ratio(page: Any, x_ratio: float, y_ratio: float) -> bool:
+    try:
+        size = page.viewport_size or {"width": 1280, "height": 720}
+        await _human_delay(page, 180, 850)
+        await page.mouse.click(int(size["width"] * x_ratio), int(size["height"] * y_ratio))
+        await _human_delay(page, 450, 1350)
+        return True
+    except Exception:
+        return False
+
+
+async def _point_state(page: Any, x_ratio: float, y_ratio: float) -> str:
+    try:
+        size = page.viewport_size or {"width": 1280, "height": 720}
+        x = int(size["width"] * x_ratio)
+        y = int(size["height"] * y_ratio)
+        return await page.evaluate(
+            """([x, y]) => {
+                let el = document.elementFromPoint(x, y);
+                const parts = [];
+                for (let i = 0; el && i < 7; i += 1, el = el.parentElement) {
+                    parts.push([
+                        el.tagName,
+                        el.getAttribute("class") || "",
+                        el.getAttribute("aria-label") || "",
+                        el.getAttribute("title") || "",
+                        (el.innerText || el.textContent || "").trim().slice(0, 80)
+                    ].join("|"));
+                }
+                return parts.join("\\n");
+            }""",
+            [x, y],
+        )
+    except Exception:
+        return ""
+
+
+async def _click_ratio_and_confirm(page: Any, x_ratio: float, y_ratio: float) -> bool:
+    before = await _point_state(page, x_ratio, y_ratio)
+    clicked = await _click_viewport_ratio(page, x_ratio, y_ratio)
+    if not clicked:
+        return False
+    await _human_delay(page, 700, 1600)
+    after = await _point_state(page, x_ratio, y_ratio)
+    return bool(after and after != before)
+
+
+async def _action_already_active(page: Any, action: str, x_ratio: float, y_ratio: float) -> bool:
+    if action not in {"like", "favorite"}:
+        return False
+    try:
+        size = page.viewport_size or {"width": 1280, "height": 720}
+        x = int(size["width"] * x_ratio)
+        y = int(size["height"] * y_ratio)
+        return bool(await page.evaluate(
+            """([x, y, action]) => {
+                let element = document.elementFromPoint(x, y);
+                let svg = null;
+                if (element && element.tagName && element.tagName.toLowerCase() === "svg") {
+                    svg = element;
+                } else if (element && element.ownerSVGElement) {
+                    svg = element.ownerSVGElement;
+                } else {
+                    for (let depth = 0; element && depth < 4; depth += 1, element = element.parentElement) {
+                        if (element.querySelector) {
+                            svg = element.querySelector("svg");
+                            if (svg) {
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (!svg) {
+                    return false;
+                }
+                const fragments = [];
+                for (const node of [svg, ...Array.from(svg.querySelectorAll("path, polygon, use"))]) {
+                    const style = window.getComputedStyle(node);
+                    fragments.push([
+                        style.color || "",
+                        style.fill || "",
+                        style.stroke || "",
+                        node.getAttribute("fill") || "",
+                        node.getAttribute("stroke") || "",
+                        node.getAttribute("class") || ""
+                    ].join(" "));
+                }
+                const text = fragments.join(" ");
+                const red = /254,\\s*44,\\s*85|255,\\s*44,\\s*85|#fe2c55|#ff2c55|rgb\\(255,\\s*0,\\s*80\\)/i.test(text);
+                const yellow = /255,\\s*196|255,\\s*197|250,\\s*206|#ffc400|#ffc300|rgb\\(255,\\s*196/i.test(text);
+                return action === "like" ? red : yellow;
+            }""",
+            [x, y, action],
+        ))
+    except Exception:
+        return False
+
+
+async def _comment_panel_open(page: Any) -> bool:
+    try:
+        return bool(await page.evaluate(
+            """() => {
+                const text = document.body.innerText || "";
+                return text.includes("全部评论") ||
+                    text.includes("留下你的精彩评论吧") ||
+                    !!document.querySelector('input[placeholder*="精彩评论"], textarea[placeholder*="精彩评论"]');
+            }"""
+        ))
+    except Exception:
+        return False
+
+
+ACTION_MARKERS: Dict[str, List[str]] = {
+    "like": ["S_2Ks3ov", "Np1soFLz", "SrsmYBkS"],
+    "comment": ["YwBJNLMd", "PUzNBYEi", "dbT9NXlC"],
+    "favorite": ["_qEjkVmT", "X1YgncwG", "LsnZUVGg", "X4s4PuNV"],
+}
+
+
+async def _fallback_action_point(page: Any, action: str) -> Dict[str, float]:
+    try:
+        point = await page.evaluate(
+            """(action) => {
+                const width = window.innerWidth || document.documentElement.clientWidth || 1280;
+                const height = window.innerHeight || document.documentElement.clientHeight || 720;
+                const bodyText = document.body.innerText || "";
+                const panelOpen = bodyText.includes("全部评论") || bodyText.includes("留下你的精彩评论吧");
+                let x = width - 42;
+                if (panelOpen) {
+                    const panels = Array.from(document.querySelectorAll("div, aside, section"))
+                        .map((element) => ({ element, rect: element.getBoundingClientRect(), text: element.innerText || element.textContent || "" }))
+                        .filter((item) => item.rect.width > 240 && item.rect.height > height * 0.55 &&
+                            item.rect.left > width * 0.50 &&
+                            (item.text.includes("全部评论") || item.text.includes("留下你的精彩评论吧") || item.text.includes("TA的作品")));
+                    panels.sort((a, b) => a.rect.left - b.rect.left);
+                    if (panels[0]) {
+                        x = panels[0].rect.left - 38;
+                    } else {
+                        x = width * 0.705;
+                    }
+                }
+                const ratios = {
+                    follow: 0.417,
+                    like: 0.482,
+                    comment: 0.585,
+                    favorite: 0.690,
+                    share: 0.795
+                };
+                return {
+                    x: Math.max(0.05, Math.min(0.985, x / width)),
+                    y: ratios[action] || ratios.comment
+                };
+            }""",
+            action,
+        )
+        if isinstance(point, dict) and point.get("x") is not None and point.get("y") is not None:
+            return {"x": float(point["x"]), "y": float(point["y"])}
+    except Exception:
+        pass
+    y_ratios = {"follow": 0.417, "like": 0.482, "comment": 0.585, "favorite": 0.690}
+    return {"x": 0.968, "y": y_ratios.get(action, 0.585)}
+
+
+async def _find_action_point(page: Any, action: str) -> Optional[Dict[str, float]]:
+    if action == "follow":
+        return await _find_follow_plus_point(page)
+    if action == "favorite":
+        return await _find_favorite_star_point(page)
+    markers = ACTION_MARKERS.get(action) or []
+    if not markers:
+        return None
+    try:
+        point = await page.evaluate(
+            """([action, markers]) => {
+                const width = window.innerWidth || document.documentElement.clientWidth || 1280;
+                const height = window.innerHeight || document.documentElement.clientHeight || 720;
+                const minX = width * 0.45;
+                const actionMaxX = action === "comment" ? width * 0.92 : width * 0.995;
+
+                const isVisibleRect = (rect) => rect &&
+                    rect.width >= 4 && rect.height >= 4 &&
+                    rect.right >= minX && rect.left <= actionMaxX &&
+                    rect.bottom >= height * 0.18 && rect.top <= height * 0.92;
+
+                const describeChain = (element) => {
+                    const parts = [];
+                    let node = element;
+                    for (let depth = 0; node && depth < 7; depth += 1, node = node.parentElement) {
+                        parts.push([
+                            node.tagName || "",
+                            node.getAttribute("class") || "",
+                            node.getAttribute("aria-label") || "",
+                            node.getAttribute("title") || "",
+                            (node.innerText || node.textContent || "").trim().slice(0, 80)
+                        ].join("|"));
+                    }
+                    return parts.join("\\n");
+                };
+
+                const matches = (text) => markers.some((marker) => text.includes(marker));
+                const candidates = [];
+                for (const element of document.querySelectorAll("svg, path, span, div, button, [role='button']")) {
+                    const text = describeChain(element);
+                    if (!matches(text)) {
+                        continue;
+                    }
+                    let owner = element;
+                    let bestRect = null;
+                    for (let depth = 0; owner && depth < 6; depth += 1, owner = owner.parentElement) {
+                        const rect = owner.getBoundingClientRect();
+                        if (isVisibleRect(rect)) {
+                            bestRect = rect;
+                        }
+                    }
+                    if (!bestRect || bestRect.width > width * 0.35 || bestRect.height > height * 0.35) {
+                        const rect = element.getBoundingClientRect();
+                        if (!isVisibleRect(rect)) {
+                            continue;
+                        }
+                        bestRect = rect;
+                    }
+                    const x = Math.max(0, Math.min(width - 1, bestRect.left + bestRect.width / 2));
+                    const y = Math.max(0, Math.min(height - 1, bestRect.top + bestRect.height / 2));
+                    if (document.elementFromPoint(x, y)) {
+                        candidates.push({ x, y, width: bestRect.width, height: bestRect.height });
+                    }
+                }
+
+                candidates.sort((a, b) => {
+                    const areaA = a.width * a.height;
+                    const areaB = b.width * b.height;
+                    const rightBias = b.x - a.x;
+                    return areaA - areaB || rightBias;
+                });
+                const picked = candidates[0];
+                if (!picked) {
+                    return null;
+                }
+                return { xRatio: picked.x / width, yRatio: picked.y / height };
+            }""",
+            [action, markers],
+        )
+        if isinstance(point, dict) and point.get("xRatio") is not None and point.get("yRatio") is not None:
+            return {"x": float(point["xRatio"]), "y": float(point["yRatio"])}
+    except Exception:
+        pass
+    return None
+
+
+async def _find_follow_plus_point(page: Any) -> Optional[Dict[str, float]]:
+    fallback = await _fallback_action_point(page, "follow")
+    try:
+        point = await page.evaluate(
+            """(fallback) => {
+                const width = window.innerWidth || document.documentElement.clientWidth || 1280;
+                const height = window.innerHeight || document.documentElement.clientHeight || 720;
+                const targetX = fallback.x * width;
+                const targetY = fallback.y * height;
+                const minX = targetX - 34;
+                const maxX = targetX + 34;
+                const minY = targetY - 28;
+                const maxY = targetY + 28;
+                const candidates = [];
+                for (const element of document.querySelectorAll("div, span, button, svg, path")) {
+                    const rect = element.getBoundingClientRect();
+                    if (!rect || rect.width < 8 || rect.height < 8 || rect.width > 38 || rect.height > 38) {
+                        continue;
+                    }
+                    const x = rect.left + rect.width / 2;
+                    const y = rect.top + rect.height / 2;
+                    if (x < minX || x > maxX || y < minY || y > maxY) {
+                        continue;
+                    }
+                    const style = window.getComputedStyle(element);
+                    const colorText = [
+                        style.backgroundColor || "",
+                        style.color || "",
+                        style.fill || "",
+                        element.getAttribute("fill") || "",
+                        element.getAttribute("class") || "",
+                        element.textContent || ""
+                    ].join(" ");
+                    const looksRed = /254,\\s*44,\\s*85|255,\\s*44,\\s*85|#fe2c55|#ff2c55|rgb\\(255,\\s*0,\\s*80\\)/i.test(colorText);
+                    if (looksRed) {
+                        candidates.push({ x, y, width: rect.width, height: rect.height });
+                    }
+                }
+                candidates.sort((a, b) => {
+                    const lineA = Math.abs(a.y - targetY);
+                    const lineB = Math.abs(b.y - targetY);
+                    return lineA - lineB || b.x - a.x;
+                });
+                const picked = candidates[0];
+                if (picked) {
+                    return { xRatio: picked.x / width, yRatio: picked.y / height };
+                }
+
+                let probe = document.elementFromPoint(targetX, targetY);
+                const fragments = [];
+                for (let depth = 0; probe && depth < 6; depth += 1, probe = probe.parentElement) {
+                    const style = window.getComputedStyle(probe);
+                    fragments.push([
+                        style.backgroundColor || "",
+                        style.color || "",
+                        style.fill || "",
+                        probe.getAttribute("fill") || "",
+                        probe.getAttribute("class") || "",
+                        probe.textContent || "",
+                        Array.from(probe.querySelectorAll("path")).map((path) => path.getAttribute("d") || "").join(" ")
+                    ].join(" "));
+                }
+                const text = fragments.join(" ");
+                const hasRed = /254,\\s*44,\\s*85|255,\\s*44,\\s*85|#fe2c55|#ff2c55|rgb\\(255,\\s*0,\\s*80\\)/i.test(text);
+                if (!hasRed) {
+                    return null;
+                }
+                return { xRatio: fallback.x, yRatio: fallback.y };
+            }""",
+            fallback,
+        )
+        if isinstance(point, dict) and point.get("xRatio") is not None and point.get("yRatio") is not None:
+            return {"x": float(point["xRatio"]), "y": float(point["yRatio"])}
+    except Exception:
+        return None
+    return None
+
+
+async def _find_favorite_star_point(page: Any) -> Optional[Dict[str, float]]:
+    return await _fallback_action_point(page, "favorite")
+
+
+async def _click_action_and_confirm(page: Any, action: str, fallback_y_ratio: float) -> bool:
+    point = await _find_action_point(page, action)
+    if action == "follow" and not point:
+        return False
+    if not point:
+        point = await _fallback_action_point(page, action)
+    x_ratio = point["x"]
+    y_ratio = point["y"] if point else fallback_y_ratio
+    if await _action_already_active(page, action, x_ratio, y_ratio):
+        return False
+    return await _click_ratio_and_confirm(page, x_ratio, y_ratio)
+
+
+async def _open_comment_panel(page: Any) -> bool:
+    if await _comment_panel_open(page):
+        return True
+    if await _click_action_and_confirm(page, "comment", 0.585):
+        await _human_delay(page, 700, 1800)
+    else:
+        point = await _find_action_point(page, "comment")
+        if not point:
+            point = await _fallback_action_point(page, "comment")
+        await _click_viewport_ratio(page, point["x"], point["y"])
+        await _human_delay(page, 700, 1800)
+    return await _comment_panel_open(page)
+
+
+async def _send_comment_in_panel(page: Any, text: str) -> bool:
+    try:
+        size = page.viewport_size or {"width": 1280, "height": 720}
+        before = await page.evaluate("""() => (document.body.innerText || "").length""")
+        filled = bool(await page.evaluate(
+            """(text) => {
+                const width = window.innerWidth || document.documentElement.clientWidth || 1280;
+                const selectors = [
+                    'textarea[placeholder*="精彩评论"]',
+                    'input[placeholder*="精彩评论"]',
+                    'textarea[placeholder*="评论"]',
+                    'input[placeholder*="评论"]',
+                    '[contenteditable="true"]'
+                ];
+                const candidates = selectors
+                    .flatMap((selector) => Array.from(document.querySelectorAll(selector)))
+                    .filter((element) => {
+                        const rect = element.getBoundingClientRect();
+                        const text = [
+                            element.getAttribute("placeholder") || "",
+                            element.getAttribute("aria-label") || "",
+                            element.textContent || ""
+                        ].join(" ");
+                        return rect.width > 20 && rect.height > 12 &&
+                            rect.left > width * 0.62 &&
+                            /评论|精彩/.test(text);
+                    })
+                    .sort((a, b) => b.getBoundingClientRect().top - a.getBoundingClientRect().top);
+                const target = candidates[0];
+                if (!target) {
+                    return false;
+                }
+                target.focus();
+                if (target.isContentEditable) {
+                    target.textContent = text;
+                    target.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: text }));
+                } else {
+                    target.value = text;
+                    target.dispatchEvent(new Event("input", { bubbles: true }));
+                    target.dispatchEvent(new Event("change", { bubbles: true }));
+                }
+                return true;
+            }""",
+            text,
+        ))
+        if not filled:
+            await _human_delay(page, 250, 900)
+            await page.mouse.click(int(size["width"] * 0.80), int(size["height"] * 0.93))
+            await _human_delay(page, 300, 1000)
+            await page.keyboard.type(text, delay=_typing_delay())
+        await _human_delay(page, 450, 1400)
+        sent = bool(await page.evaluate(
+            """() => {
+                const width = window.innerWidth || document.documentElement.clientWidth || 1280;
+                const candidates = Array.from(document.querySelectorAll('button, [role="button"], div, span'))
+                    .filter((element) => {
+                        const rect = element.getBoundingClientRect();
+                        const text = (element.innerText || element.textContent || "").trim();
+                        return text === "发送" &&
+                            rect.width > 8 && rect.height > 8 &&
+                            rect.left > width * 0.62;
+                    })
+                    .sort((a, b) => b.getBoundingClientRect().left - a.getBoundingClientRect().left);
+                const target = candidates[0];
+                if (!target) {
+                    return false;
+                }
+                target.click();
+                return true;
+            }"""
+        ))
+        if not sent:
+            await _human_delay(page, 250, 1000)
+            await page.keyboard.press("Enter")
+            sent = True
+        await _human_delay(page, 1200, 2600)
+        if await _douyin_comment_verification_required(page):
+            logger.warning("[AccountWarmup] Douyin comment verification required, waiting up to 180s")
+            verified = await _wait_for_douyin_comment_verification(page, 180)
+            if not verified:
+                raise RuntimeError("抖音评论触发短信验证码，已等待 3 分钟仍未完成验证，评论未发送")
+            await _human_delay(page, 1200, 2600)
+        after = await page.evaluate("""() => (document.body.innerText || "").length""")
+        return bool(sent and after != before)
+    except RuntimeError:
+        raise
+    except Exception:
+        return False
+
+
+async def _is_douyin_video_page(page: Any) -> bool:
+    try:
+        if "/video/" in page.url or "modal_id=" in page.url:
+            return True
+        return bool(await page.evaluate(
+            """() => {
+                const text = document.body.innerText || "";
+                return text.includes("发一条友好的弹幕吧") ||
+                    text.includes("留下你的精彩评论吧") ||
+                    !!document.querySelector('video');
+            }"""
+        ))
+    except Exception:
+        return False
+
+
+async def _open_first_video(page: Any) -> bool:
+    selectors = [
+        'a[href^="https://www.douyin.com/video/"]',
+        'a[href*="douyin.com/video/"]',
+        'a[href^="/video/"]',
+        'a[href*="modal_id="]',
+    ]
+    for selector in selectors:
+        try:
+            locator = page.locator(selector)
+            count = await locator.count()
+            if count <= 0:
+                continue
+            target = locator.nth(0)
+            try:
+                await target.scroll_into_view_if_needed(timeout=1500)
+            except Exception:
+                pass
+            await _human_delay(page, 250, 1000)
+            await target.click(timeout=2500)
+            await _human_delay(page, 2200, 4500)
+            await _dismiss_douyin_overlays(page)
+            if await _is_douyin_video_page(page):
+                return True
+        except Exception:
+            continue
+    try:
+        opened = await page.evaluate(
+            """() => {
+                const width = window.innerWidth || document.documentElement.clientWidth || 1280;
+                const height = window.innerHeight || document.documentElement.clientHeight || 720;
+                const candidates = Array.from(document.querySelectorAll('a, div, section, li'))
+                    .map((element) => {
+                        const rect = element.getBoundingClientRect();
+                        const text = (element.innerText || element.textContent || "").trim();
+                        const href = element.getAttribute && (element.getAttribute("href") || "");
+                        const media = element.querySelector && element.querySelector("img[src], video, canvas");
+                        return { element, rect, text, href, hasMedia: Boolean(media) };
+                    })
+                    .filter((item) => {
+                        const { rect, text, href, hasMedia } = item;
+                        return rect.width > 120 && rect.height > 120 &&
+                            rect.left > width * 0.10 && rect.left < width * 0.78 &&
+                            rect.top > height * 0.18 && rect.top < height * 0.92 &&
+                            (href.includes("/video/") || href.includes("modal_id=") || hasMedia) &&
+                            (/\\d{1,2}:\\d{2}/.test(text) || text.includes("#") || text.length > 8 || hasMedia);
+                    })
+                    .sort((a, b) => (a.rect.top - b.rect.top) || (a.rect.left - b.rect.left));
+                const target = candidates[0]?.element;
+                if (!target) {
+                    return false;
+                }
+                target.scrollIntoView({ block: "center", inline: "center" });
+                const rect = target.getBoundingClientRect();
+                const x = Math.max(1, Math.min(width - 2, rect.left + rect.width / 2));
+                const y = Math.max(1, Math.min(height - 2, rect.top + Math.min(rect.height * 0.35, 90)));
+                const clickable = document.elementFromPoint(x, y) || target;
+                clickable.dispatchEvent(new MouseEvent("mousemove", { bubbles: true, clientX: x, clientY: y }));
+                clickable.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, clientX: x, clientY: y }));
+                clickable.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, clientX: x, clientY: y }));
+                clickable.dispatchEvent(new MouseEvent("click", { bubbles: true, clientX: x, clientY: y }));
+                return true;
+            }"""
+        )
+        if opened:
+            await _human_delay(page, 2500, 5200)
+            await _dismiss_douyin_overlays(page)
+            return await _is_douyin_video_page(page)
+    except Exception:
+        pass
+    return False
+
+
+async def _open_video_at_search_result(page: Any, offset: int = 0) -> bool:
+    selectors = [
+        'a[href^="https://www.douyin.com/video/"]',
+        'a[href*="douyin.com/video/"]',
+        'a[href^="/video/"]',
+        'a[href*="modal_id="]',
+    ]
+    for selector in selectors:
+        try:
+            locator = page.locator(selector)
+            count = await locator.count()
+            if count <= 0:
+                continue
+            target = locator.nth(min(max(offset, 0), count - 1))
+            try:
+                await target.scroll_into_view_if_needed(timeout=1500)
+            except Exception:
+                pass
+            await _human_delay(page, 250, 1000)
+            await target.click(timeout=2500)
+            await _human_delay(page, 2200, 4500)
+            await _dismiss_douyin_overlays(page)
+            return "/video/" in page.url or "modal_id=" in page.url
+        except Exception:
+            continue
+    try:
+        click_targets = await page.evaluate(
+            """() => {
+                const width = window.innerWidth || document.documentElement.clientWidth || 1280;
+                const height = window.innerHeight || document.documentElement.clientHeight || 720;
+                const visible = (el) => {
+                    const style = window.getComputedStyle(el);
+                    const rect = el.getBoundingClientRect();
+                    return style.visibility !== "hidden" && style.display !== "none" &&
+                        Number(style.opacity || 1) > 0 && rect.width > 80 && rect.height > 80;
+                };
+                const items = Array.from(document.querySelectorAll('a, div, section, li'))
+                    .map((element) => {
+                        const rect = element.getBoundingClientRect();
+                        const text = (element.innerText || element.textContent || "").trim();
+                        const href = element.getAttribute && (element.getAttribute("href") || "");
+                        const img = element.querySelector && element.querySelector("img, video, canvas");
+                        return { element, rect, text, href, hasMedia: Boolean(img) };
+                    })
+                    .filter((item) => {
+                        const { element, rect, text, href, hasMedia } = item;
+                        if (!visible(element)) return false;
+                        if (rect.left < width * 0.08 || rect.left > width * 0.80) return false;
+                        if (rect.top < height * 0.16 || rect.top > height * 0.90) return false;
+                        const looksLikeVideo = href.includes("/video/") || href.includes("modal_id=") ||
+                            hasMedia || /\\d{1,2}:\\d{2}/.test(text) || text.includes("#");
+                        return looksLikeVideo;
+                    })
+                    .sort((a, b) => (a.rect.top - b.rect.top) || (a.rect.left - b.rect.left));
+                return items.slice(0, 8).map((item) => {
+                    const rect = item.rect;
+                    return {
+                        x: Math.max(8, Math.min(width - 8, rect.left + Math.min(rect.width * 0.5, 180))),
+                        y: Math.max(8, Math.min(height - 8, rect.top + Math.min(rect.height * 0.42, 140))),
+                    };
+                });
+            }"""
+        )
+        targets = click_targets or []
+        start_index = min(max(offset, 0), max(0, len(targets) - 1))
+        for point in targets[start_index:]:
+            await _human_delay(page, 350, 1100)
+            await page.mouse.move(float(point["x"]), float(point["y"]))
+            await _human_delay(page, 150, 500)
+            await page.mouse.click(float(point["x"]), float(point["y"]))
+            await _human_delay(page, 2600, 5200)
+            await _dismiss_douyin_overlays(page)
+            if await _is_douyin_video_page(page):
+                return True
+            try:
+                await page.mouse.dblclick(float(point["x"]), float(point["y"]))
+                await _human_delay(page, 2600, 5200)
+                await _dismiss_douyin_overlays(page)
+                if await _is_douyin_video_page(page):
+                    return True
+            except Exception:
+                pass
+    except Exception:
+        pass
+    return False
+
+
+async def _open_douyin_video_with_retries(page: Any, *, start_offset: int = 0, attempts: int = 4) -> bool:
+    for attempt in range(max(1, attempts)):
+        offset = start_offset + attempt
+        opened = await _open_first_video(page) or await _open_video_at_search_result(page, offset)
+        if opened:
+            return True
+        try:
+            await page.mouse.wheel(0, random.randint(450, 950))
+        except Exception:
+            pass
+        await _human_delay(page, 900, 2200)
+    return False
+
+
+async def _wait_for_douyin_search_videos_loaded(page: Any, timeout_ms: int = 20000) -> bool:
+    try:
+        return bool(await page.wait_for_function(
+            """() => {
+                const visible = (el) => {
+                    const rect = el.getBoundingClientRect();
+                    const style = window.getComputedStyle(el);
+                    return rect.width > 80 && rect.height > 80 &&
+                        style.visibility !== "hidden" &&
+                        style.display !== "none" &&
+                        Number(style.opacity || 1) > 0;
+                };
+                const videoLinks = Array.from(document.querySelectorAll(
+                    'a[href*="/video/"], a[href*="modal_id="]'
+                )).filter(visible);
+                if (videoLinks.length > 0) return true;
+                const cards = Array.from(document.querySelectorAll('a, div, section, li'))
+                    .filter((el) => {
+                        if (!visible(el)) return false;
+                        const rect = el.getBoundingClientRect();
+                        const width = window.innerWidth || document.documentElement.clientWidth || 1280;
+                        const height = window.innerHeight || document.documentElement.clientHeight || 720;
+                        if (rect.left < width * 0.10 || rect.left > width * 0.86) return false;
+                        if (rect.top < height * 0.20 || rect.top > height * 0.95) return false;
+                        const text = (el.innerText || el.textContent || "").trim();
+                        const media = el.querySelector("img[src], video, canvas");
+                        if (!media) return false;
+                        return /\\d{1,2}:\\d{2}/.test(text) || text.includes("#") || text.length > 8 || Boolean(media);
+                    });
+                return cards.length > 0;
+            }""",
+            timeout=timeout_ms,
+        ))
+    except Exception:
+        return False
+
+
+async def _goto_with_retry(
+    page: Any,
+    url: str,
+    *,
+    record_id: str = "",
+    wait_until: str = "domcontentloaded",
+    timeout: int = 45000,
+    attempts: int = 2,
+) -> None:
+    last_error: Optional[Exception] = None
+    for attempt in range(1, max(1, attempts) + 1):
+        try:
+            await page.goto(url, wait_until=wait_until, timeout=timeout)
+            return
+        except Exception as exc:
+            last_error = exc
+            if attempt >= max(1, attempts):
+                break
+            logger.warning(
+                f"[AccountWarmup] page goto failed, retrying record={record_id} "
+                f"attempt={attempt} url={url}: {exc}"
+            )
+            await page.wait_for_timeout(random.randint(3000, 7000))
+    if last_error:
+        raise last_error
+
+
+async def _enter_douyin_from_creator(context: Any, page: Any, keyword: str, record_id: str = "") -> Any:
+    search_url = f"https://www.douyin.com/search/{quote(keyword)}?type=video"
+    creator_url = "https://creator.douyin.com/creator-micro/home"
+    await _goto_with_retry(page, creator_url, record_id=record_id, wait_until="domcontentloaded", timeout=45000, attempts=2)
+    await _human_delay(page, 3000, 6200)
+    # Do not click broad "抖音" text links here: Creator Center also contains
+    # legal/qualification document links that can open 营业执照 images.
+    await _goto_with_retry(page, search_url, record_id=record_id, wait_until="domcontentloaded", timeout=45000, attempts=2)
+    await _human_delay(page, 3000, 6200)
+    return page
+
+
+async def _search_douyin_keyword(page: Any, keyword: str, record_id: str = "") -> bool:
+    if "/search/" in page.url and quote(keyword) in page.url:
+        return True
+
+    search_url = f"https://www.douyin.com/search/{quote(keyword)}?type=video"
+    for selector in [
+        'input[placeholder*="搜索"]',
+        'input[type="search"]',
+        'input.search-input',
+        'input[type="text"]',
+        'input[class*="search"]',
+    ]:
+        try:
+            locator = page.locator(selector)
+            count = await locator.count()
+            if count <= 0:
+                continue
+            target = locator.nth(0)
+            await target.wait_for(state="visible", timeout=2500)
+            await _human_delay(page, 250, 1000)
+            await target.click(timeout=2500)
+            await _human_delay(page, 400, 1300)
+            await target.fill(keyword, timeout=2500)
+            await _human_delay(page, 500, 1600)
+            await page.keyboard.press("Enter")
+            await _human_delay(page, 3800, 7200)
+            return True
+        except Exception:
+            continue
+
+    await _goto_with_retry(page, search_url, record_id=record_id, wait_until="domcontentloaded", timeout=45000, attempts=2)
+    await _human_delay(page, 3800, 7200)
+    return "/search/" in page.url
+
+
+async def _search_xiaohongshu_keyword(page: Any, keyword: str, record_id: str = "") -> bool:
+    search_url = PLATFORM_SEARCH_URLS["xiaohongshu"].format(keyword=quote(keyword))
+    try:
+        await _goto_with_retry(page, search_url, record_id=record_id, wait_until="domcontentloaded", timeout=60000, attempts=3)
+    except Exception as exc:
+        if "xiaohongshu.com" not in str(getattr(page, "url", "")):
+            raise exc
+        logger.warning(f"[AccountWarmup] xiaohongshu search goto aborted but page is alive record={record_id}: {exc}")
+        try:
+            await page.wait_for_load_state("domcontentloaded", timeout=12000)
+        except Exception:
+            pass
+    await _human_delay(page, 3800, 7200)
+    if keyword not in unquote(str(getattr(page, "url", ""))):
+        try:
+            search_box = page.locator('input[placeholder*="搜索"], input[type="search"], input[type="text"]').first
+            await search_box.wait_for(state="visible", timeout=4000)
+            await search_box.click(timeout=3000)
+            await _human_delay(page, 300, 900)
+            await search_box.fill(keyword, timeout=3000)
+            await _human_delay(page, 300, 900)
+            await page.keyboard.press("Enter")
+            await _human_delay(page, 4500, 8000)
+        except Exception:
+            pass
+    return "xiaohongshu.com" in page.url
+
+
+async def _is_xiaohongshu_login_required(page: Any) -> bool:
+    try:
+        if "website-login/error" in page.url:
+            return True
+        body = await page.locator("body").inner_text(timeout=2500)
+        markers = ["登录后查看搜索结果", "手机号登录", "输入手机号", "获取验证码"]
+        return any(marker in body for marker in markers)
+    except Exception:
+        return False
+
+
+async def _collect_xiaohongshu_note_links(page: Any) -> List[str]:
+    try:
+        links = await page.evaluate(
+            """() => {
+                const isNoteUrl = (raw) => /\\/(explore|search_result|discovery\\/item)\\/[A-Za-z0-9_-]+/.test(raw || '');
+                const normalize = (raw) => {
+                    try { return new URL(raw, location.origin).toString(); } catch (_) { return ''; }
+                };
+                const add = (raw, urls, seen) => {
+                    if (!isNoteUrl(raw)) return;
+                    const url = normalize(raw);
+                    if (!url || seen.has(url)) return;
+                    seen.add(url);
+                    urls.push(url);
+                };
+                const urls = [];
+                const seen = new Set();
+                const cardSelectors = [
+                    'section.note-item',
+                    'div.note-item',
+                    '[class*="note-item"]',
+                    '[class*="feeds-page"] section',
+                    '[class*="feeds-page"] div',
+                    '[data-v-] section',
+                ].join(',');
+                for (const card of Array.from(document.querySelectorAll(cardSelectors))) {
+                    const rect = card.getBoundingClientRect();
+                    if (rect.width < 80 || rect.height < 80) continue;
+                    const preferred = card.querySelectorAll('a.cover[href], a.title[href], a[href*="/search_result/"], a[href*="/explore/"], a[href*="/discovery/item/"]');
+                    for (const a of Array.from(preferred)) {
+                        const rectA = a.getBoundingClientRect();
+                        if (rectA.width <= 0 || rectA.height <= 0) continue;
+                        add(a.getAttribute('href') || '', urls, seen);
+                    }
+                }
+                if (urls.length > 0) return urls;
+                for (const a of Array.from(document.querySelectorAll('a[href*="/search_result/"], a[href*="/explore/"], a[href*="/discovery/item/"]'))) {
+                    const rect = a.getBoundingClientRect();
+                    if (rect.width <= 0 || rect.height <= 0) continue;
+                    add(a.getAttribute('href') || '', urls, seen);
+                }
+                return urls;
+            }"""
+        )
+        return [str(item) for item in links if str(item).startswith("http")]
+    except Exception:
+        return []
+
+
+async def _open_xiaohongshu_note_from_search(page: Any, offset: int, record_id: str = "") -> bool:
+    async def _is_note_detail() -> bool:
+        try:
+            has_detail = await page.evaluate(
+                """() => Boolean(
+                    document.querySelector('.note-detail-mask, .note-container, .note-content, .note-text, .interaction-container, .comments-container')
+                )"""
+            )
+            return bool(has_detail) and not await _is_xiaohongshu_login_required(page)
+        except Exception:
+            return False
+
+    links = await _collect_xiaohongshu_note_links(page)
+    if not links:
+        try:
+            await _nudge_search_results(page)
+        except Exception:
+            pass
+        links = await _collect_xiaohongshu_note_links(page)
+
+    target = links[min(max(offset, 0), len(links) - 1)] if links else ""
+    try:
+        click_target = await page.evaluate(
+            """(targetUrl) => {
+                const sameNote = (href) => {
+                    if (!targetUrl) return false;
+                    try {
+                        const u = new URL(href, location.origin);
+                        const t = new URL(targetUrl);
+                        return u.pathname === t.pathname;
+                    } catch (_) {
+                        return false;
+                    }
+                };
+                const anchors = Array.from(document.querySelectorAll(
+                    'section.note-item a[href], div.note-item a[href], [class*="note-item"] a[href], a[href*="/search_result/"], a[href*="/explore/"], a[href*="/discovery/item/"]'
+                ));
+                const target = anchors.find((a) => {
+                    const rect = a.getBoundingClientRect();
+                    return sameNote(a.getAttribute('href') || '') && rect.width > 10 && rect.height > 10;
+                });
+                const fallback = Array.from(document.querySelectorAll('section.note-item, div.note-item, [class*="note-item"], a[href*="/search_result/"], a[href*="/explore/"], a[href*="/discovery/item/"]'))
+                    .map((element) => {
+                        const rect = element.getBoundingClientRect();
+                        const style = window.getComputedStyle(element);
+                        const text = (element.innerText || element.textContent || "").trim();
+                        const media = element.querySelector && element.querySelector("img, video");
+                        return { element, rect, style, text, media };
+                    })
+                    .filter((item) => {
+                        const { rect, style, text, media } = item;
+                        return rect.width > 90 && rect.height > 90 &&
+                            rect.top > 80 && rect.top < (window.innerHeight || 720) - 20 &&
+                            rect.left >= 0 && rect.left < (window.innerWidth || 1280) - 40 &&
+                            style.visibility !== 'hidden' &&
+                            style.display !== 'none' &&
+                            Number(style.opacity || 1) > 0 &&
+                            (Boolean(media) || text.length > 4);
+                    })
+                    .sort((a, b) => (a.rect.top - b.rect.top) || (a.rect.left - b.rect.left))[0]?.element;
+                const finalTarget = target || fallback;
+                if (!finalTarget) return null;
+                const targetElement = finalTarget.closest && finalTarget.closest('a[href]') ? finalTarget.closest('a[href]') : finalTarget;
+                const finalRectSource = targetElement || finalTarget;
+                finalRectSource.scrollIntoView({ block: 'center', inline: 'center' });
+                const rect = finalRectSource.getBoundingClientRect();
+                if (rect.width <= 10 || rect.height <= 10) return null;
+                return {
+                    x: rect.left + Math.min(rect.width / 2, Math.max(20, rect.width * 0.5)),
+                    y: rect.top + Math.min(rect.height / 2, Math.max(20, rect.height * 0.45))
+                };
+            }""",
+            target,
+        )
+        if click_target:
+            await _human_delay(page, 300, 1200)
+            await page.mouse.click(float(click_target["x"]), float(click_target["y"]))
+            await _human_delay(page, 2800, 6000)
+            if await _is_note_detail():
+                return True
+        if target:
+            await _goto_with_retry(page, target, record_id=record_id, wait_until="domcontentloaded", timeout=45000, attempts=2)
+            await _human_delay(page, 2800, 6000)
+            return await _is_note_detail()
+        return False
+    except Exception:
+        return False
+
+
+async def _close_xiaohongshu_note_detail(page: Any) -> bool:
+    try:
+        close_target = await page.evaluate(
+            """() => {
+                const candidates = Array.from(document.querySelectorAll('button, div, span, svg')).filter((el) => {
+                    const rect = el.getBoundingClientRect();
+                    if (rect.width < 18 || rect.height < 18 || rect.width > 90 || rect.height > 90) return false;
+                    if (rect.left > 140 || rect.top > 130) return false;
+                    const text = (el.innerText || el.getAttribute('aria-label') || el.getAttribute('class') || '').trim();
+                    const style = window.getComputedStyle(el);
+                    if (style.visibility === 'hidden' || style.display === 'none' || Number(style.opacity || 1) === 0) return false;
+                    const looksLikeClose = text.includes('关闭') || text.includes('close') || text.includes('Close') || text === '×' || text === 'X';
+                    const nearExpectedSpot = rect.left <= 80 && rect.top <= 80;
+                    return looksLikeClose || nearExpectedSpot;
+                });
+                const target = candidates
+                    .map((el) => {
+                        const rect = el.getBoundingClientRect();
+                        const x = rect.left + rect.width / 2;
+                        const y = rect.top + rect.height / 2;
+                        const distance = Math.abs(x - 44) + Math.abs(y - 44);
+                        return { x, y, distance };
+                    })
+                    .sort((a, b) => a.distance - b.distance)[0];
+                return target || null;
+            }"""
+        )
+        if close_target:
+            await _human_delay(page, 250, 1000)
+            await page.mouse.click(float(close_target["x"]), float(close_target["y"]))
+            await _human_delay(page, 1300, 3200)
+        else:
+            await _human_delay(page, 250, 1000)
+            await page.keyboard.press("Escape")
+            await _human_delay(page, 900, 2400)
+        still_detail = await page.evaluate(
+            """() => Boolean(
+                document.querySelector('.note-detail-mask, .note-container, .note-content, .note-text, .interaction-container, .comments-container')
+            )"""
+        )
+        if not still_detail:
+            return True
+        await _human_delay(page, 250, 1000)
+        await page.keyboard.press("Escape")
+        await _human_delay(page, 900, 2400)
+        still_detail = await page.evaluate(
+            """() => Boolean(
+                document.querySelector('.note-detail-mask, .note-container, .note-content, .note-text, .interaction-container, .comments-container')
+            )"""
+        )
+        return not bool(still_detail)
+    except Exception:
+        return False
+
+
+async def _find_xiaohongshu_follow_point(page: Any) -> Optional[Dict[str, float]]:
+    try:
+        point = await page.evaluate(
+            """() => {
+                const selectors = [
+                    '.note-detail-follow-btn',
+                    '.follow-btn',
+                    'button',
+                    '[role="button"]',
+                    'div'
+                ];
+                const candidates = selectors
+                    .flatMap((selector) => Array.from(document.querySelectorAll(selector)))
+                    .map((element) => {
+                        const rect = element.getBoundingClientRect();
+                        const text = (element.innerText || element.textContent || '').trim();
+                        return { element, rect, text };
+                    })
+                    .filter(({ rect, text }) => {
+                        return rect.width > 32 && rect.height > 24 &&
+                            rect.left > window.innerWidth * 0.60 &&
+                            rect.top < window.innerHeight * 0.25 &&
+                            (text === '关注' || text === '+ 关注' || text.includes('关注'));
+                    })
+                    .sort((a, b) => b.rect.right - a.rect.right);
+                const target = candidates[0];
+                if (!target) return null;
+                return { x: target.rect.left + target.rect.width / 2, y: target.rect.top + target.rect.height / 2 };
+            }"""
+        )
+        if isinstance(point, dict) and point.get("x") is not None and point.get("y") is not None:
+            return {"x": float(point["x"]), "y": float(point["y"])}
+    except Exception:
+        pass
+    return None
+
+
+async def _find_xiaohongshu_interaction_point(page: Any, action: str) -> Optional[Dict[str, float]]:
+    if action == "follow":
+        return await _find_xiaohongshu_follow_point(page)
+    try:
+        point = await page.evaluate(
+            """(action) => {
+                const bars = Array.from(document.querySelectorAll('.interactions.engage-bar, .engage-bar-container, .engage-bar'))
+                    .map((element) => {
+                        const rect = element.getBoundingClientRect();
+                        const text = (element.innerText || element.textContent || '').trim();
+                        return { element, rect, text };
+                    })
+                    .filter(({ rect, text }) => {
+                        return rect.width > 260 &&
+                            rect.height > 30 &&
+                            rect.left > window.innerWidth * 0.45 &&
+                            rect.top > window.innerHeight * 0.72 &&
+                            /说点什么|发送|取消|\\d/.test(text);
+                    })
+                    .sort((a, b) => b.rect.bottom - a.rect.bottom || b.rect.width - a.rect.width);
+                const bar = bars[0]?.element;
+                if (!bar) return null;
+                const selectors = {
+                    like: '.like-wrapper',
+                    favorite: '.collect-wrapper',
+                    comment: '.chat-wrapper'
+                };
+                const target = bar.querySelector(selectors[action] || '');
+                if (!target) return null;
+                const rect = target.getBoundingClientRect();
+                if (rect.width <= 8 || rect.height <= 8) return null;
+                return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+            }""",
+            action,
+        )
+        if isinstance(point, dict) and point.get("x") is not None and point.get("y") is not None:
+            return {"x": float(point["x"]), "y": float(point["y"])}
+    except Exception:
+        pass
+    order = {"like": 0, "favorite": 1, "comment": 2}.get(action)
+    if order is None:
+        return None
+    try:
+        point = await page.evaluate(
+            """(order) => {
+                const root = document.querySelector('.interaction-container') ||
+                    document.querySelector('.note-detail-mask') ||
+                    document.querySelector('.note-container');
+                if (!root) return null;
+                const width = window.innerWidth || document.documentElement.clientWidth || 1280;
+                const height = window.innerHeight || document.documentElement.clientHeight || 720;
+                const nodes = Array.from(root.querySelectorAll('button, [role="button"], .like-wrapper, .collect-wrapper, .comment-wrapper, div, span'));
+                const candidates = nodes
+                    .map((element) => {
+                        const rect = element.getBoundingClientRect();
+                        const text = (element.innerText || element.textContent || '').trim();
+                        const cls = String(element.className || '');
+                        return { element, rect, text, cls };
+                    })
+                    .filter(({ rect, text, cls }) => {
+                        if (rect.width < 18 || rect.height < 18 || rect.width > 170 || rect.height > 90) return false;
+                        if (rect.left < width * 0.55 || rect.top < height * 0.62) return false;
+                        if (rect.right > width * 0.92) return false;
+                        const info = `${text} ${cls}`;
+                        return /like|点赞|赞|collect|收藏|star|comment|评论|interaction|count|wrapper/i.test(info) ||
+                            /^\\d+(\\.\\d+)?万?$/.test(text);
+                    })
+                    .map((item) => {
+                        const { rect, text, cls } = item;
+                        const x = rect.left + rect.width / 2;
+                        const y = rect.top + rect.height / 2;
+                        let roleScore = 0;
+                        const info = `${text} ${cls}`;
+                        if (/like|点赞|赞/i.test(info)) roleScore = 15;
+                        if (/collect|收藏|star/i.test(info)) roleScore = 14;
+                        if (/comment|评论/i.test(info)) roleScore = 13;
+                        return { x, y, text, cls, roleScore, area: rect.width * rect.height };
+                    })
+                    .sort((a, b) => (a.y - b.y) || (a.x - b.x));
+                const compact = [];
+                for (const item of candidates) {
+                    if (compact.some((old) => Math.abs(old.x - item.x) < 18 && Math.abs(old.y - item.y) < 18)) continue;
+                    compact.push(item);
+                }
+                const byRole = compact.filter((item) => {
+                    const info = `${item.text} ${item.cls}`;
+                    if (order === 0) return /like|点赞|赞/i.test(info);
+                    if (order === 1) return /collect|收藏|star/i.test(info);
+                    return /comment|评论/i.test(info);
+                }).sort((a, b) => b.roleScore - a.roleScore || b.area - a.area)[0];
+                const picked = byRole || compact[order];
+                return picked ? { x: picked.x, y: picked.y } : null;
+            }""",
+            order,
+        )
+        if isinstance(point, dict) and point.get("x") is not None and point.get("y") is not None:
+            return {"x": float(point["x"]), "y": float(point["y"])}
+    except Exception:
+        pass
+    return None
+
+
+async def _xiaohongshu_is_action_active(page: Any, action: str, point: Dict[str, float]) -> bool:
+    try:
+        return bool(await page.evaluate(
+            """({ action, x, y }) => {
+                const element = document.elementFromPoint(x, y);
+                if (!element) return false;
+                if (action === 'follow') {
+                    const target = element.closest('.note-detail-follow-btn, .follow-btn, button, [role="button"], div') || element;
+                    const text = (target.innerText || target.textContent || '').trim();
+                    return /已关注|互相关注/.test(text);
+                }
+                if (action === 'like') {
+                    const target = element.closest('.like-wrapper') ||
+                        element.closest('.like') ||
+                        element.closest('[class*="like"]') ||
+                        element;
+                    const useHref = target.querySelector('use')?.getAttribute('href') ||
+                        target.querySelector('use')?.getAttribute('xlink:href') ||
+                        '';
+                    if (/#liked\\b/i.test(useHref)) return true;
+                    if (/#like\\b/i.test(useHref)) return false;
+                    const style = window.getComputedStyle(target);
+                    const childStyle = window.getComputedStyle(target.querySelector('svg, path, use') || target);
+                    const info = [
+                        target.getAttribute('aria-label') || '',
+                        target.getAttribute('fill') || '',
+                        style.color || '',
+                        style.fill || '',
+                        childStyle.color || '',
+                        childStyle.fill || ''
+                    ].join(' ');
+                    return /liked|已赞|rgb\\(255,\\s*36,\\s*66\\)|rgb\\(255,\\s*45,\\s*85\\)|#ff2442|#ff2c55/i.test(info);
+                }
+                if (action === 'favorite') {
+                    const target = element.closest('.collect-wrapper') ||
+                        element.closest('.collect') ||
+                        element.closest('[class*="collect"]') ||
+                        element;
+                    const useHref = target.querySelector('use')?.getAttribute('href') ||
+                        target.querySelector('use')?.getAttribute('xlink:href') ||
+                        '';
+                    if (/#collected\\b/i.test(useHref)) return true;
+                    if (/#collect\\b/i.test(useHref)) return false;
+                    const style = window.getComputedStyle(target);
+                    const childStyle = window.getComputedStyle(target.querySelector('svg, path, use') || target);
+                    const info = [
+                        target.getAttribute('aria-label') || '',
+                        target.getAttribute('fill') || '',
+                        style.color || '',
+                        style.fill || '',
+                        childStyle.color || '',
+                        childStyle.fill || ''
+                    ].join(' ');
+                    return /collected|已收藏|rgb\\(255,\\s*193,\\s*7\\)|rgb\\(255,\\s*189,\\s*46\\)|#ffc107|#ffbd2e/i.test(info);
+                }
+                const target = element.closest('.comment-wrapper, [role="button"], button, div') || element;
+                const fragments = [];
+                for (let current = target, depth = 0; current && depth < 4; current = current.parentElement, depth += 1) {
+                    if (current.tagName === 'BODY' || current.tagName === 'HTML') break;
+                    const style = window.getComputedStyle(current);
+                    fragments.push([
+                        current.getAttribute('class') || '',
+                        current.getAttribute('aria-label') || '',
+                        current.getAttribute('fill') || '',
+                        current.textContent || '',
+                        style.color || '',
+                        style.fill || '',
+                        style.backgroundColor || ''
+                    ].join(' '));
+                    if ((current.getAttribute('class') || '').includes('interaction-container')) break;
+                }
+                const info = fragments.join(' ');
+                return /active|selected|liked|collected|已赞|已收藏|rgb\\(255,\\s*36,\\s*66\\)|rgb\\(255,\\s*45,\\s*85\\)|#ff2442|#ff2c55/i.test(info);
+            }""",
+            {"action": action, "x": point["x"], "y": point["y"]},
+        ))
+    except Exception:
+        return False
+
+
+async def _click_xiaohongshu_action(page: Any, action: str) -> bool:
+    point = await _find_xiaohongshu_interaction_point(page, action)
+    if not point:
+        return False
+    if await _xiaohongshu_is_action_active(page, action, point):
+        return False
+    await _human_delay(page, 250, 1100)
+    await page.mouse.click(point["x"], point["y"])
+    await _human_delay(page, 900, 2200)
+    if action == "comment":
+        return True
+    if action in {"like", "favorite"} and not await _xiaohongshu_is_action_active(page, action, point):
+        try:
+            await page.evaluate(
+                """({ x, y }) => {
+                    const target = document.elementFromPoint(x, y);
+                    if (!target) return false;
+                    target.dispatchEvent(new MouseEvent('mousemove', { bubbles: true, clientX: x, clientY: y }));
+                    target.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, clientX: x, clientY: y }));
+                    target.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, clientX: x, clientY: y }));
+                    target.dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: x, clientY: y }));
+                    return true;
+                }""",
+                {"x": point["x"], "y": point["y"]},
+            )
+            await _human_delay(page, 700, 1700)
+        except Exception:
+            pass
+    if action == "follow":
+        return await _xiaohongshu_is_action_active(page, action, point)
+    if action in {"like", "favorite"}:
+        return await _xiaohongshu_is_action_active(page, action, point)
+    return True
+
+
+async def _send_xiaohongshu_comment(page: Any, text: str) -> bool:
+    try:
+        input_point = await page.evaluate(
+            """() => {
+                const bars = Array.from(document.querySelectorAll('.interactions.engage-bar, .engage-bar-container, .engage-bar'))
+                    .map((element) => {
+                        const rect = element.getBoundingClientRect();
+                        const text = (element.innerText || element.textContent || '').trim();
+                        return { element, rect, text };
+                    })
+                    .filter(({ rect, text }) => rect.width > 260 &&
+                        rect.height > 30 &&
+                        rect.left > window.innerWidth * 0.45 &&
+                        rect.top > window.innerHeight * 0.72 &&
+                        /说点什么/.test(text))
+                    .sort((a, b) => b.rect.bottom - a.rect.bottom || b.rect.width - a.rect.width);
+                const bar = bars[0]?.element;
+                if (!bar) return null;
+                const target = bar.querySelector('.content-edit, .inner, [contenteditable="true"], textarea, input');
+                if (!target) return null;
+                const rect = target.getBoundingClientRect();
+                if (rect.width <= 20 || rect.height <= 16) return null;
+                return { x: rect.left + Math.min(rect.width / 2, 70), y: rect.top + rect.height / 2 };
+            }"""
+        )
+        if not input_point:
+            return False
+        await _human_delay(page, 300, 1200)
+        await page.mouse.click(float(input_point["x"]), float(input_point["y"]))
+        await _human_delay(page, 450, 1300)
+        await page.keyboard.type(text, delay=_typing_delay())
+        await _human_delay(page, 500, 1500)
+        send_point = await page.evaluate(
+            """() => {
+                const bars = Array.from(document.querySelectorAll('.interactions.engage-bar, .engage-bar-container, .engage-bar'))
+                    .map((element) => {
+                        const rect = element.getBoundingClientRect();
+                        const text = (element.innerText || element.textContent || '').trim();
+                        return { element, rect, text };
+                    })
+                    .filter(({ rect, text }) => rect.width > 260 &&
+                        rect.height > 30 &&
+                        rect.left > window.innerWidth * 0.45 &&
+                        rect.top > window.innerHeight * 0.72 &&
+                        /发送/.test(text))
+                    .sort((a, b) => b.rect.bottom - a.rect.bottom || b.rect.width - a.rect.width);
+                const root = bars[0]?.element || document;
+                const candidates = Array.from(root.querySelectorAll('button, [role="button"], div, span'))
+                    .map((element) => {
+                        const rect = element.getBoundingClientRect();
+                        const text = (element.innerText || element.textContent || '').trim();
+                        return { element, rect, text };
+                    })
+                    .filter(({ rect, text }) => text === '发送' && rect.width > 10 && rect.height > 10)
+                    .sort((a, b) => b.rect.left - a.rect.left || b.rect.top - a.rect.top);
+                const target = candidates[0];
+                if (!target) return null;
+                return {
+                    x: target.rect.left + target.rect.width / 2,
+                    y: target.rect.top + target.rect.height / 2
+                };
+            }"""
+        )
+        sent = False
+        if send_point:
+            await _human_delay(page, 250, 1000)
+            await page.mouse.click(float(send_point["x"]), float(send_point["y"]))
+            sent = True
+        else:
+            await _human_delay(page, 250, 1000)
+            await page.keyboard.press("Enter")
+            sent = True
+        await _human_delay(page, 1200, 2800)
+        return bool(sent)
+    except Exception:
+        return False
+
+
+async def _browse_xiaohongshu_comments(page: Any) -> bool:
+    try:
+        point = await _find_xiaohongshu_interaction_point(page, "comment")
+        if point:
+            await _human_delay(page, 250, 1000)
+            await page.mouse.click(point["x"], point["y"])
+            await _human_delay(page, 900, 1800)
+        for _ in range(random.randint(1, 3)):
+            await page.mouse.wheel(0, random.randint(260, 760))
+            await _human_delay(page, 900, 2200)
+        return True
+    except Exception:
+        return False
+
+
+async def _assist_xiaohongshu_actions(page: Any, rules: Dict[str, Any], counts: Dict[str, int]) -> None:
+    active_stage = str(rules.get("active_stage") or "1_3")
+    stage_rule = _stage_rule_for_platform(rules, "xiaohongshu", active_stage)
+    suggestions = stage_rule.get("suggestions") or rules.get("suggestions") or {}
+    probabilities = stage_rule.get("probabilities") or rules.get("probabilities") or {}
+
+    if suggestions.get("like") and _should_act(probabilities.get("like")):
+        if await _click_xiaohongshu_action(page, "like"):
+            counts["like"] = counts.get("like", 0) + 1
+
+    if suggestions.get("favorite") and _should_act(probabilities.get("favorite")):
+        if await _click_xiaohongshu_action(page, "favorite"):
+            counts["favorite"] = counts.get("favorite", 0) + 1
+
+    if suggestions.get("follow") and _should_act(probabilities.get("follow")):
+        if await _click_xiaohongshu_action(page, "follow"):
+            counts["follow"] = counts.get("follow", 0) + 1
+
+    comment_text = _choose_comment(rules)
+    commented = False
+    if comment_text and suggestions.get("comment") and _should_act(probabilities.get("comment")):
+        if await _send_xiaohongshu_comment(page, comment_text):
+            counts["comment"] = counts.get("comment", 0) + 1
+            commented = True
+
+    if not commented and suggestions.get("browse_comment") and _should_act(probabilities.get("browse_comment")):
+        await _browse_xiaohongshu_comments(page)
+
+
+async def _assist_actions(page: Any, rules: Dict[str, Any], counts: Dict[str, int]) -> None:
+    active_stage = str(rules.get("active_stage") or "1_3")
+    stage_rule = _stage_rule_for_platform(rules, "douyin", active_stage)
+    suggestions = stage_rule.get("suggestions") or rules.get("suggestions") or {}
+    probabilities = stage_rule.get("probabilities") or rules.get("probabilities") or {}
+    await _dismiss_douyin_overlays(page)
+
+    if suggestions.get("like") and _should_act(probabilities.get("like")):
+        clicked = await _click_action_and_confirm(page, "like", 0.490)
+        if clicked:
+            counts["like"] = counts.get("like", 0) + 1
+
+    if suggestions.get("favorite") and _should_act(probabilities.get("favorite")):
+        clicked = await _click_action_and_confirm(page, "favorite", 0.687)
+        if clicked:
+            counts["favorite"] = counts.get("favorite", 0) + 1
+
+    if suggestions.get("follow") and _should_act(probabilities.get("follow")):
+        clicked = await _click_action_and_confirm(page, "follow", 0.417)
+        if clicked:
+            counts["follow"] = counts.get("follow", 0) + 1
+
+    comment_text = _choose_comment(rules)
+    commented = False
+    if comment_text and suggestions.get("comment") and _should_act(probabilities.get("comment")):
+        opened = await _open_comment_panel(page)
+        if opened and await _send_comment_in_panel(page, comment_text):
+            counts["comment"] = counts.get("comment", 0) + 1
+            commented = True
+
+    if not commented and suggestions.get("browse_comment") and _should_act(probabilities.get("browse_comment")):
+        if await _open_comment_panel(page):
+            for _ in range(random.randint(1, 3)):
+                try:
+                    await page.mouse.wheel(0, random.randint(260, 760))
+                except Exception:
+                    pass
+                await _human_delay(page, 900, 2200)
+
+
+async def _execute_xiaohongshu_warmup(
+    *,
+    page: Any,
+    record_id: str,
+    rules: Dict[str, Any],
+    keyword_list: List[str],
+    keyword: str,
+    deadline: float,
+    counts: Dict[str, int],
+    min_watch: int,
+    max_watch: int,
+    min_switch_swipes: int,
+    max_switch_swipes: int,
+    timing: Dict[str, Any],
+) -> None:
+    keyword_index = max(0, keyword_list.index(keyword)) if keyword in keyword_list else 0
+    browses_in_keyword = 0
+    switch_after = random.randint(min_switch_swipes, max_switch_swipes)
+
+    _update_record_fields(record_id, content_note=f"已进入小红书，正在搜索：{keyword}")
+    search_done = await _search_xiaohongshu_keyword(page, keyword, record_id=record_id)
+    if not search_done:
+        raise RuntimeError("未能打开小红书搜索页，请检查账号登录状态或页面是否正常加载")
+    if await _is_xiaohongshu_login_required(page):
+        raise RuntimeError("小红书主站未登录，请重新添加账号并完成主站二次扫码")
+    await _human_delay(page, 1200, 2600)
+
+    while time.monotonic() < deadline:
+        if _record_status(record_id) == "cancelled":
+            _update_record_fields(record_id, status="cancelled", summary="用户已停止自动辅助执行", finished_at=_now())
+            return
+
+        counts["view"] = counts.get("view", 0) + 1
+        remaining_seconds = max(0, int(deadline - time.monotonic()))
+        if remaining_seconds <= 0:
+            break
+        watch_seconds = min(random.randint(min_watch, max_watch), remaining_seconds)
+        _update_record_fields(
+            record_id,
+            action_counts=counts,
+            content_note=f"正在用关键词「{keyword}」打开小红书笔记第 {counts.get('view', 0)} 条，预计观看 {watch_seconds} 秒",
+        )
+
+        opened_note = await _open_xiaohongshu_note_from_search(page, browses_in_keyword, record_id=record_id)
+        if opened_note:
+            blocked_keyword = await _page_contains_blocked_keyword(page, rules)
+            if blocked_keyword:
+                counts["view"] = max(0, counts.get("view", 0) - 1)
+                _update_record_fields(
+                    record_id,
+                    action_counts=counts,
+                    content_note=f"小红书笔记命中黑名单关键词「{blocked_keyword}」，已跳过互动",
+                )
+                await _close_xiaohongshu_note_detail(page)
+                browses_in_keyword += 1
+                await page.wait_for_timeout(random.randint(800, 1600))
+                continue
+            _update_record_fields(
+                record_id,
+                action_counts=counts,
+                content_note=f"正在观看小红书笔记详情：关键词「{keyword}」第 {counts.get('view', 0)} 条，预计停留 {watch_seconds} 秒",
+            )
+            half_wait = max(1, watch_seconds // 2)
+            await page.wait_for_timeout(half_wait * 1000)
+            try:
+                await page.mouse.wheel(0, random.randint(350, 900))
+            except Exception:
+                pass
+            await page.wait_for_timeout(max(1, watch_seconds - half_wait) * 1000)
+            await _assist_xiaohongshu_actions(page, rules, counts)
+            _update_record_fields(record_id, action_counts=counts)
+            _update_record_fields(record_id, content_note=f"已观看小红书笔记，正在关闭详情并返回搜索结果页：关键词「{keyword}」")
+            closed = await _close_xiaohongshu_note_detail(page)
+            if not closed:
+                await _search_xiaohongshu_keyword(page, keyword, record_id=record_id)
+        else:
+            _update_record_fields(
+                record_id,
+                action_counts=counts,
+                content_note=f"未找到可打开的小红书笔记，正在滚动搜索结果：关键词「{keyword}」",
+            )
+            counts["view"] = max(0, counts.get("view", 0) - 1)
+            _update_record_fields(record_id, action_counts=counts)
+            await _nudge_search_results(page)
+            await page.wait_for_timeout(min(3, watch_seconds) * 1000)
+
+        try:
+            await page.mouse.wheel(0, random.randint(650, 1200))
+        except Exception:
+            pass
+        await page.wait_for_timeout(random.randint(800, 1600))
+        browses_in_keyword += 1
+
+        if browses_in_keyword >= switch_after and len(keyword_list) > 1 and time.monotonic() < deadline:
+            keyword_index = (keyword_index + 1) % len(keyword_list)
+            keyword = keyword_list[keyword_index]
+            browses_in_keyword = 0
+            switch_after = random.randint(min_switch_swipes, max_switch_swipes)
+            _update_record_fields(record_id, content_note=f"达到换词滑动数，正在切换小红书关键词：{keyword}")
+            await _search_xiaohongshu_keyword(page, keyword, record_id=record_id)
+            await _human_delay(page, 1200, 2600)
+
+
+async def _execute_warmup_record(record_id: str) -> None:
+    browser = None
+    context = None
+    playwright = None
+    keep_browser_for_debug = False
+    try:
+        store = _load_store()
+        record = _find_by_id(store["records"], record_id)
+        if not record:
+            return
+        binding = _find_by_id(store["bindings"], record.get("binding_id", ""))
+        persona = _find_by_id(store["personas"], record.get("persona_id", ""))
+        if not binding or not persona:
+            raise RuntimeError("账号关联或人设不存在")
+
+        account = cookie_manager.get_account_by_id(record.get("account_id", ""))
+        if not account:
+            account = _repair_binding_account(store, binding)
+            if account:
+                record["account_id"] = account.get("account_id") or record.get("account_id")
+                record["account_name"] = account.get("name") or record.get("account_name") or ""
+                record["platform"] = account.get("platform") or record.get("platform") or binding.get("platform")
+                record["updated_at"] = _now()
+                _save_store(store)
+            else:
+                raise RuntimeError("账号不存在")
+        platform = str(account.get("platform") or binding.get("platform") or record.get("platform") or "douyin").lower()
+        if platform not in SUPPORTED_WARMUP_PLATFORMS:
+            raise RuntimeError(f"当前自动辅助执行暂不支持{PLATFORM_LABELS.get(platform, platform)}")
+        cookie_file = account.get("cookie_file") or account.get("cookieFile")
+        if not cookie_file:
+            raise RuntimeError("该账号缺少 cookie_file")
+        cookie_path = Path(resolve_cookie_file(cookie_file))
+        if not cookie_path.exists():
+            raise RuntimeError(f"Cookie 文件不存在: {cookie_path}")
+        storage_state = json.loads(cookie_path.read_text(encoding="utf-8"))
+
+        rules = _public_persona(persona)["rules"]
+        auto_stage, warmup_day = _warmup_stage_for_account(store, str(record.get("account_id") or ""))
+        active_stage = str(record.get("active_stage") or auto_stage or "1_3")
+        if active_stage not in {"1_3", "4_7"}:
+            active_stage = "1_3"
+        rules["active_stage"] = active_stage
+        stage_rule = _stage_rule_for_platform(rules, platform, active_stage)
+        runtime_reason = _runtime_block_reason(rules, platform, active_stage)
+        if runtime_reason:
+            raise RuntimeError(runtime_reason)
+        timing = (stage_rule.get("timing") or rules.get("timing") or {})
+        min_watch = _safe_int(timing.get("video_min_seconds"), 8)
+        max_watch = max(min_watch, _safe_int(timing.get("video_max_seconds"), 25))
+        min_switch_swipes = max(1, _safe_int(timing.get("keyword_switch_min_swipes"), 4))
+        max_switch_swipes = max(min_switch_swipes, _safe_int(timing.get("keyword_switch_max_swipes"), 8))
+        planned_minutes = max(1, min(_safe_int(record.get("planned_minutes"), 20), 240))
+        counts = dict(record.get("action_counts") or {})
+        summary = f"{_stage_label(active_stage, warmup_day)}，自动辅助执行已启动：关键词 {record.get('keyword')}"
+        await _wait_for_warmup_browser_start_slot(record_id)
+        if _record_status(record_id) == "cancelled":
+            _update_record_fields(record_id, status="cancelled", summary="用户已停止自动辅助执行", finished_at=_now())
+            return
+        deadline = time.monotonic() + planned_minutes * 60
+        _update_record_fields(
+            record_id,
+            status="running",
+            started_at=_now(),
+            active_stage=active_stage,
+            warmup_day=warmup_day,
+            stage_label=_stage_label(active_stage, warmup_day),
+            summary=summary,
+            content_note="正在打开创作者中心",
+        )
+
+        playwright = await async_playwright().start()
+        browser = await playwright.chromium.launch(
+            headless=False,
+            executable_path=r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        )
+        context = await browser.new_context(storage_state=storage_state)
+        page = await context.new_page()
+
+        keyword_list = _copy_library_keywords(rules)
+        keyword = record.get("keyword") or (keyword_list[0] if keyword_list else "")
+        if keyword and keyword not in keyword_list:
+            keyword_list.insert(0, keyword)
+        if not keyword_list:
+            keyword_list = [keyword]
+        keyword_index = max(0, keyword_list.index(keyword)) if keyword in keyword_list else 0
+        videos_in_keyword = 0
+        switch_after = random.randint(min_switch_swipes, max_switch_swipes)
+
+        if platform == "xiaohongshu":
+            _update_record_fields(record_id, content_note="正在打开小红书搜索页")
+            await _execute_xiaohongshu_warmup(
+                page=page,
+                record_id=record_id,
+                rules=rules,
+                keyword_list=keyword_list,
+                keyword=keyword,
+                deadline=deadline,
+                counts=counts,
+                min_watch=min_watch,
+                max_watch=max_watch,
+                min_switch_swipes=min_switch_swipes,
+                max_switch_swipes=max_switch_swipes,
+                timing=timing,
+            )
+            _update_record_fields(
+                record_id,
+                status="finished",
+                action_counts=counts,
+                summary="自动辅助执行完成",
+                content_note=f"完成小红书浏览 {counts.get('view', 0)} 次",
+                finished_at=_now(),
+            )
+            return
+
+        _update_record_fields(record_id, content_note="正在打开创作者中心，并点击右上角抖音入口")
+        page = await _enter_douyin_from_creator(context, page, keyword, record_id=record_id)
+        _update_record_fields(record_id, content_note=f"已进入抖音，正在搜索：{keyword}")
+        search_done = await _search_douyin_keyword(page, keyword, record_id=record_id)
+        if not search_done:
+            keep_browser_for_debug = True
+            raise RuntimeError("未找到抖音搜索框，请检查页面是否正常加载")
+        _update_record_fields(record_id, content_note=f"已搜索关键词「{keyword}」，正在等待视频列表加载")
+        if not await _wait_for_douyin_search_videos_loaded(page, timeout_ms=45000):
+            await _nudge_search_results(page)
+            await _wait_for_douyin_search_videos_loaded(page, timeout_ms=30000)
+
+        opened_first = await _open_douyin_video_with_retries(page, start_offset=0, attempts=5)
+        if not opened_first:
+            keep_browser_for_debug = True
+            raise RuntimeError("已打开搜索结果页，但未能进入具体视频播放页")
+
+        while time.monotonic() < deadline:
+            if _record_status(record_id) == "cancelled":
+                _update_record_fields(record_id, status="cancelled", summary="用户已停止自动辅助执行", finished_at=_now())
+                return
+            if not await _is_douyin_video_page(page):
+                reopened = await _open_douyin_video_with_retries(page, start_offset=videos_in_keyword, attempts=4)
+                if not reopened:
+                    keep_browser_for_debug = True
+                    raise RuntimeError("当前停留在搜索结果页，未进入视频播放页，已停止防止假刷")
+            blocked_keyword = await _page_contains_blocked_keyword(page, rules)
+            if blocked_keyword:
+                counts["view"] = counts.get("view", 0) + 1
+                watch_seconds = _next_watch_seconds(min_watch, max_watch, deadline)
+                if watch_seconds <= 0:
+                    break
+                _update_record_fields(
+                    record_id,
+                    action_counts=counts,
+                    content_note=(
+                        f"当前视频命中黑名单关键词「{blocked_keyword}」，"
+                        f"按配置停留 {watch_seconds} 秒后跳过互动并切换下一个视频"
+                    ),
+                )
+                await _watch_with_natural_motion(page, watch_seconds)
+                await _human_delay(page, 300, 1500)
+                advanced = await _advance_douyin_video(page)
+                videos_in_keyword += 1
+                if (not advanced or videos_in_keyword >= switch_after) and len(keyword_list) > 1 and time.monotonic() < deadline:
+                    keyword_index = (keyword_index + 1) % len(keyword_list)
+                    keyword = keyword_list[keyword_index]
+                    videos_in_keyword = 0
+                    switch_after = random.randint(min_switch_swipes, max_switch_swipes)
+                    _update_record_fields(record_id, content_note=f"黑名单视频较多，已切换关键词：{keyword}")
+                    await _goto_with_retry(
+                        page,
+                        f"https://www.douyin.com/search/{quote(keyword)}?type=video",
+                        record_id=record_id,
+                        wait_until="domcontentloaded",
+                        timeout=45000,
+                        attempts=2,
+                    )
+                    await _human_delay(page, 2500, 5200)
+                    if not await _wait_for_douyin_search_videos_loaded(page, timeout_ms=45000):
+                        await _nudge_search_results(page)
+                        await _wait_for_douyin_search_videos_loaded(page, timeout_ms=30000)
+                    opened = await _open_douyin_video_with_retries(page, start_offset=0, attempts=5)
+                    if not opened:
+                        keep_browser_for_debug = True
+                        raise RuntimeError(f"关键词「{keyword}」未能打开具体视频页")
+                continue
+
+            counts["view"] = counts.get("view", 0) + 1
+            watch_seconds = _next_watch_seconds(min_watch, max_watch, deadline)
+            if watch_seconds <= 0:
+                break
+            _update_record_fields(
+                record_id,
+                action_counts=counts,
+                content_note=f"正在用关键词「{keyword}」辅助浏览第 {counts.get('view', 0)} 个视频，预计停留 {watch_seconds} 秒",
+            )
+            await _watch_with_natural_motion(page, watch_seconds)
+            await _human_delay(page, 300, 1500)
+            await _assist_actions(page, rules, counts)
+            _update_record_fields(record_id, action_counts=counts)
+            videos_in_keyword += 1
+
+            if videos_in_keyword >= switch_after and len(keyword_list) > 1 and time.monotonic() < deadline:
+                keyword_index = (keyword_index + 1) % len(keyword_list)
+                keyword = keyword_list[keyword_index]
+                videos_in_keyword = 0
+                switch_after = random.randint(min_switch_swipes, max_switch_swipes)
+                _update_record_fields(record_id, content_note=f"达到换词滑动数，正在切换关键词：{keyword}")
+                await _goto_with_retry(
+                    page,
+                    f"https://www.douyin.com/search/{quote(keyword)}?type=video",
+                    record_id=record_id,
+                    wait_until="domcontentloaded",
+                    timeout=45000,
+                    attempts=2,
+                )
+                await _human_delay(page, 3000, 6500)
+                _update_record_fields(record_id, content_note=f"已切换关键词「{keyword}」，正在等待视频列表加载")
+                if not await _wait_for_douyin_search_videos_loaded(page, timeout_ms=45000):
+                    await _nudge_search_results(page)
+                    await _wait_for_douyin_search_videos_loaded(page, timeout_ms=30000)
+                opened = await _open_douyin_video_with_retries(page, start_offset=0, attempts=5)
+                if not opened:
+                    skipped_keyword = keyword
+                    if len(keyword_list) > 1:
+                        keyword_index = (keyword_index + 1) % len(keyword_list)
+                        keyword = keyword_list[keyword_index]
+                        _update_record_fields(record_id, content_note=f"关键词「{skipped_keyword}」暂未打开视频，已跳过并切换到：{keyword}")
+                        await _goto_with_retry(
+                            page,
+                            f"https://www.douyin.com/search/{quote(keyword)}?type=video",
+                            record_id=record_id,
+                            wait_until="domcontentloaded",
+                            timeout=45000,
+                            attempts=2,
+                        )
+                        await _human_delay(page, 3000, 6500)
+                        _update_record_fields(record_id, content_note=f"已切换关键词「{keyword}」，正在等待视频列表加载")
+                        if not await _wait_for_douyin_search_videos_loaded(page, timeout_ms=45000):
+                            await _nudge_search_results(page)
+                            await _wait_for_douyin_search_videos_loaded(page, timeout_ms=30000)
+                        opened = await _open_douyin_video_with_retries(page, start_offset=0, attempts=5)
+                    if not opened:
+                        _update_record_fields(record_id, content_note=f"关键词「{skipped_keyword}」暂未打开视频，继续保留任务运行并尝试下一轮")
+                        await _human_delay(page, 1000, 2600)
+                        continue
+                await _human_delay(page, 1000, 2600)
+                continue
+
+            try:
+                await _human_delay(page, 350, 1400)
+                await page.keyboard.press("ArrowDown")
+            except Exception:
+                try:
+                    await page.mouse.wheel(0, random.randint(650, 1300))
+                except Exception:
+                    pass
+            await _human_delay(page, 900, 2400)
+
+        _update_record_fields(
+            record_id,
+            status="finished",
+            action_counts=counts,
+            summary="自动辅助执行完成",
+            content_note=f"完成浏览 {counts.get('view', 0)} 个视频",
+            finished_at=_now(),
+        )
+    except Exception as exc:
+        logger.exception(f"[AccountWarmup] auto assist failed record={record_id}: {exc}")
+        keep_browser_for_debug = bool(browser)
+        screenshot_path = await _save_error_screenshot(page, record_id)
+        screenshot_note = f"；错误截图：{screenshot_path}" if screenshot_path else "；错误截图保存失败"
+        _update_record_fields(
+            record_id,
+            status="failed",
+            summary="自动辅助执行失败",
+            content_note=f"{exc}{screenshot_note}；浏览器将保留 3 分钟方便查看卡住位置",
+            finished_at=_now(),
+        )
+    finally:
+        with _RUNNING_LOCK:
+            _RUNNING_RECORDS.pop(record_id, None)
+        if keep_browser_for_debug:
+            try:
+                await asyncio.sleep(180)
+            except Exception:
+                pass
+        try:
+            if context:
+                await context.close()
+        except Exception:
+            pass
+        try:
+            if browser:
+                await browser.close()
+        except Exception:
+            pass
+        try:
+            if playwright:
+                await playwright.stop()
+        except Exception:
+            pass
+
+
+class PersonaPayload(BaseModel):
+    name: str = Field(..., min_length=1, max_length=80)
+    positioning: str = Field("", max_length=300)
+    description: str = Field("", max_length=1000)
+    status: str = "normal"
+    sort_order: int = 0
+    business_unit: str = ""
+    creator: str = ""
+    remark: str = ""
+    rules: Dict[str, Any] = Field(default_factory=dict)
+
+
+class PersonaPatch(BaseModel):
+    name: Optional[str] = None
+    positioning: Optional[str] = None
+    description: Optional[str] = None
+    status: Optional[str] = None
+    sort_order: Optional[int] = None
+    business_unit: Optional[str] = None
+    creator: Optional[str] = None
+    remark: Optional[str] = None
+    rules: Optional[Dict[str, Any]] = None
+
+
+class BindingPayload(BaseModel):
+    account_id: str = Field(..., min_length=1)
+    persona_id: str = Field(..., min_length=1)
+    note: str = ""
+
+
+class RecordStartPayload(BaseModel):
+    binding_id: str = Field(..., min_length=1)
+    keyword: Optional[str] = None
+    planned_minutes: Optional[int] = Field(None, ge=1, le=240)
+    auto_run: bool = False
+
+
+class RecordBatchStartPayload(BaseModel):
+    binding_ids: List[str] = Field(..., min_items=1)
+    keyword: Optional[str] = None
+    planned_minutes: Optional[int] = Field(None, ge=1, le=240)
+    auto_run: bool = True
+
+
+class RecordPatchPayload(BaseModel):
+    status: Optional[str] = None
+    summary: Optional[str] = None
+    action_counts: Optional[Dict[str, int]] = None
+    content_note: Optional[str] = None
+
+
+@router.get("/summary")
+async def summary() -> Dict[str, Any]:
+    store = _load_store()
+    if _reconcile_warmup_records(store):
+        _save_store(store)
+    running = [row for row in store["records"] if row.get("status") == "running"]
+    finished = [row for row in store["records"] if row.get("status") == "finished"]
+    return {
+        "success": True,
+        "data": {
+            "personas": len(store["personas"]),
+            "bindings": len(store["bindings"]),
+            "records": len(store["records"]),
+            "running": len(running),
+            "finished": len(finished),
+            "mode": "accessibility_auto_assist",
+        },
+    }
+
+
+@router.get("/douyin-accounts")
+async def douyin_accounts() -> Dict[str, Any]:
+    return {"success": True, "data": _douyin_accounts()}
+
+
+@router.get("/accounts")
+async def warmup_accounts() -> Dict[str, Any]:
+    return {"success": True, "data": _warmup_accounts()}
+
+
+@router.get("/personas")
+async def list_personas() -> Dict[str, Any]:
+    store = _load_store()
+    personas = sorted((_public_persona(item) for item in store["personas"]), key=lambda item: item.get("sort_order", 0))
+    return {"success": True, "data": personas}
+
+
+@router.post("/personas")
+async def create_persona(payload: PersonaPayload) -> Dict[str, Any]:
+    store = _load_store()
+    now = _now()
+    persona = payload.dict()
+    persona["id"] = f"persona_{uuid.uuid4().hex[:12]}"
+    persona["rules"] = _deep_merge(DEFAULT_RULES, persona.get("rules"))
+    persona["created_at"] = now
+    persona["updated_at"] = now
+    store["personas"].append(persona)
+    _save_store(store)
+    return {"success": True, "message": "人设已创建", "data": _public_persona(persona)}
+
+
+@router.patch("/personas/{persona_id}")
+async def update_persona(persona_id: str, payload: PersonaPatch) -> Dict[str, Any]:
+    store = _load_store()
+    persona = _find_by_id(store["personas"], persona_id)
+    if not persona:
+        raise HTTPException(status_code=404, detail="人设不存在")
+    updates = payload.dict(exclude_unset=True)
+    if "rules" in updates:
+        persona["rules"] = _deep_merge(persona.get("rules") or DEFAULT_RULES, updates.pop("rules"))
+    for key, value in updates.items():
+        if value is not None:
+            persona[key] = value
+    persona["updated_at"] = _now()
+    _save_store(store)
+    return {"success": True, "message": "人设已更新", "data": _public_persona(persona)}
+
+
+@router.delete("/personas/{persona_id}")
+async def delete_persona(persona_id: str) -> Dict[str, Any]:
+    store = _load_store()
+    if any(binding.get("persona_id") == persona_id for binding in store["bindings"]):
+        raise HTTPException(status_code=400, detail="该人设已有账号关联，不能直接删除")
+    before = len(store["personas"])
+    store["personas"] = [item for item in store["personas"] if item.get("id") != persona_id]
+    if len(store["personas"]) == before:
+        raise HTTPException(status_code=404, detail="人设不存在")
+    _save_store(store)
+    return {"success": True, "message": "人设已删除"}
+
+
+@router.get("/bindings")
+async def list_bindings() -> Dict[str, Any]:
+    store = _load_store()
+    personas = {item["id"]: _public_persona(item) for item in store["personas"]}
+    accounts = {item["account_id"]: item for item in _warmup_accounts()}
+    rows = []
+    changed = False
+    for binding in store["bindings"]:
+        if binding.get("account_id") not in accounts:
+            repaired = _resolve_binding_account(binding)
+            if repaired:
+                changed = _sync_binding_account(binding, repaired) or changed
+                accounts[repaired["account_id"]] = repaired
+        row = deepcopy(binding)
+        row["persona"] = personas.get(binding.get("persona_id"))
+        row["account"] = accounts.get(binding.get("account_id"), {
+            "account_id": binding.get("account_id"),
+            "name": binding.get("account_name") or "账号已不存在",
+            "platform": binding.get("platform") or "douyin",
+            "platform_name": PLATFORM_LABELS.get(str(binding.get("platform") or "douyin"), str(binding.get("platform") or "douyin")),
+        })
+        rows.append(row)
+    if changed:
+        _save_store(store)
+    return {"success": True, "data": rows}
+
+
+@router.post("/bindings")
+async def create_binding(payload: BindingPayload) -> Dict[str, Any]:
+    store = _load_store()
+    persona = _find_by_id(store["personas"], payload.persona_id)
+    if not persona:
+        raise HTTPException(status_code=404, detail="人设不存在")
+
+    account = next((item for item in _warmup_accounts() if item["account_id"] == payload.account_id), None)
+    if not account:
+        raise HTTPException(status_code=400, detail="只能关联已绑定的抖音或小红书账号")
+
+    for binding in store["bindings"]:
+        if binding.get("account_id") == payload.account_id:
+            raise HTTPException(status_code=400, detail="一个账号只能关联一个人设，请先删除该账号已有的人设关联")
+
+    now = _now()
+    platform = str(account.get("platform") or "douyin").lower()
+    binding = {
+        "id": f"binding_{uuid.uuid4().hex[:12]}",
+        "platform": platform,
+        "account_id": payload.account_id,
+        "account_name": account.get("name") or "",
+        "user_id": account.get("user_id") or "",
+        "cookie_file": account.get("cookie_file") or account.get("cookieFile") or "",
+        "persona_id": payload.persona_id,
+        "persona_name": persona.get("name") or "",
+        "note": payload.note,
+        "enabled": True,
+        "created_at": now,
+        "updated_at": now,
+    }
+    store["bindings"].append(binding)
+    _save_store(store)
+    return {"success": True, "message": "账号已关联人设", "data": binding}
+
+
+@router.delete("/bindings/{binding_id}")
+async def delete_binding(binding_id: str) -> Dict[str, Any]:
+    store = _load_store()
+    before = len(store["bindings"])
+    store["bindings"] = [item for item in store["bindings"] if item.get("id") != binding_id]
+    if len(store["bindings"]) == before:
+        raise HTTPException(status_code=404, detail="关联记录不存在")
+    _save_store(store)
+    return {"success": True, "message": "关联已删除"}
+
+
+@router.get("/records")
+async def list_records(
+    account_id: Optional[str] = Query(None),
+    status: Optional[str] = Query(None),
+) -> Dict[str, Any]:
+    store = _load_store()
+    if _reconcile_warmup_records(store):
+        _save_store(store)
+    for binding in store["bindings"]:
+        _repair_binding_account(store, binding)
+    store = _load_store()
+    if _reconcile_warmup_records(store):
+        _save_store(store)
+    rows = list(reversed(store["records"]))
+    if account_id:
+        rows = [item for item in rows if item.get("account_id") == account_id]
+    if status:
+        rows = [item for item in rows if item.get("status") == status]
+    return {"success": True, "data": rows}
+
+
+def _running_account_ids(store: Dict[str, Any]) -> set[str]:
+    if _reconcile_warmup_records(store):
+        _save_store(store)
+    return {
+        str(record.get("account_id"))
+        for record in store.get("records", [])
+        if record.get("status") in {"queued", "running"} and record.get("account_id")
+    }
+
+
+def _create_warmup_record(
+    binding: Dict[str, Any],
+    persona: Dict[str, Any],
+    *,
+    keyword: str,
+    planned_minutes: int,
+    active_stage: str,
+    warmup_day: int,
+    auto_run: bool,
+) -> Dict[str, Any]:
+    platform = str(binding.get("platform") or "douyin").lower()
+    search_template = PLATFORM_SEARCH_URLS.get(platform, PLATFORM_SEARCH_URLS["douyin"])
+    search_url = search_template.format(keyword=quote(keyword))
+    platform_name = PLATFORM_LABELS.get(platform, platform)
+    now = _now()
+    return {
+        "id": f"warmup_{uuid.uuid4().hex[:12]}",
+        "platform": platform,
+        "binding_id": binding["id"],
+        "account_id": binding["account_id"],
+        "account_name": binding.get("account_name") or "",
+        "persona_id": persona["id"],
+        "persona_name": persona.get("name") or "",
+        "keyword": keyword,
+        "search_url": search_url,
+        "planned_minutes": planned_minutes,
+        "active_stage": active_stage,
+        "warmup_day": warmup_day,
+        "stage_label": _stage_label(active_stage, warmup_day),
+        "status": "queued" if auto_run else "pending",
+        "run_mode": "auto_assist" if auto_run else "manual_assist",
+        "content_note": "",
+        "summary": f"{_stage_label(active_stage, warmup_day)}，自动辅助执行已排队。" if auto_run else f"已生成{platform_name}搜索辅助任务。",
+        "action_counts": {
+            "view": 0,
+            "like": 0,
+            "favorite": 0,
+            "comment": 0,
+            "follow": 0,
+        },
+        "started_at": "" if auto_run else now,
+        "finished_at": "",
+        "created_at": now,
+        "updated_at": now,
+    }
+
+
+def _resolve_record_start_values(
+    persona: Dict[str, Any],
+    *,
+    platform: str,
+    active_stage: str,
+    requested_keyword: Optional[str],
+    requested_minutes: Optional[int],
+) -> tuple[str, int]:
+    rules = _public_persona(persona)["rules"]
+    keywords = rules.get("copy_library", {}).get("search_keywords") or []
+    keyword = (requested_keyword or "").strip() or (keywords[0] if keywords else "")
+    if not keyword:
+        raise HTTPException(status_code=400, detail="请先在人设文案库中配置搜索关键词")
+    stage_key = f"{platform}_{active_stage}"
+    stage_rule = (rules.get("rule_sets") or {}).get(stage_key) or (rules.get("rule_sets") or {}).get(f"{platform}_1_3") or rules
+    timing = stage_rule.get("timing") or rules.get("timing") or {}
+    min_minutes = max(1, _safe_int(timing.get("browse_min_minutes"), 20))
+    max_minutes = max(min_minutes, _safe_int(timing.get("browse_max_minutes"), min_minutes))
+    planned_minutes = requested_minutes or random.randint(min_minutes, max_minutes)
+    return keyword, planned_minutes
+
+
+def _schedule_warmup_record(record_id: str) -> None:
+    with _RUNNING_LOCK:
+        previous = _RUNNING_RECORDS.pop(record_id, None)
+        if previous and not previous.done():
+            previous.cancel()
+    task = asyncio.create_task(_execute_warmup_record_queued(record_id))
+    with _RUNNING_LOCK:
+        _RUNNING_RECORDS[record_id] = task
+
+
+async def _execute_warmup_record_queued(record_id: str) -> None:
+    max_concurrency = _get_warmup_max_concurrency()
+    logger.info(f"[AccountWarmup] queued record={record_id} max_concurrency={max_concurrency}")
+    async with _get_warmup_run_semaphore():
+        logger.info(f"[AccountWarmup] start queued record={record_id}")
+        await _execute_warmup_record(record_id)
+
+
+@router.post("/records/start")
+async def start_record(payload: RecordStartPayload) -> Dict[str, Any]:
+    store = _load_store()
+    if _reconcile_warmup_records(store):
+        _save_store(store)
+    binding = _find_by_id(store["bindings"], payload.binding_id)
+    if not binding:
+        raise HTTPException(status_code=404, detail="账号关联不存在")
+    account = _repair_binding_account(store, binding)
+    if not account:
+        raise HTTPException(status_code=400, detail="该关联账号已不存在，请重新关联账号和人设")
+    persona = _find_by_id(store["personas"], binding.get("persona_id", ""))
+    if not persona:
+        raise HTTPException(status_code=404, detail="关联的人设不存在")
+    if binding.get("account_id") in _running_account_ids(store):
+        raise HTTPException(status_code=400, detail="该账号已有养号任务正在运行，请先停止后再启动")
+
+    platform = str(binding.get("platform") or account.get("platform") or "douyin").lower()
+    active_stage, warmup_day = _warmup_stage_for_account(store, str(binding.get("account_id") or ""))
+    keyword, planned_minutes = _resolve_record_start_values(
+        persona,
+        platform=platform,
+        active_stage=active_stage,
+        requested_keyword=None,
+        requested_minutes=None,
+    )
+    block_reason = _validate_record_can_start(
+        store,
+        persona,
+        platform=platform,
+        active_stage=active_stage,
+        account_id=str(binding.get("account_id") or ""),
+        planned_minutes=planned_minutes,
+    )
+    if block_reason:
+        raise HTTPException(status_code=400, detail=block_reason)
+    record = _create_warmup_record(
+        binding,
+        persona,
+        keyword=keyword,
+        planned_minutes=planned_minutes,
+        active_stage=active_stage,
+        warmup_day=warmup_day,
+        auto_run=payload.auto_run,
+    )
+    store["records"].append(record)
+    _save_store(store)
+    if payload.auto_run:
+        _schedule_warmup_record(record["id"])
+    return {"success": True, "message": "养号辅助任务已创建", "data": record}
+
+
+@router.post("/records/start-batch")
+async def start_records_batch(payload: RecordBatchStartPayload) -> Dict[str, Any]:
+    store = _load_store()
+    if _reconcile_warmup_records(store):
+        _save_store(store)
+    running_accounts = _running_account_ids(store)
+    seen_accounts: set[str] = set()
+    created: List[Dict[str, Any]] = []
+    skipped: List[Dict[str, Any]] = []
+
+    for binding_id in dict.fromkeys(payload.binding_ids):
+        binding = _find_by_id(store["bindings"], binding_id)
+        if not binding:
+            skipped.append({"binding_id": binding_id, "reason": "账号关联不存在"})
+            continue
+        account = _repair_binding_account(store, binding)
+        if not account:
+            skipped.append({"binding_id": binding_id, "reason": "该关联账号已不存在，请重新关联账号和人设"})
+            continue
+        account_id = str(binding.get("account_id") or "")
+        if not account_id:
+            skipped.append({"binding_id": binding_id, "reason": "账号关联缺少账号ID"})
+            continue
+        if account_id in running_accounts or account_id in seen_accounts:
+            skipped.append({"binding_id": binding_id, "account_id": account_id, "reason": "该账号已有运行中任务"})
+            continue
+        persona = _find_by_id(store["personas"], binding.get("persona_id", ""))
+        if not persona:
+            skipped.append({"binding_id": binding_id, "account_id": account_id, "reason": "关联的人设不存在"})
+            continue
+
+        platform = str(binding.get("platform") or account.get("platform") or "douyin").lower()
+        active_stage, warmup_day = _warmup_stage_for_account(store, account_id)
+        try:
+            keyword, planned_minutes = _resolve_record_start_values(
+                persona,
+                platform=platform,
+                active_stage=active_stage,
+                requested_keyword=None,
+                requested_minutes=None,
+            )
+        except HTTPException as exc:
+            skipped.append({"binding_id": binding_id, "account_id": account_id, "reason": str(exc.detail)})
+            continue
+        block_reason = _validate_record_can_start(
+            store,
+            persona,
+            platform=platform,
+            active_stage=active_stage,
+            account_id=account_id,
+            planned_minutes=planned_minutes,
+        )
+        if block_reason:
+            skipped.append({"binding_id": binding_id, "account_id": account_id, "reason": block_reason})
+            continue
+
+        record = _create_warmup_record(
+            binding,
+            persona,
+            keyword=keyword,
+            planned_minutes=planned_minutes,
+            active_stage=active_stage,
+            warmup_day=warmup_day,
+            auto_run=payload.auto_run,
+        )
+        store["records"].append(record)
+        created.append(record)
+        seen_accounts.add(account_id)
+
+    if not created:
+        raise HTTPException(status_code=400, detail={"message": "没有可启动的账号", "skipped": skipped})
+
+    _save_store(store)
+    if payload.auto_run:
+        for record in created:
+            _schedule_warmup_record(record["id"])
+    return {
+        "success": True,
+        "message": f"已启动 {len(created)} 个养号任务",
+        "data": {"created": created, "skipped": skipped},
+    }
+
+
+@router.post("/records/{record_id}/run")
+async def run_record(record_id: str) -> Dict[str, Any]:
+    store = _load_store()
+    if _reconcile_warmup_records(store):
+        _save_store(store)
+    record = _find_by_id(store["records"], record_id)
+    if not record:
+        raise HTTPException(status_code=404, detail="养号记录不存在")
+    binding = _find_by_id(store["bindings"], record.get("binding_id", ""))
+    if binding:
+        account = _repair_binding_account(store, binding)
+        if account and record.get("account_id") != account.get("account_id"):
+            record["account_id"] = account.get("account_id") or record.get("account_id")
+            record["account_name"] = account.get("name") or record.get("account_name") or ""
+            record["platform"] = account.get("platform") or record.get("platform") or binding.get("platform")
+    if record.get("status") in {"queued", "running"}:
+        with _RUNNING_LOCK:
+            task = _RUNNING_RECORDS.get(record_id)
+            if task and not task.done():
+                return {"success": True, "message": "任务已在队列或自动执行中", "data": record}
+    account_id = record.get("account_id")
+    if account_id and any(
+        item.get("id") != record_id and item.get("account_id") == account_id and item.get("status") in {"queued", "running"}
+        for item in store["records"]
+    ):
+        raise HTTPException(status_code=400, detail="该账号已有养号任务正在运行，请先停止后再执行")
+    persona = _find_by_id(store["personas"], record.get("persona_id", ""))
+    if not persona:
+        raise HTTPException(status_code=404, detail="关联的人设不存在")
+    platform = str(record.get("platform") or (binding.get("platform") if binding else "") or "douyin").lower()
+    active_stage, warmup_day = _warmup_stage_for_account(store, str(account_id or ""))
+    keyword, planned_minutes = _resolve_record_start_values(
+        persona,
+        platform=platform,
+        active_stage=active_stage,
+        requested_keyword=None,
+        requested_minutes=None,
+    )
+    block_reason = _validate_record_can_start(
+        store,
+        persona,
+        platform=platform,
+        active_stage=active_stage,
+        account_id=str(account_id or ""),
+        planned_minutes=planned_minutes,
+        exclude_record_id=record_id,
+    )
+    if block_reason:
+        raise HTTPException(status_code=400, detail=block_reason)
+    search_template = PLATFORM_SEARCH_URLS.get(platform, PLATFORM_SEARCH_URLS["douyin"])
+    record["status"] = "queued"
+    record["run_mode"] = "auto_assist"
+    record["keyword"] = keyword
+    record["search_url"] = search_template.format(keyword=quote(keyword))
+    record["planned_minutes"] = planned_minutes
+    record["active_stage"] = active_stage
+    record["warmup_day"] = warmup_day
+    record["stage_label"] = _stage_label(active_stage, warmup_day)
+    record["summary"] = f"{_stage_label(active_stage, warmup_day)}，自动辅助执行已排队。"
+    record["started_at"] = ""
+    record["finished_at"] = ""
+    record["updated_at"] = _now()
+    _save_store(store)
+    _schedule_warmup_record(record_id)
+    return {"success": True, "message": "自动辅助执行已启动", "data": record}
+
+
+@router.post("/records/{record_id}/cancel")
+async def cancel_record(record_id: str) -> Dict[str, Any]:
+    store = _load_store()
+    record = _find_by_id(store["records"], record_id)
+    if not record:
+        raise HTTPException(status_code=404, detail="养号记录不存在")
+    record["status"] = "cancelled"
+    record["summary"] = "用户已停止自动辅助执行"
+    record["finished_at"] = record.get("finished_at") or _now()
+    record["updated_at"] = _now()
+    _save_store(store)
+    with _RUNNING_LOCK:
+        task = _RUNNING_RECORDS.get(record_id)
+        if task and not task.done():
+            task.cancel()
+    return {"success": True, "message": "已发送停止指令", "data": record}
+
+
+@router.delete("/records/{record_id}")
+async def delete_record(record_id: str) -> Dict[str, Any]:
+    store = _load_store()
+    record = _find_by_id(store["records"], record_id)
+    if not record:
+        raise HTTPException(status_code=404, detail="养号记录不存在")
+
+    with _RUNNING_LOCK:
+        task = _RUNNING_RECORDS.get(record_id)
+        if task and not task.done():
+            raise HTTPException(status_code=400, detail="任务正在自动执行，请先停止后再删除")
+        _RUNNING_RECORDS.pop(record_id, None)
+
+    store["records"] = [item for item in store["records"] if item.get("id") != record_id]
+    _save_store(store)
+    return {"success": True, "message": "养号记录已删除"}
+
+
+@router.patch("/records/{record_id}")
+async def update_record(record_id: str, payload: RecordPatchPayload) -> Dict[str, Any]:
+    store = _load_store()
+    record = _find_by_id(store["records"], record_id)
+    if not record:
+        raise HTTPException(status_code=404, detail="养号记录不存在")
+
+    updates = payload.dict(exclude_unset=True)
+    status_value = updates.pop("status", None)
+    if status_value:
+        if status_value not in {"queued", "running", "finished", "failed", "cancelled"}:
+            raise HTTPException(status_code=400, detail="不支持的状态")
+        record["status"] = status_value
+        if status_value in {"finished", "failed", "cancelled"} and not record.get("finished_at"):
+            record["finished_at"] = _now()
+    for key, value in updates.items():
+        if key == "action_counts" and isinstance(value, dict):
+            merged = dict(record.get("action_counts") or {})
+            merged.update({k: int(v) for k, v in value.items() if isinstance(v, int)})
+            record["action_counts"] = merged
+        elif value is not None:
+            record[key] = value
+    record["updated_at"] = _now()
+    _save_store(store)
+    return {"success": True, "message": "养号记录已更新", "data": record}

@@ -71,7 +71,38 @@ class VideoDataCollector:
         self.init_database()
 
     def _is_synthetic_video_id(self, video_id: Any) -> bool:
-        return str(video_id or "").startswith(("dy_dom_", "ks_dom_", "xhs_dom_", "channels_dom_"))
+        return str(video_id or "").startswith(("dy_dom_", "ks_dom_", "xhs_dom_", "channels_dom_", "tk_dom_"))
+
+    async def _download_tiktok_oembed_cover(self, video: Dict[str, Any], cover_dir: Path) -> str:
+        """Download TikTok's own oEmbed thumbnail for a public video URL."""
+        video_id = str(video.get("video_id") or "").strip()
+        video_url = str(video.get("video_url") or "").strip()
+        if not video_id or self._is_synthetic_video_id(video_id) or not video_url:
+            return ""
+
+        try:
+            async with httpx.AsyncClient(
+                timeout=20,
+                headers={"User-Agent": DEFAULT_UA},
+                follow_redirects=True,
+            ) as client:
+                embed_resp = await client.get("https://www.tiktok.com/oembed", params={"url": video_url})
+                if embed_resp.status_code != 200:
+                    return ""
+                thumb_url = str((embed_resp.json() or {}).get("thumbnail_url") or "").strip()
+                if not thumb_url:
+                    return ""
+                image_resp = await client.get(thumb_url)
+                if image_resp.status_code != 200 or not image_resp.content:
+                    return ""
+
+            safe_id = re.sub(r"[^0-9A-Za-z_-]+", "_", video_id)
+            cover_path = cover_dir / f"{safe_id}.jpg"
+            cover_path.write_bytes(image_resp.content)
+            return f"tiktok_covers/{cover_path.name}"
+        except Exception as exc:
+            logger.debug(f"[TikTok] Failed to download oEmbed cover for {video_id}: {exc}")
+            return ""
 
     def _merge_recovered_ids(self, videos: List[Dict[str, Any]], recovered: List[Dict[str, Any]]) -> None:
         if not videos or not recovered:
@@ -89,6 +120,659 @@ class VideoDataCollector:
             for key in ("title", "cover_url", "publish_time", "play_count", "like_count", "comment_count", "share_count", "collect_count"):
                 if not video.get(key) and recovered_video.get(key) is not None:
                     video[key] = recovered_video.get(key)
+
+    def _first_nested_value(self, data: Any, keys: set[str]) -> Any:
+        if isinstance(data, dict):
+            for key, value in data.items():
+                if key in keys and value not in (None, "", []):
+                    return value
+            for value in data.values():
+                found = self._first_nested_value(value, keys)
+                if found not in (None, "", []):
+                    return found
+        elif isinstance(data, list):
+            for item in data:
+                found = self._first_nested_value(item, keys)
+                if found not in (None, "", []):
+                    return found
+        return None
+
+    def _first_url_from_value(self, value: Any) -> str:
+        if isinstance(value, str):
+            return value if value.startswith(("http://", "https://")) else ""
+        if isinstance(value, dict):
+            for key in ("url_list", "urlList", "urls"):
+                nested = value.get(key)
+                if isinstance(nested, list):
+                    for item in nested:
+                        url = self._first_url_from_value(item)
+                        if url:
+                            return url
+            for key in ("url", "uri", "cover_url", "thumbnail_url", "poster"):
+                url = self._first_url_from_value(value.get(key))
+                if url:
+                    return url
+            for nested in value.values():
+                url = self._first_url_from_value(nested)
+                if url:
+                    return url
+        if isinstance(value, list):
+            for item in value:
+                url = self._first_url_from_value(item)
+                if url:
+                    return url
+        return ""
+
+    def _safe_count_value(self, value: Any) -> int:
+        try:
+            if isinstance(value, bool):
+                return 0
+            if isinstance(value, (int, float)):
+                return int(value)
+            text = str(value or "").replace(",", "").strip().lower()
+            match = re.search(r"([0-9]+(?:\.[0-9]+)?)", text)
+            if not match:
+                return 0
+            number = float(match.group(1))
+            if "k" in text:
+                number *= 1000
+            elif "m" in text:
+                number *= 1000000
+            elif "w" in text or "万" in text:
+                number *= 10000
+            return int(round(number))
+        except Exception:
+            return 0
+
+    def _tiktok_publish_date(self, value: Any) -> str:
+        if value in (None, ""):
+            return ""
+        try:
+            if isinstance(value, str) and re.fullmatch(r"\d+", value.strip()):
+                value = int(value.strip())
+            if isinstance(value, (int, float)):
+                timestamp = float(value)
+                if timestamp > 10_000_000_000:
+                    timestamp = timestamp / 1000
+                return datetime.fromtimestamp(timestamp).strftime("%Y-%m-%d")
+        except Exception:
+            pass
+        text = str(value or "").strip()
+        if re.match(r"\d{4}-\d{1,2}-\d{1,2}", text):
+            return text[:10]
+        return text
+
+    def _find_tiktok_item_list(self, payload: Any) -> List[Dict[str, Any]]:
+        candidate_keys = {
+            "items",
+            "item_list",
+            "itemList",
+            "videos",
+            "video_list",
+            "videoList",
+            "posts",
+            "post_list",
+            "contents",
+            "content_list",
+        }
+        if isinstance(payload, dict):
+            for key, value in payload.items():
+                if key in candidate_keys and isinstance(value, list):
+                    dict_items = [item for item in value if isinstance(item, dict)]
+                    if dict_items:
+                        return dict_items
+            for value in payload.values():
+                found = self._find_tiktok_item_list(value)
+                if found:
+                    return found
+        elif isinstance(payload, list):
+            dict_items = [item for item in payload if isinstance(item, dict)]
+            if dict_items and any(
+                self._first_nested_value(item, {"item_id", "itemId", "id", "video_id", "videoId"})
+                for item in dict_items
+            ):
+                return dict_items
+            for item in payload:
+                found = self._find_tiktok_item_list(item)
+                if found:
+                    return found
+        return []
+
+    def _parse_tiktok_item_list_payload(self, payload: Any) -> List[Dict[str, Any]]:
+        items = self._find_tiktok_item_list(payload)
+        videos: List[Dict[str, Any]] = []
+        for item in items:
+            video_id = str(
+                self._first_nested_value(
+                    item,
+                    {"item_id", "itemId", "id", "video_id", "videoId", "aweme_id", "awemeId"},
+                )
+                or ""
+            ).strip()
+            if not video_id:
+                continue
+
+            title = str(
+                self._first_nested_value(item, {"title", "desc", "description", "caption", "text"})
+                or ""
+            ).strip()
+            privacy_status = str(
+                self._first_nested_value(item, {"privacy", "privacy_status", "privacyStatus", "visibility", "status"})
+                or ""
+            ).strip()
+            raw_status = str(self._first_nested_value(item, {"status"}) or "").strip()
+            raw_visibility = str(self._first_nested_value(item, {"visibility"}) or "").strip()
+            if raw_visibility == "2" or raw_status in {"140"}:
+                privacy_status = "private"
+
+            video_url = str(
+                self._first_nested_value(item, {"video_url", "videoUrl", "share_url", "shareUrl", "url"})
+                or ""
+            ).strip()
+            if video_url and not video_url.startswith(("http://", "https://")):
+                video_url = ""
+
+            cover_source = self._first_nested_value(
+                item,
+                {"cover", "cover_url", "coverUrl", "thumbnail", "thumbnail_url", "thumbnailUrl", "poster"},
+            )
+            publish_source = self._first_nested_value(
+                item,
+                {"post_time", "postTime", "publish_time", "publishTime", "create_time", "createTime", "create_time_ms"},
+            )
+            videos.append(
+                {
+                    "video_id": video_id,
+                    "video_url": video_url,
+                    "title": title,
+                    "cover_url": self._first_url_from_value(cover_source),
+                    "publish_time": self._tiktok_publish_date(publish_source),
+                    "duration": self._safe_count_value(self._first_nested_value(item, {"duration"})),
+                    "play_count": self._safe_count_value(
+                        self._first_nested_value(item, {"play_count", "playCount", "view_count", "viewCount", "vv"})
+                    ),
+                    "like_count": self._safe_count_value(
+                        self._first_nested_value(item, {"like_count", "likeCount", "digg_count", "diggCount"})
+                    ),
+                    "comment_count": self._safe_count_value(
+                        self._first_nested_value(item, {"comment_count", "commentCount"})
+                    ),
+                    "share_count": self._safe_count_value(
+                        self._first_nested_value(item, {"share_count", "shareCount"})
+                    ),
+                    "collect_count": self._safe_count_value(
+                        self._first_nested_value(item, {"collect_count", "collectCount", "favorite_count", "favoriteCount"})
+                    ),
+                    "privacy_status": privacy_status,
+                    "raw_data": item,
+                }
+            )
+        return videos
+
+    def _merge_tiktok_videos(self, primary: List[Dict[str, Any]], fallback: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        merged: List[Dict[str, Any]] = []
+        by_id: Dict[str, Dict[str, Any]] = {}
+        by_key: Dict[tuple[Any, ...], Dict[str, Any]] = {}
+
+        def add(video: Dict[str, Any]) -> None:
+            video_id = str(video.get("video_id") or "").strip()
+            key = (
+                str(video.get("title") or "").strip(),
+                str(video.get("publish_time") or "").strip(),
+                int(video.get("play_count") or 0),
+                int(video.get("like_count") or 0),
+                int(video.get("comment_count") or 0),
+            )
+            existing = by_id.get(video_id) if video_id else by_key.get(key)
+            if existing:
+                for field, value in video.items():
+                    if field == "raw_data" and existing.get(field):
+                        continue
+                    if existing.get(field) in (None, "", 0, []) and value not in (None, "", []):
+                        existing[field] = value
+                return
+            copied = dict(video)
+            merged.append(copied)
+            if video_id:
+                by_id[video_id] = copied
+            by_key[key] = copied
+
+        for item in primary or []:
+            add(item)
+        for item in fallback or []:
+            add(item)
+        return merged
+
+    def _find_kuaishou_work_list(self, payload: Any) -> List[Dict[str, Any]]:
+        candidate_keys = {
+            "list",
+            "items",
+            "works",
+            "records",
+            "dataList",
+            "videoList",
+            "photoList",
+            "resultList",
+        }
+        if isinstance(payload, dict):
+            for key, value in payload.items():
+                if key in candidate_keys and isinstance(value, list):
+                    dict_items = [item for item in value if isinstance(item, dict)]
+                    if dict_items:
+                        return dict_items
+            for value in payload.values():
+                found = self._find_kuaishou_work_list(value)
+                if found:
+                    return found
+        elif isinstance(payload, list):
+            dict_items = [item for item in payload if isinstance(item, dict)]
+            if dict_items and any(self._first_nested_value(item, {"photoId", "photoIdStr", "workId", "id"}) for item in dict_items):
+                return dict_items
+            for item in payload:
+                found = self._find_kuaishou_work_list(item)
+                if found:
+                    return found
+        return []
+
+    def _parse_kuaishou_photo_list_payload(self, payload: Any) -> List[Dict[str, Any]]:
+        items = self._find_kuaishou_work_list(payload)
+        videos: List[Dict[str, Any]] = []
+
+        for item in items:
+            video_id = str(
+                self._first_nested_value(item, {"photoId", "photoIdStr", "workId", "videoId", "id"}) or ""
+            ).strip()
+            if not video_id:
+                continue
+
+            title = str(
+                self._first_nested_value(item, {"title", "caption", "desc", "description", "content"}) or ""
+            ).strip()
+            cover_source = self._first_nested_value(
+                item,
+                {"publishCoverUrl", "coverUrl", "cover", "thumbnail", "thumbnailUrl", "thumbnail_url", "poster"},
+            )
+            publish_source = self._first_nested_value(
+                item,
+                {"uploadTime", "publishTime", "publish_time", "createTime", "create_time", "timestamp"},
+            )
+            status = str(
+                self._first_nested_value(item, {"publishStatus", "status", "visibility", "state"}) or ""
+            ).strip()
+            video_url = str(
+                self._first_nested_value(
+                    item,
+                    {
+                        "videoUrl",
+                        "video_url",
+                        "shareUrl",
+                        "share_url",
+                        "url",
+                        "link",
+                    },
+                )
+                or ""
+            ).strip()
+            if video_url and not video_url.startswith(("http://", "https://")):
+                video_url = ""
+
+            upload_time = ""
+            if isinstance(publish_source, (int, float, str)) and str(publish_source).strip():
+                try:
+                    timestamp = float(str(publish_source).strip())
+                    if timestamp > 10_000_000_000:
+                        timestamp = timestamp / 1000
+                    upload_time = datetime.fromtimestamp(timestamp).strftime("%Y-%m-%d %H:%M:%S")
+                except Exception:
+                    text = str(publish_source).strip()
+                    upload_time = text[:19] if len(text) >= 19 else text
+
+            videos.append(
+                {
+                    "video_id": video_id,
+                    "video_url": video_url,
+                    "title": title,
+                    "cover_url": self._first_url_from_value(cover_source),
+                    "publish_time": upload_time,
+                    "duration": self._safe_count_value(
+                        self._first_nested_value(item, {"durationSecond", "duration", "durationSeconds"})
+                    ),
+                    "status": status,
+                    "play_count": self._safe_count_value(
+                        self._first_nested_value(item, {"playCount", "viewCount", "plays", "play_count"})
+                    ),
+                    "comment_count": self._safe_count_value(
+                        self._first_nested_value(item, {"commentCount", "commentsCount", "comment_count"})
+                    ),
+                    "like_count": self._safe_count_value(
+                        self._first_nested_value(item, {"likeCount", "thumbUpCount", "diggCount", "like_count"})
+                    ),
+                    "share_count": self._safe_count_value(
+                        self._first_nested_value(item, {"shareCount", "forwardCount", "share_count"})
+                    ),
+                    "collect_count": self._safe_count_value(
+                        self._first_nested_value(item, {"collectCount", "favoriteCount", "favCount", "collect_count"})
+                    ),
+                    "raw_data": item,
+                }
+            )
+
+        return videos
+
+    def _merge_kuaishou_videos(self, primary: List[Dict[str, Any]], fallback: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        merged: List[Dict[str, Any]] = []
+        by_id: Dict[str, Dict[str, Any]] = {}
+        by_key: Dict[tuple[Any, ...], Dict[str, Any]] = {}
+
+        def add(video: Dict[str, Any]) -> None:
+            video_id = str(video.get("video_id") or "").strip()
+            key = (
+                str(video.get("title") or "").strip(),
+                str(video.get("publish_time") or "").strip(),
+                int(video.get("play_count") or 0),
+                int(video.get("like_count") or 0),
+                int(video.get("comment_count") or 0),
+            )
+            existing = by_id.get(video_id) if video_id else by_key.get(key)
+            if existing:
+                for field, value in video.items():
+                    if field == "raw_data" and existing.get(field):
+                        continue
+                    if existing.get(field) in (None, "", 0, []) and value not in (None, "", []):
+                        existing[field] = value
+                return
+            copied = dict(video)
+            merged.append(copied)
+            if video_id:
+                by_id[video_id] = copied
+            by_key[key] = copied
+
+        for item in primary or []:
+            add(item)
+        for item in fallback or []:
+            add(item)
+        return merged
+
+    def _find_xhs_note_list(self, payload: Any) -> List[Dict[str, Any]]:
+        candidate_keys = {
+            "notes",
+            "note_list",
+            "noteList",
+            "items",
+            "list",
+            "data",
+            "records",
+            "posts",
+            "result",
+        }
+        if isinstance(payload, dict):
+            for key, value in payload.items():
+                if key in candidate_keys and isinstance(value, list):
+                    dict_items = [item for item in value if isinstance(item, dict)]
+                    if dict_items:
+                        return dict_items
+            for value in payload.values():
+                found = self._find_xhs_note_list(value)
+                if found:
+                    return found
+        elif isinstance(payload, list):
+            dict_items = [item for item in payload if isinstance(item, dict)]
+            if dict_items and any(self._first_nested_value(item, {"note_id", "noteId", "id"}) for item in dict_items):
+                return dict_items
+            for item in payload:
+                found = self._find_xhs_note_list(item)
+                if found:
+                    return found
+        return []
+
+    def _parse_xhs_note_payload(self, payload: Any) -> List[Dict[str, Any]]:
+        items = self._find_xhs_note_list(payload)
+        videos: List[Dict[str, Any]] = []
+
+        for item in items:
+            note_id = str(self._first_nested_value(item, {"note_id", "noteId", "id"}) or "").strip()
+            if not note_id:
+                continue
+
+            title = str(
+                self._first_nested_value(item, {"title", "desc", "description", "caption", "content"}) or ""
+            ).strip()
+            cover_source = self._first_nested_value(
+                item,
+                {"cover", "image_list", "images_list", "imageList", "coverUrl", "thumbnail", "poster"},
+            )
+            publish_source = self._first_nested_value(
+                item,
+                {"time", "create_time", "createTime", "publish_time", "publishTime", "post_time"},
+            )
+            interact = self._first_nested_value(item, {"interact_info", "interact", "stats", "stat"}) or {}
+            if not isinstance(interact, dict):
+                interact = {}
+            image_list = self._first_nested_value(item, {"image_list", "images_list", "imageList"}) or []
+            if not cover_source and isinstance(image_list, list) and image_list:
+                cover_source = image_list[0]
+
+            publish_time = ""
+            if isinstance(publish_source, (int, float, str)) and str(publish_source).strip():
+                try:
+                    timestamp = float(str(publish_source).strip())
+                    if timestamp > 10_000_000_000:
+                        timestamp = timestamp / 1000
+                    publish_time = datetime.fromtimestamp(timestamp).strftime("%Y-%m-%d %H:%M:%S")
+                except Exception:
+                    text = str(publish_source).strip()
+                    publish_time = text[:19] if len(text) >= 19 else text
+
+            videos.append(
+                {
+                    "video_id": note_id,
+                    "video_url": f"https://www.xiaohongshu.com/explore/{note_id}",
+                    "title": title,
+                    "cover_url": self._first_url_from_value(cover_source),
+                    "publish_time": publish_time,
+                    "play_count": self._safe_count_value(
+                        interact.get("played_count") or interact.get("expose_count") or interact.get("view_count")
+                    ),
+                    "like_count": self._safe_count_value(interact.get("liked_count") or interact.get("like_count")),
+                    "comment_count": self._safe_count_value(interact.get("comment_count")),
+                    "collect_count": self._safe_count_value(
+                        interact.get("collected_count") or interact.get("collect_count")
+                    ),
+                    "share_count": self._safe_count_value(interact.get("shared_count") or interact.get("share_count")),
+                    "raw_data": item,
+                }
+            )
+
+        return videos
+
+    def _merge_xhs_videos(self, primary: List[Dict[str, Any]], fallback: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        merged: List[Dict[str, Any]] = []
+        by_id: Dict[str, Dict[str, Any]] = {}
+        by_key: Dict[tuple[Any, ...], Dict[str, Any]] = {}
+
+        def add(video: Dict[str, Any]) -> None:
+            video_id = str(video.get("video_id") or "").strip()
+            key = (
+                str(video.get("title") or "").strip(),
+                str(video.get("publish_time") or "").strip(),
+                int(video.get("like_count") or 0),
+                int(video.get("comment_count") or 0),
+            )
+            existing = by_id.get(video_id) if video_id else by_key.get(key)
+            if existing:
+                for field, value in video.items():
+                    if field == "raw_data" and existing.get(field):
+                        continue
+                    if existing.get(field) in (None, "", 0, []) and value not in (None, "", []):
+                        existing[field] = value
+                return
+            copied = dict(video)
+            merged.append(copied)
+            if video_id:
+                by_id[video_id] = copied
+            by_key[key] = copied
+
+        for item in primary or []:
+            add(item)
+        for item in fallback or []:
+            add(item)
+        return merged
+
+    async def _save_tiktok_collected_videos(self, account_id: str, videos: List[Dict[str, Any]]) -> Dict[str, Any]:
+        saved_count = 0
+        saved_videos: List[Dict[str, Any]] = []
+        for video in videos or []:
+            if not video.get("video_id"):
+                continue
+            privacy_status = str(video.get("privacy_status") or "").strip().lower()
+            if privacy_status in {"only me", "only you", "private", "仅自己", "私密"}:
+                logger.info(
+                    "[TikTok] Skip private/hidden post: "
+                    f"{video.get('video_id')} title={video.get('title')!r}"
+                )
+                continue
+            video_id = str(video.get("video_id") or "")
+            if video_id.startswith("tk_dom_") and not video.get("video_url"):
+                title = str(video.get("title") or "").strip()
+                if not video.get("publish_time") or title.lower() in {"dear users,", "dear users"}:
+                    logger.warning(
+                        "[TikTok] Skip synthetic DOM fallback without valid post data: "
+                        f"{video_id} title={title!r}"
+                    )
+                    continue
+            self.save_video_data(account_id, "tiktok", video)
+            saved_count += 1
+            saved_videos.append(video)
+
+        if saved_count == 0:
+            return {"success": False, "error": "No TikTok videos found", "count": 0, "videos": []}
+        deleted_count = self._cleanup_missing_videos_after_success(account_id, "tiktok", saved_videos)
+        return {"success": True, "count": saved_count, "videos": videos, "deleted_stale": deleted_count}
+
+    def _cleanup_missing_videos_after_success(
+        self,
+        account_id: str,
+        platform: str,
+        current_videos: List[Dict[str, Any]],
+    ) -> int:
+        """
+        Remove old analytics rows that no longer exist in the latest successful
+        full collection result for the same account/platform.
+
+        This is intentionally called only after a collector has saved at least
+        one current item. Network/login/layout failures must not delete old data.
+        """
+        platform = (platform or "").strip().lower()
+        account_id = str(account_id or "").strip()
+        current_ids = sorted({
+            str(video.get("video_id") or "").strip()
+            for video in current_videos or []
+            if str(video.get("video_id") or "").strip()
+        })
+        if not platform or not account_id or not current_ids:
+            return 0
+
+        placeholders = ",".join("?" for _ in current_ids)
+        try:
+            with sqlite3.connect(DB_PATH) as conn:
+                conn.row_factory = sqlite3.Row
+                cursor = conn.cursor()
+                rows = cursor.execute(
+                    f"""
+                    SELECT id, video_id, title
+                    FROM video_analytics
+                    WHERE platform = ?
+                      AND CAST(account_id AS TEXT) = ?
+                      AND video_id NOT IN ({placeholders})
+                    """,
+                    [platform, account_id, *current_ids],
+                ).fetchall()
+                if not rows:
+                    return 0
+
+                stale_row_ids = [int(row["id"]) for row in rows]
+                stale_placeholders = ",".join("?" for _ in stale_row_ids)
+                history_exists = cursor.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name='analytics_history'"
+                ).fetchone()
+                if history_exists:
+                    cursor.execute(
+                        f"DELETE FROM analytics_history WHERE video_analytics_id IN ({stale_placeholders})",
+                        stale_row_ids,
+                    )
+                cursor.execute(
+                    f"DELETE FROM video_analytics WHERE id IN ({stale_placeholders})",
+                    stale_row_ids,
+                )
+                deleted_count = cursor.rowcount
+                conn.commit()
+                logger.info(
+                    f"[Collector] Cleaned {deleted_count} stale {platform} videos "
+                    f"for account={account_id}: {[row['video_id'] for row in rows[:20]]}"
+                )
+                return int(deleted_count or 0)
+        except Exception as exc:
+            logger.warning(f"[Collector] Stale video cleanup failed for {platform}/{account_id}: {exc}")
+            return 0
+
+    def _cleanup_orphan_account_video_data(self, platform_filter: Optional[str] = None) -> int:
+        """Remove analytics rows whose account_id no longer exists in the system account list."""
+        try:
+            active_account_ids = {
+                str(account.get("account_id") or "").strip()
+                for account in cookie_manager.list_flat_accounts()
+                if str(account.get("account_id") or "").strip()
+            }
+            if not active_account_ids:
+                return 0
+
+            account_placeholders = ",".join("?" for _ in active_account_ids)
+            params: List[Any] = list(active_account_ids)
+            platform_clause = ""
+            if platform_filter:
+                platform_clause = " AND platform = ?"
+                params.append(platform_filter.strip().lower())
+
+            with sqlite3.connect(DB_PATH) as conn:
+                conn.row_factory = sqlite3.Row
+                cursor = conn.cursor()
+                rows = cursor.execute(
+                    f"""
+                    SELECT id, account_id, platform, video_id
+                    FROM video_analytics
+                    WHERE COALESCE(CAST(account_id AS TEXT), '') <> ''
+                      AND CAST(account_id AS TEXT) NOT IN ({account_placeholders})
+                      {platform_clause}
+                    """,
+                    params,
+                ).fetchall()
+                if not rows:
+                    return 0
+
+                row_ids = [int(row["id"]) for row in rows]
+                row_placeholders = ",".join("?" for _ in row_ids)
+                history_exists = cursor.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name='analytics_history'"
+                ).fetchone()
+                if history_exists:
+                    cursor.execute(
+                        f"DELETE FROM analytics_history WHERE video_analytics_id IN ({row_placeholders})",
+                        row_ids,
+                    )
+                cursor.execute(
+                    f"DELETE FROM video_analytics WHERE id IN ({row_placeholders})",
+                    row_ids,
+                )
+                deleted_count = cursor.rowcount
+                conn.commit()
+                logger.info(
+                    f"[Collector] Cleaned {deleted_count} orphan-account videos "
+                    f"platform={platform_filter or 'all'}"
+                )
+                return int(deleted_count or 0)
+        except Exception as exc:
+            logger.warning(f"[Collector] Orphan account video cleanup failed: {exc}")
+            return 0
 
     async def _try_recover_video_ids(
         self,
@@ -165,6 +849,8 @@ class VideoDataCollector:
         """Ensure the analytics table exists and has current schema."""
         db_str = str(DB_PATH)
         try:
+            DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+            ensure_analytics_schema(DB_PATH)
             with sqlite3.connect(db_str) as conn:
                 cursor = conn.cursor()
                 
@@ -212,6 +898,12 @@ class VideoDataCollector:
                 add_col("avg_watch_time", "INTEGER")
                 add_col("status", "TEXT DEFAULT 'published'")
                 add_col("collected_at", "TEXT")
+                add_col("video_url", "TEXT")
+                add_col("thumbnail", "TEXT")
+                add_col("publish_date", "DATE")
+                add_col("last_updated", "TIMESTAMP DEFAULT CURRENT_TIMESTAMP")
+                add_col("match_confidence", "FLOAT")
+                add_col("raw_data", "TEXT")
 
                 # 3. Create indexes
                 cursor.execute("CREATE INDEX IF NOT EXISTS idx_v_a_account ON video_analytics(account_id)")
@@ -334,10 +1026,14 @@ class VideoDataCollector:
             "account_id": account_id,
             "platform": platform,
             "video_id": str(video_id).strip(),
-            "video_url": video.get("video_url") or build_platform_video_url(platform, str(video_id).strip()),
-            "title": video.get("title") or "",
+            "video_url": (
+                ""
+                if platform == "tiktok" and self._is_synthetic_video_id(str(video_id).strip())
+                else video.get("video_url") or build_platform_video_url(platform, str(video_id).strip())
+            ),
+            "title": (video.get("title") or "").strip() or "未命名视频",
             "thumbnail": video.get("cover_url") or "",
-            "publish_date": video.get("publish_time") or "",
+            "publish_date": (video.get("publish_time") or "").strip() or now_beijing_naive().date().isoformat(),
             "play_count": video.get("play_count") or 0,
             "like_count": video.get("like_count") or 0,
             "comment_count": video.get("comment_count") or 0,
@@ -346,6 +1042,34 @@ class VideoDataCollector:
             "collected_at": now_beijing_naive().isoformat(),
             "raw_data": video
         }
+
+        if platform == "tiktok" and self._is_synthetic_video_id(data_to_save["video_id"]):
+            try:
+                with sqlite3.connect(DB_PATH) as conn:
+                    row = conn.execute(
+                        """
+                        SELECT video_id
+                        FROM video_analytics
+                        WHERE platform = ?
+                          AND account_id = ?
+                          AND title = ?
+                          AND publish_date = ?
+                        ORDER BY
+                          CASE WHEN video_id LIKE 'tk_dom_%' THEN 1 ELSE 0 END,
+                          last_updated DESC
+                        LIMIT 1
+                        """,
+                        (
+                            platform,
+                            account_id,
+                            data_to_save["title"],
+                            data_to_save["publish_date"],
+                        ),
+                    ).fetchone()
+                if row and row[0]:
+                    data_to_save["video_id"] = str(row[0])
+            except Exception as exc:
+                logger.debug(f"[TikTok] Failed to reuse existing synthetic key: {exc}")
 
         try:
             upsert_video_analytics_by_key(
@@ -428,12 +1152,15 @@ class VideoDataCollector:
                 cursor = payload.get("cursor", cursor + 20)
 
         saved_count = 0
+        saved_videos: List[Dict[str, Any]] = []
         for video in videos:
             if video.get("video_id"):
                 self.save_video_data(account_id, "douyin", video)
                 saved_count += 1
+                saved_videos.append(video)
+        deleted_count = self._cleanup_missing_videos_after_success(account_id, "douyin", saved_videos) if saved_count > 0 else 0
 
-        return {"success": True, "count": saved_count, "videos": videos}
+        return {"success": True, "count": saved_count, "videos": videos, "deleted_stale": deleted_count}
 
     def _load_cookie_list(self, cookie_file: str) -> List[Dict[str, Any]]:
         """Load cookies from playwright storage or raw list."""
@@ -481,10 +1208,13 @@ class VideoDataCollector:
 
         videos, pages = await client.collect_kuaishou_posts(user_id=user_id, max_pages=max_pages)
         saved_count = 0
+        saved_videos: List[Dict[str, Any]] = []
         for video in videos:
             if video.get("video_id"):
                 self.save_video_data(account["account_id"], "kuaishou", video)
                 saved_count += 1
+                saved_videos.append(video)
+        deleted_count = self._cleanup_missing_videos_after_success(account["account_id"], "kuaishou", saved_videos) if saved_count > 0 else 0
 
         return {
             "success": saved_count > 0,
@@ -492,6 +1222,7 @@ class VideoDataCollector:
             "videos": videos,
             "pages": pages,
             "source": "tikhub",
+            "deleted_stale": deleted_count,
         }
 
     async def collect_xiaohongshu_data_tikhub(
@@ -506,10 +1237,13 @@ class VideoDataCollector:
 
         videos, pages = await client.collect_xiaohongshu_notes(user_id=user_id, max_pages=max_pages)
         saved_count = 0
+        saved_videos: List[Dict[str, Any]] = []
         for video in videos:
             if video.get("video_id"):
                 self.save_video_data(account["account_id"], "xiaohongshu", video)
                 saved_count += 1
+                saved_videos.append(video)
+        deleted_count = self._cleanup_missing_videos_after_success(account["account_id"], "xiaohongshu", saved_videos) if saved_count > 0 else 0
 
         return {
             "success": saved_count > 0,
@@ -517,6 +1251,7 @@ class VideoDataCollector:
             "videos": videos,
             "pages": pages,
             "source": "tikhub",
+            "deleted_stale": deleted_count,
         }
 
     async def collect_channels_data_tikhub(
@@ -531,10 +1266,13 @@ class VideoDataCollector:
 
         videos, pages = await client.collect_channels_home(username=username, max_pages=max_pages)
         saved_count = 0
+        saved_videos: List[Dict[str, Any]] = []
         for video in videos:
             if video.get("video_id"):
                 self.save_video_data(account["account_id"], "channels", video)
                 saved_count += 1
+                saved_videos.append(video)
+        deleted_count = self._cleanup_missing_videos_after_success(account["account_id"], "channels", saved_videos) if saved_count > 0 else 0
 
         return {
             "success": saved_count > 0,
@@ -542,6 +1280,7 @@ class VideoDataCollector:
             "videos": videos,
             "pages": pages,
             "source": "tikhub",
+            "deleted_stale": deleted_count,
         }
 
     async def _collect_with_scroll(
@@ -616,10 +1355,13 @@ class VideoDataCollector:
                 viewport={"width": 1366, "height": 768},
             )
             page = await context.new_page()
-            captured_items: List[Dict[str, Any]] = []
+            api_videos: List[Dict[str, Any]] = []
+            api_seen_ids: set[str] = set()
 
             async def capture_photo_list(response):
                 if "/rest/cp/works/v2/video/pc/photo/list" not in response.url:
+                    return
+                if response.request.method.upper() != "POST":
                     return
                 try:
                     payload = await response.json()
@@ -628,10 +1370,17 @@ class VideoDataCollector:
                         payload = json.loads(await response.text())
                     except Exception:
                         return
-                data = payload.get("data") if isinstance(payload, dict) else {}
-                items = data.get("list") if isinstance(data, dict) else []
-                if isinstance(items, list):
-                    captured_items.extend([item for item in items if isinstance(item, dict)])
+                parsed = self._parse_kuaishou_photo_list_payload(payload)
+                if not parsed:
+                    return
+                for video in parsed:
+                    video_id = str(video.get("video_id") or "").strip()
+                    if video_id:
+                        if video_id in api_seen_ids:
+                            continue
+                        api_seen_ids.add(video_id)
+                    api_videos.append(video)
+                logger.info(f"[Kuaishou] Captured {len(parsed)} videos from photo/list API")
 
             page.on("response", lambda response: asyncio.create_task(capture_photo_list(response)))
 
@@ -658,7 +1407,7 @@ class VideoDataCollector:
                 await functional_route_manager.execute_close_guides(page, "kuaishou")
 
                 deadline = asyncio.get_event_loop().time() + 12
-                while not captured_items and asyncio.get_event_loop().time() < deadline:
+                while not api_videos and asyncio.get_event_loop().time() < deadline:
                     await page.wait_for_timeout(500)
 
                 try:
@@ -671,38 +1420,7 @@ class VideoDataCollector:
                         pass
                     return {"success": False, "error": "Timeout waiting for video list"}
 
-                if captured_items:
-                    videos = []
-                    for item in captured_items:
-                        upload_time = item.get("uploadTime")
-                        publish_time = ""
-                        try:
-                            publish_time = datetime.fromtimestamp(int(upload_time) / 1000).strftime("%Y-%m-%d %H:%M:%S")
-                        except Exception:
-                            publish_time = ""
-
-                        work_id = item.get("workId") or item.get("photoId") or item.get("photoIdStr") or ""
-                        video_url = f"https://cp.kuaishou.com/statistics/work/{work_id}"
-                        if upload_time:
-                            video_url = f"{video_url}?uploadTime={upload_time}&from="
-                        videos.append({
-                            "video_id": str(work_id),
-                            "video_url": video_url,
-                            "title": item.get("title") or "",
-                            "cover_url": item.get("publishCoverUrl") or item.get("coverUrl") or "",
-                            "publish_time": publish_time,
-                            "duration": str(item.get("durationSecond") or ""),
-                            "status": str(item.get("publishStatus") or ""),
-                            "play_count": item.get("playCount") or 0,
-                            "comment_count": item.get("commentCount") or 0,
-                            "like_count": item.get("likeCount") or 0,
-                            "share_count": item.get("shareCount") or 0,
-                            "collect_count": item.get("collectCount") or 0,
-                            "raw": item,
-                        })
-                else:
-                    # 获取视频列表
-                    videos = await self._collect_with_scroll(
+                dom_videos = await self._collect_with_scroll(
                         page,
                         """
                         () => {
@@ -765,6 +1483,8 @@ class VideoDataCollector:
                         """,
                     )
 
+                videos = self._merge_kuaishou_videos(api_videos, dom_videos)
+
                 if any(self._is_synthetic_video_id(video.get("video_id")) for video in videos):
                     print("[Kuaishou] Synthetic ids found, trying click-to-detail recovery...")
                     recovered_videos = await self._try_recover_video_ids(
@@ -774,14 +1494,17 @@ class VideoDataCollector:
                     self._merge_recovered_ids(videos, recovered_videos)
 
                 saved_count = 0
+                saved_videos: List[Dict[str, Any]] = []
                 for video in videos:
                     if video.get("video_id") and not self._is_synthetic_video_id(video.get("video_id")):
                         self.save_video_data(account_id, "kuaishou", video)
                         saved_count += 1
+                        saved_videos.append(video)
 
                 if saved_count > 0:
+                    deleted_count = self._cleanup_missing_videos_after_success(account_id, "kuaishou", saved_videos)
                     print(f"[Kuaishou] Collected {saved_count} videos")
-                    return {"success": True, "count": saved_count, "videos": videos}
+                    return {"success": True, "count": saved_count, "videos": videos, "deleted_stale": deleted_count}
                 
                 # Fallback to click-to-detail if no IDs found
                 print("[Kuaishou] No ids from DOM, trying click-to-detail fallback...")
@@ -790,13 +1513,16 @@ class VideoDataCollector:
                     self._collect_kuaishou_ids_by_click(page, max_items=5),
                 )
                 click_saved = 0
+                click_saved_videos: List[Dict[str, Any]] = []
                 for video in click_videos:
                     if video.get("video_id"):
                         self.save_video_data(account_id, "kuaishou", video)
                         click_saved += 1
+                        click_saved_videos.append(video)
                 
                 if click_saved > 0:
-                    return {"success": True, "count": click_saved, "videos": click_videos}
+                    deleted_count = self._cleanup_missing_videos_after_success(account_id, "kuaishou", click_saved_videos)
+                    return {"success": True, "count": click_saved, "videos": click_videos, "deleted_stale": deleted_count}
 
                 return {"success": False, "error": "No videos found"}
 
@@ -817,20 +1543,65 @@ class VideoDataCollector:
             return {"success": False, "error": "Cookie file not found"}
 
         async with async_playwright() as p:
-            browser = await p.chromium.launch(**self._build_launch_args())
+            launch_args = self._build_launch_args()
+            proxy = self._detect_xhs_proxy()
+            if proxy:
+                launch_args["proxy"] = proxy
+                logger.info(f"[XHS] Using proxy for collection: {proxy.get('server')}")
+
+            browser = await p.chromium.launch(**launch_args)
             context = await browser.new_context(
                 storage_state=cookie_path,
                 user_agent=DEFAULT_UA,
                 viewport={"width": 1366, "height": 768},
+                ignore_https_errors=True,
             )
             page = await context.new_page()
+            api_notes: List[Dict[str, Any]] = []
+            api_seen_ids: set[str] = set()
+
+            async def capture_xhs_posted(response: Any) -> None:
+                try:
+                    if "/api/galaxy/v2/creator/note/user/posted" not in response.url:
+                        return
+                    if response.request.method.upper() != "GET":
+                        return
+                    payload = await response.json()
+                except Exception:
+                    try:
+                        payload = json.loads(await response.text())
+                    except Exception:
+                        return
+                parsed = self._parse_xhs_note_payload(payload)
+                if not parsed:
+                    return
+                for note in parsed:
+                    note_id = str(note.get("video_id") or "").strip()
+                    if note_id:
+                        if note_id in api_seen_ids:
+                            continue
+                        api_seen_ids.add(note_id)
+                    api_notes.append(note)
+                logger.info(f"[XHS] Captured {len(parsed)} notes from posted API")
+
+            page.on("response", lambda response: asyncio.create_task(capture_xhs_posted(response)))
 
             try:
-                await page.goto(
-                    "https://creator.xiaohongshu.com/new/note-manager",
-                    wait_until="domcontentloaded",
-                    timeout=WAIT_TIMEOUT,
-                )
+                manager_url = "https://creator.xiaohongshu.com/new/note-manager"
+                try:
+                    await page.goto(
+                        manager_url,
+                        wait_until="domcontentloaded",
+                        timeout=WAIT_TIMEOUT,
+                    )
+                except Exception as first_goto_error:
+                    logger.warning(f"[XHS] First note-manager goto failed, retrying once: {first_goto_error}")
+                    await page.wait_for_timeout(1500)
+                    await page.goto(
+                        manager_url,
+                        wait_until="domcontentloaded",
+                        timeout=WAIT_TIMEOUT,
+                    )
                 try:
                     await page.wait_for_load_state("networkidle", timeout=15000)
                 except PlaywrightTimeoutError:
@@ -844,12 +1615,19 @@ class VideoDataCollector:
                 except Exception:
                     pass
 
-                await page.wait_for_selector(
-                    ".note-card, .note-item, .content-card, [data-note-id], [data-id]",
-                    timeout=WAIT_TIMEOUT,
-                )
+                deadline = asyncio.get_event_loop().time() + 12
+                while not api_notes and asyncio.get_event_loop().time() < deadline:
+                    await page.wait_for_timeout(500)
 
-                videos = await self._collect_with_scroll(
+                try:
+                    await page.wait_for_selector(
+                        ".note-card, .note-item, .content-card, [data-note-id], [data-id]",
+                        timeout=WAIT_TIMEOUT,
+                    )
+                except PlaywrightTimeoutError:
+                    pass
+
+                dom_videos = await self._collect_with_scroll(
                     page,
                     """
                     () => {
@@ -929,15 +1707,20 @@ class VideoDataCollector:
                     wait_ms=1200,
                 )
 
+                videos = self._merge_xhs_videos(api_notes, dom_videos)
+
                 saved_count = 0
+                saved_videos: List[Dict[str, Any]] = []
                 for video in videos:
                     if video.get("video_id"):
                         self.save_video_data(account_id, "xiaohongshu", video)
                         saved_count += 1
+                        saved_videos.append(video)
 
                 print(f"[XHS] Collected {saved_count} videos")
                 if saved_count > 0:
-                    return {"success": True, "count": saved_count, "videos": videos}
+                    deleted_count = self._cleanup_missing_videos_after_success(account_id, "xiaohongshu", saved_videos)
+                    return {"success": True, "count": saved_count, "videos": videos, "deleted_stale": deleted_count}
                 return {"success": False, "error": "No XHS works found (layout changed or account has no works)", "videos": videos}
 
             except PlaywrightTimeoutError:
@@ -1174,27 +1957,33 @@ class VideoDataCollector:
                     self._merge_recovered_ids(videos, recovered_videos)
 
                 saved_count = 0
+                saved_videos: List[Dict[str, Any]] = []
                 for video in videos:
                     if video.get("video_id") and not self._is_synthetic_video_id(video.get("video_id")):
                         self.save_video_data(account_id, "douyin", video)
                         saved_count += 1
+                        saved_videos.append(video)
 
                 if saved_count > 0:
+                    deleted_count = self._cleanup_missing_videos_after_success(account_id, "douyin", saved_videos)
                     print(f"[Douyin] Page collect finished: {saved_count} videos")
-                    return {"success": True, "count": saved_count, "videos": videos}
+                    return {"success": True, "count": saved_count, "videos": videos, "deleted_stale": deleted_count}
 
                 # Fallback: click each video card to navigate to work-detail page and extract ID from URL.
                 print("[Douyin] No ids from DOM, trying click-to-detail fallback...")
                 click_videos = await self._collect_douyin_ids_by_click(page, max_items=50)
                 click_saved = 0
+                click_saved_videos: List[Dict[str, Any]] = []
                 for video in click_videos:
                     if video.get("video_id"):
                         self.save_video_data(account_id, "douyin", video)
                         click_saved += 1
+                        click_saved_videos.append(video)
 
                 if click_saved > 0:
+                    deleted_count = self._cleanup_missing_videos_after_success(account_id, "douyin", click_saved_videos)
                     print(f"[Douyin] Collected {click_saved} videos (click fallback)")
-                    return {"success": True, "count": click_saved, "videos": click_videos}
+                    return {"success": True, "count": click_saved, "videos": click_videos, "deleted_stale": deleted_count}
 
                 return {"success": False, "error": "No work ids found (layout changed?)"}
 
@@ -1492,13 +2281,16 @@ class VideoDataCollector:
                     })
 
                 saved_count = 0
+                saved_videos: List[Dict[str, Any]] = []
                 for video in videos:
                     if video.get("video_id"):
                         self.save_video_data(account_id, "channels", video)
                         saved_count += 1
+                        saved_videos.append(video)
 
                 print(f"[Channels] Collected {saved_count} videos")
-                return {"success": True, "count": saved_count, "videos": videos}
+                deleted_count = self._cleanup_missing_videos_after_success(account_id, "channels", saved_videos) if saved_count > 0 else 0
+                return {"success": True, "count": saved_count, "videos": videos, "deleted_stale": deleted_count}
 
             except PlaywrightTimeoutError:
                 return {"success": False, "error": "Timeout waiting for post list (login expired or layout changed)"}
@@ -1608,6 +2400,712 @@ class VideoDataCollector:
         return results
 
 
+    async def collect_tiktok_data(self, cookie_file: str, account_id: str) -> Dict[str, Any]:
+        """Collect TikTok Studio works with saved browser state."""
+        cookie_path = self._resolve_cookie_path(cookie_file)
+        if not cookie_path.exists():
+            return {"success": False, "error": f"Cookie file not found: {cookie_path}"}
+
+        videos: List[Dict[str, Any]] = []
+        studio_url = "https://www.tiktok.com/tiktokstudio/content"
+
+        async with async_playwright() as p:
+            launch_args = self._build_launch_args()
+            browser = await p.chromium.launch(**launch_args)
+            context_kwargs: Dict[str, Any] = {
+                "storage_state": str(cookie_path),
+                "user_agent": DEFAULT_UA,
+                "viewport": {"width": 1366, "height": 768},
+                "ignore_https_errors": True,
+                "locale": "en-US",
+            }
+            proxy = self._detect_local_proxy("tiktok")
+            if proxy:
+                context_kwargs["proxy"] = proxy
+
+            context = await browser.new_context(**context_kwargs)
+            page = await context.new_page()
+            try:
+                api_videos: List[Dict[str, Any]] = []
+
+                async def capture_item_list_response(response: Any) -> None:
+                    try:
+                        if "/tiktok/creator/manage/item_list/v1/" not in response.url:
+                            return
+                        if response.request.method.upper() != "POST":
+                            return
+                        payload = await response.json()
+                        parsed = self._parse_tiktok_item_list_payload(payload)
+                        if parsed:
+                            api_videos.extend(parsed)
+                            logger.info(f"[TikTok] Captured {len(parsed)} videos from item_list/v1 API")
+                    except Exception as exc:
+                        logger.debug(f"[TikTok] Failed to parse item_list/v1 response: {exc}")
+
+                page.on("response", lambda response: asyncio.create_task(capture_item_list_response(response)))
+
+                await page.goto(studio_url, timeout=WAIT_TIMEOUT, wait_until="domcontentloaded")
+                await asyncio.sleep(4)
+
+                final_url = (page.url or "").lower()
+                if "login" in final_url:
+                    return {"success": False, "error": "TikTok login expired or redirected to login"}
+
+                for _ in range(30):
+                    is_ready = await page.evaluate(
+                        """() => {
+                            const text = document.body.innerText || document.body.textContent || '';
+                            return /Views|观看次数|Likes|赞|Comments|评论/.test(text)
+                                && (/\\d{2}:\\d{2}/.test(text) || document.querySelectorAll('a[href*="/video/"]').length > 0);
+                        }"""
+                    )
+                    if is_ready:
+                        break
+                    await asyncio.sleep(1)
+
+                await page.evaluate(
+                    """() => {
+                        const texts = [
+                            'Decline optional cookies',
+                            'Allow all',
+                            'Accept all',
+                            '拒绝可选 Cookie',
+                            '允许全部',
+                            '全部接受',
+                        ];
+                        for (const button of Array.from(document.querySelectorAll('button'))) {
+                            const text = (button.innerText || button.textContent || '').replace(/\\s+/g, ' ').trim();
+                            if (texts.some((item) => text.includes(item))) {
+                                button.click();
+                                return true;
+                            }
+                        }
+                        return false;
+                    }"""
+                )
+                await asyncio.sleep(1)
+
+                await page.evaluate(
+                    """() => {
+                        const candidates = [
+                            document.scrollingElement,
+                            document.documentElement,
+                            document.body,
+                            ...Array.from(document.querySelectorAll('*')).filter((el) => {
+                                const rect = el.getBoundingClientRect();
+                                return rect.width > 500 && rect.height > 300 && el.scrollHeight > el.clientHeight + 100;
+                            }),
+                        ].filter(Boolean);
+                        for (const el of candidates) {
+                            try { el.scrollTop = 0; } catch (_) {}
+                        }
+                    }"""
+                )
+                await asyncio.sleep(1)
+
+                if api_videos:
+                    videos = self._merge_tiktok_videos(api_videos, [])
+                    logger.info(f"[TikTok] Using {len(videos)} item_list API videos, skip DOM fallback")
+                    return await self._save_tiktok_collected_videos(account_id, videos)
+
+                dom_videos = await page.evaluate(
+                    """() => {
+                        const normalize = (text) => (text || '').replace(/\\s+/g, ' ').trim();
+                        const parseCount = (text) => {
+                            const raw = normalize(text).toLowerCase().replace(/,/g, '');
+                            const match = raw.match(/([0-9]+(?:\\.[0-9]+)?)/);
+                            if (!match) return 0;
+                            let value = Number(match[1]);
+                            if (raw.includes('k')) value *= 1000;
+                            if (raw.includes('m')) value *= 1000000;
+                            if (raw.includes('w') || raw.includes('万')) value *= 10000;
+                            return Math.round(value);
+                        };
+                        const isPrivatePrivacy = (text) => /^(Only me|Only you|Private|仅自己|私密)$/i.test(normalize(text));
+                        const hashText = (text) => {
+                            let hash = 0;
+                            for (let i = 0; i < text.length; i += 1) {
+                                hash = ((hash << 5) - hash + text.charCodeAt(i)) | 0;
+                            }
+                            return Math.abs(hash).toString(36);
+                        };
+                        const pickImage = (root) => {
+                            const img = root.querySelector('img');
+                            if (img) {
+                                const src = img.currentSrc || img.src || img.getAttribute('src') || '';
+                                if (src && !src.startsWith('blob:')) return src;
+                            }
+                            const video = root.querySelector('video[poster]');
+                            if (video && video.poster && !video.poster.startsWith('blob:')) return video.poster;
+                            const styled = Array.from(root.querySelectorAll('*')).find((el) => {
+                                const bg = getComputedStyle(el).backgroundImage || '';
+                                return bg.includes('url(') && !bg.includes('blob:');
+                            });
+                            if (styled) {
+                                const bg = getComputedStyle(styled).backgroundImage || '';
+                                const match = bg.match(/url\\(["']?(.*?)["']?\\)/);
+                                if (match) return match[1];
+                            }
+                            return '';
+                        };
+                        const pickHref = (root) => {
+                            const link = root.querySelector('a[href*="/video/"]') || (root.matches && root.matches('a[href*="/video/"]') ? root : null);
+                            return link && link.href ? link.href : '';
+                        };
+                        const pickVideoId = (root, fallbackIndex) => {
+                            const href = pickHref(root);
+                            const hrefMatch = href.match(/\\/video\\/(\\d+)/);
+                            if (hrefMatch) return hrefMatch[1];
+                            const text = normalize(root.innerText || root.textContent || '');
+                            const textMatch = text.match(/\\b(\\d{16,22})\\b/);
+                            return textMatch ? textMatch[1] : `tk_dom_${fallbackIndex + 1}`;
+                        };
+                        const boxForDuration = (duration, durationIndex) => {
+                            const candidates = Array.from(document.querySelectorAll('*')).filter((el) => {
+                                const text = normalize(el.innerText || el.textContent || '');
+                                if (text !== duration) return false;
+                                const rect = el.getBoundingClientRect();
+                                return rect.width > 5 && rect.height > 5;
+                            });
+                            let el = candidates[durationIndex];
+                            if (!el) return null;
+                            let best = el.getBoundingClientRect();
+                            for (let depth = 0; depth < 8 && el && el.parentElement; depth += 1) {
+                                const rect = el.parentElement.getBoundingClientRect();
+                                if (rect.width >= 40 && rect.width <= 160 && rect.height >= 40 && rect.height <= 160) {
+                                    best = rect;
+                                }
+                                if (rect.width > 220 || rect.height > 220) break;
+                                el = el.parentElement;
+                            }
+                            return {
+                                x: Math.max(0, best.x),
+                                y: Math.max(0, best.y),
+                                width: Math.max(1, Math.min(best.width, window.innerWidth - best.x)),
+                                height: Math.max(1, Math.min(best.height, window.innerHeight - best.y)),
+                            };
+                        };
+                        const rectToBox = (rect) => {
+                            if (!rect || rect.width < 20 || rect.height < 20) return null;
+                            return {
+                                x: Math.max(0, rect.x),
+                                y: Math.max(0, rect.y),
+                                width: Math.max(1, Math.min(rect.width, window.innerWidth - rect.x)),
+                                height: Math.max(1, Math.min(rect.height, window.innerHeight - rect.y)),
+                            };
+                        };
+                        const pickThumbBox = (root) => {
+                            const media = Array.from(root.querySelectorAll('img, video, canvas')).find((el) => {
+                                const rect = el.getBoundingClientRect();
+                                return rect.width >= 35 && rect.width <= 180 && rect.height >= 35 && rect.height <= 220;
+                            });
+                            if (media) return rectToBox(media.getBoundingClientRect());
+                            const styled = Array.from(root.querySelectorAll('*')).find((el) => {
+                                const rect = el.getBoundingClientRect();
+                                const bg = getComputedStyle(el).backgroundImage || '';
+                                return rect.width >= 35 && rect.width <= 180 && rect.height >= 35 && rect.height <= 220 && bg.includes('url(');
+                            });
+                            if (styled) return rectToBox(styled.getBoundingClientRect());
+                            return null;
+                        };
+                        const normalizeDate = (line) => {
+                            const text = normalize(line);
+                            const now = new Date();
+                            const pad = (n) => String(n).padStart(2, '0');
+                            const months = {
+                                jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6,
+                                jul: 7, aug: 8, sep: 9, oct: 10, nov: 11, dec: 12,
+                            };
+                            let match = text.match(/(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\\s+(\\d{1,2}),\\s*(?:(\\d{4}),\\s*)?/i);
+                            if (match) return `${match[3] || now.getFullYear()}-${pad(months[match[1].slice(0, 3).toLowerCase()])}-${pad(match[2])}`;
+                            match = text.match(/(\\d{4})[\\/\\-年](\\d{1,2})[\\/\\-月](\\d{1,2})/);
+                            if (match) return `${match[1]}-${pad(match[2])}-${pad(match[3])}`;
+                            match = text.match(/(\\d{1,2})[\\/\\-](\\d{1,2})/);
+                            if (match) return `${now.getFullYear()}-${pad(match[1])}-${pad(match[2])}`;
+                            match = text.match(/(\\d{1,2})月(\\d{1,2})日/);
+                            if (match) return `${now.getFullYear()}-${pad(match[1])}-${pad(match[2])}`;
+                            return '';
+                        };
+                        const pickTitleAndDate = (contentCell) => {
+                            const text = contentCell ? (contentCell.innerText || contentCell.textContent || '') : '';
+                            const lines = text.split(/\\n|\\r/).map(normalize).filter(Boolean);
+                            let title = '';
+                            let publishTime = '';
+                            for (const line of lines) {
+                                if (!publishTime && /\\d{1,4}[\\/\\-年]\\d{1,2}|\\d{1,2}月\\d{1,2}日|\\d{1,2}:\\d{2}/.test(line)) {
+                                    publishTime = normalizeDate(line);
+                                    continue;
+                                }
+                                if (!title && line.length > 1 && line.length <= 180 && !/^\\d{1,2}:\\d{2}$/.test(line)) {
+                                    title = line;
+                                }
+                            }
+                            return { title, publishTime };
+                        };
+                        const seen = new Set();
+                        const out = [];
+                        const pushVideo = (root, idx, fromTable = false) => {
+                            const cells = Array.from(root.querySelectorAll(':scope > td, :scope > th, :scope > [role="cell"], :scope > [role="gridcell"]'));
+                            const contentCell = cells[0] || root;
+                            const { title, publishTime } = pickTitleAndDate(contentCell);
+                            const provisionalVideoId = pickVideoId(root, idx);
+                            const text = normalize(root.innerText || root.textContent || '');
+                            const hasMeaningfulRow = text.length > 2 && (pickHref(root) || /\\d/.test(text) || title);
+                            if (!hasMeaningfulRow) return;
+
+                            let playCount = 0;
+                            let likeCount = 0;
+                            let commentCount = 0;
+                            let collectCount = 0;
+                            let shareCount = 0;
+                            let privacyStatus = '';
+
+                            if (fromTable && cells.length >= 5) {
+                                // TikTok Studio content table: content/privacy/views/likes/comments/actions.
+                                privacyStatus = normalize(cells[1]?.innerText || cells[1]?.textContent || '');
+                                if (isPrivatePrivacy(privacyStatus)) return;
+                                playCount = parseCount(cells[2]?.innerText || cells[2]?.textContent || '');
+                                likeCount = parseCount(cells[3]?.innerText || cells[3]?.textContent || '');
+                                commentCount = parseCount(cells[4]?.innerText || cells[4]?.textContent || '');
+                            } else {
+                                const lower = text.toLowerCase();
+                                const numberParts = text.match(/[0-9][0-9,.]*(?:\\.\\d+)?\\s*[kKmMwW万]?/g) || [];
+                                if (/view|观看|播放/.test(lower)) playCount = parseCount(text);
+                                if (/like|赞/.test(lower) && numberParts.length > 1) likeCount = parseCount(numberParts[1]);
+                                if (/comment|评论/.test(lower) && numberParts.length > 2) commentCount = parseCount(numberParts[2]);
+                            }
+                            const href = pickHref(root);
+                            const videoId = (provisionalVideoId.startsWith('tk_dom_') && !href)
+                                ? `tk_dom_${hashText(`${title}|${publishTime}|${playCount}|${likeCount}|${commentCount}`)}`
+                                : provisionalVideoId;
+                            if (seen.has(videoId)) return;
+                            seen.add(videoId);
+
+                            out.push({
+                                video_id: videoId,
+                                video_url: href,
+                                title,
+                                cover_url: pickImage(contentCell) || pickImage(root),
+                                publish_time: publishTime,
+                                duration: 0,
+                                play_count: playCount,
+                                like_count: likeCount,
+                                comment_count: commentCount,
+                                share_count: shareCount,
+                                collect_count: collectCount,
+                                privacy_status: privacyStatus,
+                                _thumb_box: pickThumbBox(contentCell) || pickThumbBox(root),
+                            });
+                        };
+
+                        const tableRows = Array.from(document.querySelectorAll('tbody tr, [role="row"]')).filter((row) => {
+                            const cells = row.querySelectorAll(':scope > td, :scope > th, :scope > [role="cell"], :scope > [role="gridcell"]');
+                            const text = normalize(row.innerText || row.textContent || '');
+                            return cells.length >= 5 && text && !/^内容|content$/i.test(text);
+                        });
+                        tableRows.slice(0, 80).forEach((row, idx) => pushVideo(row, idx, true));
+
+                        if (!out.length) {
+                            const videoLinks = Array.from(document.querySelectorAll('a[href*="/video/"]'))
+                                .map((a) => a.href)
+                                .filter(Boolean);
+                            const bodyText = document.body.innerText || document.body.textContent || '';
+                            const lines = bodyText.split(/\\n|\\r/).map(normalize).filter(Boolean);
+                            const isDuration = (line) => /^\\d{2}:\\d{2}$/.test(line);
+                            const isPrivacy = (line) => /^(Everyone|Only me|Only you|Friends|Followers|Public|Private|所有人|公开|私密|仅自己|好友)$/i.test(line);
+                            const isCount = (line) => /^[0-9][0-9,.]*(?:\\.\\d+)?\\s*[kKmMwW万]?$/.test(line);
+                            let idx = 0;
+                            let durationIndex = 0;
+                            for (let i = 0; i < lines.length && idx < 80; i += 1) {
+                                if (!isDuration(lines[i])) continue;
+                                const duration = lines[i];
+                                const titleParts = [];
+                                let cursor = i + 1;
+                                let publishTime = '';
+                                while (cursor < lines.length && !isDuration(lines[cursor])) {
+                                    const maybeDate = normalizeDate(lines[cursor]);
+                                    if (maybeDate) {
+                                        publishTime = maybeDate;
+                                        cursor += 1;
+                                        break;
+                                    }
+                                    titleParts.push(lines[cursor]);
+                                    cursor += 1;
+                                }
+                                if (!publishTime) continue;
+                                let privacyStatus = '';
+                                if (cursor < lines.length && isPrivacy(lines[cursor])) {
+                                    privacyStatus = lines[cursor];
+                                    cursor += 1;
+                                }
+                                if (isPrivatePrivacy(privacyStatus)) continue;
+                                const counts = [];
+                                while (cursor < lines.length && counts.length < 3 && !isDuration(lines[cursor])) {
+                                    if (isCount(lines[cursor])) counts.push(lines[cursor]);
+                                    cursor += 1;
+                                }
+                                if (counts.length < 3) continue;
+                                const href = videoLinks[idx] || '';
+                                const idMatch = href.match(/\\/video\\/(\\d+)/);
+                                const videoId = idMatch
+                                    ? idMatch[1]
+                                    : `tk_dom_${hashText(`${titleParts.join(' ')}|${publishTime}|${counts.join('|')}`)}`;
+                                if (seen.has(videoId)) {
+                                    idx += 1;
+                                    continue;
+                                }
+                                seen.add(videoId);
+                                out.push({
+                                    video_id: videoId,
+                                    video_url: href,
+                                    title: normalize(titleParts.join(' ')).slice(0, 180),
+                                    cover_url: '',
+                                    publish_time: publishTime,
+                                    duration: 0,
+                                    play_count: parseCount(counts[0]),
+                                    like_count: parseCount(counts[1]),
+                                    comment_count: parseCount(counts[2]),
+                                    share_count: 0,
+                                    collect_count: 0,
+                                    privacy_status: privacyStatus,
+                                    _thumb_box: boxForDuration(duration, durationIndex),
+                                });
+                                idx += 1;
+                                durationIndex += 1;
+                            }
+                        }
+
+                        if (!out.length) {
+                            const links = Array.from(document.querySelectorAll('a[href*="/video/"]'));
+                            const roots = [];
+                            for (const link of links) {
+                                const root = link.closest('tr, [role="row"], li, article, [data-e2e], [class*="card"], [class*="Card"], [class*="item"], [class*="Item"]') || link;
+                                if (!roots.includes(root)) roots.push(root);
+                            }
+                            if (!roots.length) {
+                                const fallback = 'tr, [role="row"], li, article, [data-e2e*="video"], [class*="Video"], [class*="Post"], [class*="Content"]';
+                                for (const el of Array.from(document.querySelectorAll(fallback)).slice(0, 80)) {
+                                    if (!roots.includes(el)) roots.push(el);
+                                }
+                            }
+                            roots.slice(0, 80).forEach((root, idx) => pushVideo(root, idx, false));
+                        }
+                        return out;
+                    }"""
+                )
+                videos = self._merge_tiktok_videos(api_videos, dom_videos or [])
+
+                seen_video_ids = {str(video.get("video_id") or "") for video in videos or [] if video.get("video_id")}
+                seen_video_keys = {
+                    (
+                        str(video.get("title") or "").strip(),
+                        str(video.get("publish_time") or "").strip(),
+                        int(video.get("play_count") or 0),
+                        int(video.get("like_count") or 0),
+                        int(video.get("comment_count") or 0),
+                    )
+                    for video in videos or []
+                }
+                stale_scrolls = 0
+                for _ in range(60):
+                    more_videos = await page.evaluate(
+                        """() => {
+                            const normalize = (text) => (text || '').replace(/\\s+/g, ' ').trim();
+                            const parseCount = (text) => {
+                                const raw = normalize(text).toLowerCase().replace(/,/g, '');
+                                const match = raw.match(/([0-9]+(?:\\.[0-9]+)?)/);
+                                if (!match) return 0;
+                                let value = Number(match[1]);
+                                if (raw.includes('k')) value *= 1000;
+                                if (raw.includes('m')) value *= 1000000;
+                                if (raw.includes('w') || raw.includes('万')) value *= 10000;
+                                return Math.round(value);
+                            };
+                            const isPrivatePrivacy = (text) => /^(Only me|Only you|Private|仅自己|私密)$/i.test(normalize(text));
+                            const hashText = (text) => {
+                                let hash = 0;
+                                for (let i = 0; i < text.length; i += 1) {
+                                    hash = ((hash << 5) - hash + text.charCodeAt(i)) | 0;
+                                }
+                                return Math.abs(hash).toString(36);
+                            };
+                            const pickImage = (root) => {
+                                const img = root.querySelector('img');
+                                if (img) {
+                                    const src = img.currentSrc || img.src || img.getAttribute('src') || '';
+                                    if (src && !src.startsWith('blob:')) return src;
+                                }
+                                const video = root.querySelector('video[poster]');
+                                if (video && video.poster && !video.poster.startsWith('blob:')) return video.poster;
+                                return '';
+                            };
+                            const boxForDuration = (duration, durationIndex) => {
+                                const candidates = Array.from(document.querySelectorAll('*')).filter((el) => {
+                                    const text = normalize(el.innerText || el.textContent || '');
+                                    if (text !== duration) return false;
+                                    const rect = el.getBoundingClientRect();
+                                    return rect.width > 5 && rect.height > 5;
+                                });
+                                let el = candidates[durationIndex];
+                                if (!el) return null;
+                                let best = el.getBoundingClientRect();
+                                for (let depth = 0; depth < 8 && el && el.parentElement; depth += 1) {
+                                    const rect = el.parentElement.getBoundingClientRect();
+                                    if (rect.width >= 40 && rect.width <= 160 && rect.height >= 40 && rect.height <= 160) {
+                                        best = rect;
+                                    }
+                                    if (rect.width > 220 || rect.height > 220) break;
+                                    el = el.parentElement;
+                                }
+                                return {
+                                    x: Math.max(0, best.x),
+                                    y: Math.max(0, best.y),
+                                    width: Math.max(1, Math.min(best.width, window.innerWidth - best.x)),
+                                    height: Math.max(1, Math.min(best.height, window.innerHeight - best.y)),
+                                };
+                            };
+                            const rectToBox = (rect) => {
+                                if (!rect || rect.width < 20 || rect.height < 20) return null;
+                                return {
+                                    x: Math.max(0, rect.x),
+                                    y: Math.max(0, rect.y),
+                                    width: Math.max(1, Math.min(rect.width, window.innerWidth - rect.x)),
+                                    height: Math.max(1, Math.min(rect.height, window.innerHeight - rect.y)),
+                                };
+                            };
+                            const pickThumbBox = (root) => {
+                                const media = Array.from(root.querySelectorAll('img, video, canvas')).find((el) => {
+                                    const rect = el.getBoundingClientRect();
+                                    return rect.width >= 35 && rect.width <= 180 && rect.height >= 35 && rect.height <= 220;
+                                });
+                                if (media) return rectToBox(media.getBoundingClientRect());
+                                const styled = Array.from(root.querySelectorAll('*')).find((el) => {
+                                    const rect = el.getBoundingClientRect();
+                                    const bg = getComputedStyle(el).backgroundImage || '';
+                                    return rect.width >= 35 && rect.width <= 180 && rect.height >= 35 && rect.height <= 220 && bg.includes('url(');
+                                });
+                                if (styled) return rectToBox(styled.getBoundingClientRect());
+                                return null;
+                            };
+                            const normalizeDate = (line) => {
+                                const text = normalize(line);
+                                const now = new Date();
+                                const pad = (n) => String(n).padStart(2, '0');
+                                const months = {
+                                    jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6,
+                                    jul: 7, aug: 8, sep: 9, oct: 10, nov: 11, dec: 12,
+                                };
+                                let match = text.match(/(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\\s+(\\d{1,2}),\\s*(?:(\\d{4}),\\s*)?/i);
+                                if (match) return `${match[3] || now.getFullYear()}-${pad(months[match[1].slice(0, 3).toLowerCase()])}-${pad(match[2])}`;
+                                match = text.match(/(\\d{4})[\\/\\-年](\\d{1,2})[\\/\\-月](\\d{1,2})/);
+                                if (match) return `${match[1]}-${pad(match[2])}-${pad(match[3])}`;
+                                match = text.match(/(\\d{1,2})[\\/\\-](\\d{1,2})/);
+                                if (match) return `${now.getFullYear()}-${pad(match[1])}-${pad(match[2])}`;
+                                match = text.match(/(\\d{1,2})月(\\d{1,2})日/);
+                                if (match) return `${now.getFullYear()}-${pad(match[1])}-${pad(match[2])}`;
+                                return '';
+                            };
+                            const pickTitleAndDate = (contentCell) => {
+                                const text = contentCell ? (contentCell.innerText || contentCell.textContent || '') : '';
+                                const lines = text.split(/\\n|\\r/).map(normalize).filter(Boolean);
+                                let title = '';
+                                let publishTime = '';
+                                for (const line of lines) {
+                                    if (!publishTime && /\\d{1,4}[\\/\\-年]\\d{1,2}|\\d{1,2}月\\d{1,2}日|\\d{1,2}:\\d{2}/.test(line)) {
+                                        publishTime = normalizeDate(line);
+                                        continue;
+                                    }
+                                    if (!title && line.length > 1 && line.length <= 180 && !/^\\d{1,2}:\\d{2}$/.test(line)) {
+                                        title = line;
+                                    }
+                                }
+                                return { title, publishTime };
+                            };
+                            const rows = Array.from(document.querySelectorAll('tbody tr, [role="row"]')).filter((row) => {
+                                const rect = row.getBoundingClientRect();
+                                const cells = row.querySelectorAll(':scope > td, :scope > th, :scope > [role="cell"], :scope > [role="gridcell"]');
+                                const text = normalize(row.innerText || row.textContent || '');
+                                return rect.bottom > 0 && rect.top < window.innerHeight && cells.length >= 5 && text && !/^内容|content$/i.test(text);
+                            });
+                            const out = rows.slice(0, 100).map((row) => {
+                                const cells = Array.from(row.querySelectorAll(':scope > td, :scope > th, :scope > [role="cell"], :scope > [role="gridcell"]'));
+                                const contentCell = cells[0] || row;
+                                const link = row.querySelector('a[href*="/video/"]');
+                                const href = link && link.href ? link.href : '';
+                                const idFromHref = (href.match(/\\/video\\/(\\d+)/) || [])[1] || '';
+                                const text = normalize(row.innerText || row.textContent || '');
+                                const idFromText = (text.match(/\\b(\\d{16,22})\\b/) || [])[1] || '';
+                                const privacyStatus = normalize(cells[1]?.innerText || cells[1]?.textContent || '');
+                                if (isPrivatePrivacy(privacyStatus)) return null;
+                                const titleAndDate = pickTitleAndDate(contentCell);
+                                const playCount = parseCount(cells[2]?.innerText || cells[2]?.textContent || '');
+                                const likeCount = parseCount(cells[3]?.innerText || cells[3]?.textContent || '');
+                                const commentCount = parseCount(cells[4]?.innerText || cells[4]?.textContent || '');
+                                const videoId = idFromHref || idFromText || `tk_dom_${hashText(`${titleAndDate.title}|${titleAndDate.publishTime}|${playCount}|${likeCount}|${commentCount}`)}`;
+                                return {
+                                    video_id: videoId,
+                                    video_url: href,
+                                    title: titleAndDate.title,
+                                    cover_url: pickImage(contentCell) || pickImage(row),
+                                    publish_time: titleAndDate.publishTime,
+                                    duration: 0,
+                                    play_count: playCount,
+                                    like_count: likeCount,
+                                    comment_count: commentCount,
+                                    share_count: 0,
+                                    collect_count: 0,
+                                    privacy_status: privacyStatus,
+                                    _thumb_box: pickThumbBox(contentCell) || pickThumbBox(row),
+                                };
+                            }).filter(Boolean);
+                            const bodyText = document.body.innerText || document.body.textContent || '';
+                            const lines = bodyText.split(/\\n|\\r/).map(normalize).filter(Boolean);
+                            const isDuration = (line) => /^\\d{2}:\\d{2}$/.test(line);
+                            const isPrivacy = (line) => /^(Everyone|Only me|Only you|Friends|Followers|Public|Private|所有人|公开|私密|仅自己|好友)$/i.test(line);
+                            const isCount = (line) => /^[0-9][0-9,.]*(?:\\.\\d+)?\\s*[kKmMwW万]?$/.test(line);
+                            let idx = 0;
+                            let durationIndex = 0;
+                            for (let i = 0; i < lines.length && idx < 100; i += 1) {
+                                if (!isDuration(lines[i])) continue;
+                                const duration = lines[i];
+                                const titleParts = [];
+                                let cursor = i + 1;
+                                let publishTime = '';
+                                while (cursor < lines.length && !isDuration(lines[cursor])) {
+                                    const maybeDate = normalizeDate(lines[cursor]);
+                                    if (maybeDate) {
+                                        publishTime = maybeDate;
+                                        cursor += 1;
+                                        break;
+                                    }
+                                    titleParts.push(lines[cursor]);
+                                    cursor += 1;
+                                }
+                                if (!publishTime) continue;
+                                let privacyStatus = '';
+                                if (cursor < lines.length && isPrivacy(lines[cursor])) {
+                                    privacyStatus = lines[cursor];
+                                    cursor += 1;
+                                }
+                                if (isPrivatePrivacy(privacyStatus)) continue;
+                                const counts = [];
+                                while (cursor < lines.length && counts.length < 3 && !isDuration(lines[cursor])) {
+                                    if (isCount(lines[cursor])) counts.push(lines[cursor]);
+                                    cursor += 1;
+                                }
+                                if (counts.length < 3) continue;
+                                const source = `${titleParts.join(' ')} ${publishTime} ${counts.join(' ')}`;
+                                const idFromText = (source.match(/\\b(\\d{16,22})\\b/) || [])[1] || '';
+                                const videoId = idFromText || `tk_dom_${hashText(`${titleParts.join(' ')}|${publishTime}|${counts.join('|')}`)}`;
+                                out.push({
+                                    video_id: videoId,
+                                    video_url: '',
+                                    title: normalize(titleParts.join(' ')).slice(0, 180),
+                                    cover_url: '',
+                                    publish_time: publishTime,
+                                    duration: 0,
+                                    play_count: parseCount(counts[0]),
+                                    like_count: parseCount(counts[1]),
+                                    comment_count: parseCount(counts[2]),
+                                    share_count: 0,
+                                    collect_count: 0,
+                                    privacy_status: privacyStatus,
+                                    _thumb_box: boxForDuration(duration, durationIndex),
+                                });
+                                idx += 1;
+                                durationIndex += 1;
+                            }
+                            return out;
+                        }"""
+                    )
+
+                    added = 0
+                    for video in more_videos or []:
+                        video_id = str(video.get("video_id") or "")
+                        video_key = (
+                            str(video.get("title") or "").strip(),
+                            str(video.get("publish_time") or "").strip(),
+                            int(video.get("play_count") or 0),
+                            int(video.get("like_count") or 0),
+                            int(video.get("comment_count") or 0),
+                        )
+                        if not video_id or video_id in seen_video_ids or video_key in seen_video_keys:
+                            continue
+                        videos.append(video)
+                        seen_video_ids.add(video_id)
+                        seen_video_keys.add(video_key)
+                        added += 1
+
+                    await page.mouse.move(900, 500)
+                    await page.mouse.wheel(0, 250)
+                    await asyncio.sleep(1)
+
+                    if added:
+                        stale_scrolls = 0
+                    else:
+                        stale_scrolls += 1
+                    if stale_scrolls >= 20:
+                        break
+
+                if api_videos:
+                    videos = self._merge_tiktok_videos(videos, api_videos)
+
+                cover_dir = BASE_DIR / "videoFile" / "tiktok_covers"
+                cover_dir.mkdir(parents=True, exist_ok=True)
+                account_handle = ""
+                try:
+                    for account in cookie_manager.list_flat_accounts():
+                        if account.get("account_id") == account_id:
+                            account_handle = str(account.get("name") or account.get("username") or "").strip().lstrip("@")
+                            break
+                except Exception:
+                    account_handle = ""
+                for video in videos or []:
+                    thumb_box = video.pop("_thumb_box", None)
+                    video_id_for_url = str(video.get("video_id") or "").strip()
+                    video_url_for_cover = str(video.get("video_url") or "").strip()
+                    if (
+                        account_handle
+                        and re.fullmatch(r"\d{16,22}", video_id_for_url)
+                        and "/video/" not in video_url_for_cover
+                    ):
+                        video["video_url"] = f"https://www.tiktok.com/@{account_handle}/video/{video_id_for_url}"
+                    oembed_cover = await self._download_tiktok_oembed_cover(video, cover_dir)
+                    if oembed_cover:
+                        video["cover_url"] = oembed_cover
+                        continue
+                    video_id = str(video.get("video_id") or "")
+                    if video_id.startswith("tk_dom_") and not video.get("video_url"):
+                        video["cover_url"] = ""
+                        continue
+                    if not thumb_box:
+                        continue
+                    try:
+                        safe_video_id = re.sub(r"[^0-9A-Za-z_-]+", "_", str(video.get("video_id") or "unknown"))
+                        cover_path = cover_dir / f"{safe_video_id}.png"
+                        await page.screenshot(
+                            path=str(cover_path),
+                            clip={
+                                "x": float(thumb_box.get("x", 0)),
+                                "y": float(thumb_box.get("y", 0)),
+                                "width": max(1.0, float(thumb_box.get("width", 1))),
+                                "height": max(1.0, float(thumb_box.get("height", 1))),
+                            },
+                        )
+                        video["cover_url"] = f"tiktok_covers/{cover_path.name}"
+                    except Exception as exc:
+                        logger.debug(f"[TikTok] Failed to capture thumbnail for {video.get('video_id')}: {exc}")
+            finally:
+                try:
+                    await context.storage_state(path=str(cookie_path))
+                except Exception:
+                    pass
+                await context.close()
+                await browser.close()
+
+        return await self._save_tiktok_collected_videos(account_id, videos)
+
+
     async def collect_all_accounts(
         self,
         account_ids: Optional[List[str]] = None,
@@ -1621,6 +3119,9 @@ class VideoDataCollector:
 
         accounts = cookie_manager.list_flat_accounts()
         results: Dict[str, Any] = {"total": 0, "success": 0, "failed": 0, "details": []}
+        orphan_deleted = self._cleanup_orphan_account_video_data(platform_name)
+        if orphan_deleted:
+            results["deleted_orphan"] = orphan_deleted
 
         tikhub_client = get_tikhub_client()
 
@@ -1682,6 +3183,8 @@ class VideoDataCollector:
                             result = await self.collect_channels_data(cookie_file, account_id)
                     else:
                         result = await self.collect_channels_data(cookie_file, account_id)
+                elif platform == "tiktok":
+                    result = await self.collect_tiktok_data(cookie_file, account_id)
 
                 if result:
                     results["total"] += 1

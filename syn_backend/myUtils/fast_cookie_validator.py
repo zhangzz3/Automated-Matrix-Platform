@@ -25,6 +25,7 @@ PLATFORM_NAMES: Dict[int, str] = {
     3: "douyin",
     4: "kuaishou",
     5: "bilibili",
+    6: "tiktok",
 }
 PLATFORM_CODES: Dict[str, int] = {v: k for k, v in PLATFORM_NAMES.items()}
 PLATFORM_ALIASES: Dict[str, str] = {
@@ -545,6 +546,7 @@ class FastCookieValidator:
                 "douyin": auth.cookie_auth_douyin,
                 "kuaishou": auth.cookie_auth_ks,
                 "bilibili": auth.cookie_auth_bilibili,
+                "tiktok": auth.cookie_auth_tiktok,
             }
             handler = fn_map.get(platform_name)
             if not handler:
@@ -569,17 +571,49 @@ class FastCookieValidator:
         fallback: Optional[bool] = None,
     ) -> Dict[str, Any]:
         platform_name = _normalize_platform(platform)
-        if not platform_name or platform_name not in FAST_CHECKS:
+        if not platform_name:
             return {"status": "error", "error": f"Unsupported platform: {platform}"}
-
-        conf = FAST_CHECKS[platform_name]
-        domain_filter = conf.get("domain_filter")
 
         if cookie_data is None and account_file:
             path = _resolve_cookie_path(account_file)
             cookie_data = _load_json_file(path)
             if cookie_data is None:
                 return {"status": "error", "error": f"Cookie file not found or invalid: {account_file}"}
+
+        if platform_name == "tiktok":
+            start = time.monotonic()
+            result = await self._fallback_playwright(platform_name, account_file, cookie_data, ".tiktok.com")
+            elapsed_ms = int((time.monotonic() - start) * 1000)
+            if result:
+                status = result.get("status") or "error"
+                return {
+                    "status": status,
+                    "ok": status == "valid",
+                    "platform": platform_name,
+                    "user_id": result.get("user_id") or None,
+                    "name": result.get("name") or None,
+                    "avatar": result.get("avatar") or None,
+                    "elapsed_ms": elapsed_ms,
+                    "http_status": None,
+                    "source": "playwright",
+                    "note": "tiktok_fallback",
+                    **({"error": result.get("error")} if result.get("error") else {}),
+                }
+            return {
+                "status": "error",
+                "ok": False,
+                "platform": platform_name,
+                "error": "TikTok cookie validation requires Playwright fallback and no valid browser state was found",
+                "elapsed_ms": elapsed_ms,
+                "source": "playwright",
+                "note": "tiktok_fallback",
+            }
+
+        if platform_name not in FAST_CHECKS:
+            return {"status": "error", "error": f"Unsupported platform: {platform}"}
+
+        conf = FAST_CHECKS[platform_name]
+        domain_filter = conf.get("domain_filter")
 
         cookie_header = _cookie_header_from_data(cookie_data, domain_filter=domain_filter)
         if not cookie_header:

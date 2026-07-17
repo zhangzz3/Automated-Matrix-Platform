@@ -15,7 +15,7 @@ router = APIRouter(prefix="/cookies", tags=["Cookie验证"])
 
 
 class FastCookieVerifyRequest(BaseModel):
-    platform: str = Field(..., description="平台名称 (douyin/xiaohongshu/bilibili/kuaishou/channels/tencent)")
+    platform: str = Field(..., description="平台名称 (douyin/xiaohongshu/bilibili/kuaishou/channels/tencent/tiktok)")
     account_id: Optional[str] = Field(None, description="可选：账号ID，从账号库读取 cookie")
     account_file: Optional[str] = Field(None, description="可选：cookie 文件路径或文件名")
     cookie_data: Optional[Any] = Field(None, description="可选：直接传 cookie JSON 或字符串")

@@ -50,6 +50,7 @@ const platformTabs: { label: string; value: PlatformKey }[] = [
   { label: "视频号", value: "channels" },
   { label: "小红书", value: "xiaohongshu" },
   { label: "B站", value: "bilibili" },
+  { label: "TikTok", value: "tiktok" },
 ]
 
 const platformLabelMap: Record<PlatformKey, string> = {
@@ -59,6 +60,7 @@ const platformLabelMap: Record<PlatformKey, string> = {
   channels: "视频号",
   xiaohongshu: "小红书",
   bilibili: "B站",
+  tiktok: "TikTok",
 }
 
 export default function AccountPage() {
@@ -80,6 +82,7 @@ const platformTypeMap: Record<PlatformKey, string> = {
   channels: "2",
   xiaohongshu: "1",
   bilibili: "5",
+  tiktok: "6",
 }
 
 const statusMap: Record<string, { label: string; variant: "default" | "secondary" | "destructive" | "outline" }> = {
@@ -110,6 +113,15 @@ interface AccountFormState {
 interface LoginStatusDetail {
   account_id?: string
   login_status?: string
+  error?: string | null
+}
+
+const chunkArray = <T,>(items: T[], size: number) => {
+  const chunks: T[][] = []
+  for (let index = 0; index < items.length; index += size) {
+    chunks.push(items.slice(index, index + size))
+  }
+  return chunks
 }
 
 function AccountPageContent() {
@@ -135,6 +147,7 @@ function AccountPageContent() {
   const [formState, setFormState] = useState<AccountFormState>({ name: "", platform: "kuaishou" })
   const [bindingStatus, setBindingStatus] = useState<"idle" | "pending" | "code" | "success" | "error">("idle")
   const [qrImage, setQrImage] = useState<string | null>(null)
+  const [loginMessage, setLoginMessage] = useState("")
   const { toast } = useToast()
   const keywordInputRef = useRef<HTMLInputElement | null>(null)
   const pollIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null)
@@ -213,7 +226,7 @@ function AccountPageContent() {
 
     const detailMap = new Map(
       details
-        .filter((item) => item?.account_id && item?.login_status && item.login_status !== "error")
+        .filter((item) => item?.account_id && item?.login_status)
         .map((item) => [String(item.account_id), String(item.login_status)])
     )
 
@@ -248,8 +261,9 @@ function AccountPageContent() {
   }
 
   const startBinding = async () => {
-    setBindingStatus("pending")
-    setQrImage(null)
+      setBindingStatus("pending")
+      setQrImage(null)
+      setLoginMessage("")
 
     const currentLoginId = formState.name || `account_${Date.now()}`
 
@@ -262,6 +276,7 @@ function AccountPageContent() {
         channels: "tencent",
         xiaohongshu: "xiaohongshu",
         bilibili: "bilibili",
+        tiktok: "tiktok",
       }
 
       const platform = platformMap[formState.platform]
@@ -292,6 +307,7 @@ function AccountPageContent() {
         channels: "tencent",
         xiaohongshu: "xiaohongshu",
         bilibili: "bilibili",
+        tiktok: "tiktok",
       }
 
       const platform = platformMap[formState.platform]
@@ -321,6 +337,7 @@ function AccountPageContent() {
       // Step 2: 显示二维码
       setQrImage(qrData.qr_image)
       setBindingStatus("code")
+      setLoginMessage("请使用手机扫码，并在手机端确认登录")
 
       // Step 3: Poll login status
       const sessionId = qrData.qr_id
@@ -338,6 +355,9 @@ function AccountPageContent() {
             throw new Error(`Status ${statusRes.status}`)
           }
           const statusData = await statusRes.json()
+          if (statusData.message) {
+            setLoginMessage(statusData.message)
+          }
 
           if (statusData.status === 'confirmed') {
             stopPolling()
@@ -367,6 +387,8 @@ function AccountPageContent() {
               title: "Scanned",
               description: "Confirm login on your phone.",
             })
+          } else if (statusData.status === 'waiting' && statusData.message?.includes("小红书主站")) {
+            setLoginMessage(statusData.message)
           } else if (statusData.status === 'expired') {
             stopPolling()
             setBindingStatus("error")
@@ -499,18 +521,27 @@ function AccountPageContent() {
       })
 
       if (!response.ok) {
-        throw new Error("check login status failed")
+        const errorText = await response.text()
+        throw new Error(errorText || "check login status failed")
       }
 
       const result = await response.json()
 
       if (result.success) {
         applyLoginStatusDetails(result.details)
-        await queryClient.invalidateQueries({ queryKey: ["accounts"] })
-        await refetch()
+        const failedDetail = result.details?.find((item: LoginStatusDetail) => item.login_status === "error")
+        if (failedDetail?.error) {
+          toast({ variant: "destructive", title: "检测失败", description: failedDetail.error })
+        }
       }
     } catch (e) {
       console.error("Check Login Status Error:", e)
+      startTransition(() => {
+        setAccounts((current) =>
+          current.map((account) => (account.id === accountId ? ({ ...account, login_status: "error" } as Account) : account))
+        )
+      })
+      toast({ variant: "destructive", title: "检测失败", description: e instanceof Error ? e.message : String(e) })
     }
   }
 
@@ -558,12 +589,19 @@ function AccountPageContent() {
       id: "platform_id",
       header: "平台 ID",
       cell: ({ row }) => {
-        const userId = (row.original as any).user_id
-        const accountId = row.original.id
-        const displayAccountId = userId
+        const userId = String((row.original as any).user_id || "")
+        const accountName = String(row.original.name || "")
+        const platform = row.original.platform
+        const looksLikeToken = (value: string) =>
+          (value.length >= 40 && /^[a-f0-9]+$/i.test(value)) || (value.length >= 60 && !value.includes(" "))
+        const displayAccountId =
+          platform === "tiktok" && looksLikeToken(userId) && accountName.startsWith("@")
+            ? accountName
+            : userId || "-"
         // const displayUid = accountId || userId
 
         const copyToClipboard = (text: string, label: string) => {
+          if (!text || text === "-") return
           navigator.clipboard.writeText(text).then(() => {
             toast({
               title: "已复制",
@@ -586,7 +624,7 @@ function AccountPageContent() {
               title="点击复制"
             >
               <span className="text-[10px] text-white/40">账号ID:</span>
-              <Badge variant="outline" className="text-[10px] px-1 py-0 h-4 border-white/20 text-white/50 font-mono group-hover:border-primary/50 group-hover:text-primary/70 transition-colors">
+              <Badge variant="outline" className="max-w-[180px] truncate text-[10px] px-1 py-0 h-4 border-white/20 text-white/50 font-mono group-hover:border-primary/50 group-hover:text-primary/70 transition-colors">
                 {displayAccountId}
               </Badge>
             </div>
@@ -754,6 +792,7 @@ function AccountPageContent() {
                         <SelectItem value="channels">视频号</SelectItem>
                         <SelectItem value="xiaohongshu">小红书</SelectItem>
                         <SelectItem value="bilibili">B站</SelectItem>
+                        <SelectItem value="tiktok">TikTok</SelectItem>
                       </SelectContent>
                     </Select>
                   </div>
@@ -793,6 +832,9 @@ function AccountPageContent() {
                               className="h-40 w-40 rounded-2xl border border-white/10 bg-black p-3"
                             />
                             <p className="text-xs text-white/60">请使用 {platformLabelMap[formState.platform]} App 扫码</p>
+                            {loginMessage && (
+                              <p className="max-w-xs text-center text-xs text-amber-200">{loginMessage}</p>
+                            )}
                             <Button size="sm" variant="ghost" className="rounded-xl bg-white/10" onClick={startBinding}>
                               刷新二维码
                             </Button>
@@ -840,29 +882,55 @@ function AccountPageContent() {
               onClick={async () => {
                 setIsStatusChecking(true)
                 try {
-                  // 高并发检测所有账号：收集所有账号ID，传给Worker一次性检查
                   const allAccountIds = accounts.map(acc => acc.id)
                   if (allAccountIds.length === 0) {
                     toast({ title: "无账号", description: "当前没有账号可检测" })
                     return
                   }
 
-                  const res = await fetch(`/api/v1/creator/check-login-status`, {
-                    method: "POST",
-                    headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({ account_ids: allAccountIds })  // 传入所有账号ID
-                  })
-                  const json = await res.json()
-                  if (json.success) {
-                    applyLoginStatusDetails(json.details)
-                    await queryClient.invalidateQueries({ queryKey: ["accounts"] })
-                    await refetch()
-                    return
-                  } else {
-                    throw new Error(json.message || "检测失败")
+                  const batchSize = 3
+                  const allDetails: LoginStatusDetail[] = []
+                  let failedBatches = 0
+
+                  for (const batchIds of chunkArray(allAccountIds, batchSize)) {
+                    try {
+                      const res = await fetch(`/api/v1/creator/check-login-status`, {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({ account_ids: batchIds }),
+                      })
+                      const text = await res.text()
+                      const json = text ? JSON.parse(text) : null
+                      if (!res.ok || !json?.success) {
+                        throw new Error(json?.message || json?.detail || json?.error || text || "检测失败")
+                      }
+                      const details = Array.isArray(json.details) ? json.details : []
+                      allDetails.push(...details)
+                      applyLoginStatusDetails(details)
+                    } catch (batchError) {
+                      failedBatches += 1
+                      const failedDetails = batchIds.map((accountId) => ({
+                        account_id: accountId,
+                        login_status: "error",
+                        error: batchError instanceof Error ? batchError.message : String(batchError),
+                      }))
+                      allDetails.push(...failedDetails)
+                      applyLoginStatusDetails(failedDetails)
+                      console.error("Check Login Status Batch Error:", batchError)
+                    }
                   }
+
+                  const errorCount = allDetails.filter((item) => item.login_status === "error").length
+                  const loggedInCount = allDetails.filter((item) => item.login_status === "logged_in").length
+                  const expiredCount = allDetails.filter((item) => item.login_status === "session_expired").length
+                  toast({
+                    title: failedBatches || errorCount ? "检测完成，部分账号失败" : "检测完成",
+                    description: `在线 ${loggedInCount} 个，掉线 ${expiredCount} 个，失败 ${errorCount} 个`,
+                    variant: failedBatches || errorCount ? "destructive" : "default",
+                  })
                 } catch (e) {
                   console.error("Check All Login Status Error:", e)
+                  toast({ variant: "destructive", title: "检测失败", description: e instanceof Error ? e.message : String(e) })
                 } finally {
                   setIsStatusChecking(false)
                 }

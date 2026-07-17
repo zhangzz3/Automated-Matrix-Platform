@@ -398,7 +398,20 @@ async def xiaohongshu_cookie_gen(account_file):
         page = await context.new_page()
         await page.goto("https://creator.xiaohongshu.com/")
         await page.pause()
-        # 点击调试器的继续，保存cookie
+        # 点击调试器的继续后，预热创作者中心和小红书主站两个域名再保存。
+        # 小红书搜索/浏览在 www.xiaohongshu.com，发布在 creator.xiaohongshu.com；
+        # 两边都访问一次能把 cookie 与 localStorage origin 一起写入 storage_state。
+        for url in [
+            "https://creator.xiaohongshu.com/",
+            "https://www.xiaohongshu.com",
+            "https://creator.xiaohongshu.com/",
+        ]:
+            try:
+                await page.goto(url, wait_until="domcontentloaded", timeout=30000)
+                await page.wait_for_timeout(2500)
+            except Exception as exc:
+                xiaohongshu_logger.warning(f"[!] 小红书登录态预热失败: {url}，原因: {exc}")
+        # 保存cookie
         await context.storage_state(path=account_file)
 
 
@@ -415,31 +428,138 @@ class XiaoHongShuVideo(object):
         self.proxy = proxy
 
     async def set_schedule_time_xiaohongshu(self, page, publish_date):
-        print("  [-] 正在设置定时发布时间...")
-        print(f"publish_date: {publish_date}")
+        xiaohongshu_logger.info("  [-] 正在设置定时发布时间...")
+        xiaohongshu_logger.info(f"publish_date: {publish_date}")
 
-        # 使用文本内容定位元素
-        # element = await page.wait_for_selector(
-        #     'label:has-text("定时发布")',
-        #     timeout=5000  # 5秒超时时间
-        # )
-        # await element.click()
+        await dismiss_xhs_tour(page)
+        schedule_clicked = False
+        schedule_selectors = [
+            ".post-time-wrapper .d-switch",
+            ".post-time-wrapper .d-switch-simulator",
+            ".post-time-wrapper input[type='checkbox']",
+            ".post-time-wrapper .custom-switch-switch",
+            ".post-time-wrapper .custom-switch-card",
+            "label:has-text('定时发布')",
+            "label:has-text('定时')",
+            "[role='radio']:has-text('定时发布')",
+            "[role='radio']:has-text('定时')",
+            ".semi-radio:has-text('定时发布')",
+            ".semi-radio:has-text('定时')",
+            ".el-radio:has-text('定时发布')",
+            ".el-radio:has-text('定时')",
+            "text=定时发布",
+        ]
+        last_error = None
+        for selector in schedule_selectors:
+            try:
+                locator = page.locator(selector).first
+                if await locator.count() > 0 and await locator.is_visible(timeout=1000):
+                    class_name = await locator.get_attribute("class")
+                    if class_name and "checked" in class_name and "unchecked" not in class_name:
+                        schedule_clicked = True
+                        xiaohongshu_logger.info(f"  [+] 小红书定时发布已开启，选择器: {selector}")
+                        break
+                    await locator.click(timeout=3000, force=True)
+                    schedule_clicked = True
+                    xiaohongshu_logger.info(f"  [+] 已选择小红书定时发布，选择器: {selector}")
+                    break
+            except Exception as exc:
+                last_error = exc
 
-        # # 选择包含特定文本内容的 label 元素
-        label_element = page.locator("label:has-text('定时发布')")
-        # # 在选中的 label 元素下点击 checkbox
-        await label_element.click()
-        await asyncio.sleep(1)
+        if not schedule_clicked:
+            try:
+                schedule_clicked = await page.evaluate(
+                    """
+                    () => {
+                        const visible = (el) => {
+                            if (!el) return false;
+                            const style = window.getComputedStyle(el);
+                            const rect = el.getBoundingClientRect();
+                            return style.display !== 'none' && style.visibility !== 'hidden' && rect.width > 0 && rect.height > 0;
+                        };
+                        const nodes = Array.from(document.querySelectorAll('label, [role="radio"], .semi-radio, .el-radio, div, span'))
+                            .filter((el) => visible(el) && /定时发布|定时/.test((el.innerText || el.textContent || '').trim()));
+                        for (const node of nodes) {
+                            let target = node.closest('label,[role="radio"],.semi-radio,.el-radio') || node;
+                            target.scrollIntoView({block: 'center', inline: 'nearest'});
+                            target.click();
+                            return true;
+                        }
+                        return false;
+                    }
+                    """
+                )
+                if schedule_clicked:
+                    xiaohongshu_logger.info("  [+] 已通过页面文本兜底选择小红书定时发布")
+            except Exception as exc:
+                last_error = exc
+
+        if not schedule_clicked:
+            await dump_xhs_debug(page, "xhs_schedule_option_missing")
+            raise TimeoutError(f"小红书定时发布选项未找到或不可点击: {last_error}")
+
+        await page.wait_for_timeout(1500)
         publish_date_hour = publish_date.strftime("%Y-%m-%d %H:%M")
-        print(f"publish_date_hour: {publish_date_hour}")
+        xiaohongshu_logger.info(f"publish_date_hour: {publish_date_hour}")
 
-        await asyncio.sleep(1)
-        await page.locator('.el-input__inner[placeholder="选择日期和时间"]').click()
-        await page.keyboard.press("Control+KeyA")
-        await page.keyboard.type(str(publish_date_hour))
-        await page.keyboard.press("Enter")
+        date_selectors = [
+            ".post-time-wrapper input[type='text']",
+            ".post-time-wrapper .d-text",
+            ".post-time-wrapper .d-input input",
+            ".post-time-wrapper [contenteditable='true']",
+            '.el-input__inner[placeholder="选择日期和时间"]',
+            'input[placeholder="选择日期和时间"]',
+            'input[placeholder*="日期"]',
+            'input[placeholder*="时间"]',
+            '.semi-datepicker input',
+            '.el-date-editor input',
+        ]
+        date_filled = False
+        for _ in range(8):
+            for selector in date_selectors:
+                try:
+                    date_input = page.locator(selector).first
+                    if await date_input.count() > 0 and await date_input.is_visible(timeout=500):
+                        await date_input.click(timeout=3000, force=True)
+                        await page.keyboard.press("Control+A")
+                        await page.keyboard.type(str(publish_date_hour))
+                        await page.keyboard.press("Enter")
+                        date_filled = True
+                        xiaohongshu_logger.info(f"  [+] 已填写小红书定时时间，选择器: {selector}")
+                        break
+                except Exception as exc:
+                    last_error = exc
+            if date_filled:
+                break
 
-        await asyncio.sleep(1)
+            try:
+                switched = await page.evaluate(
+                    """
+                    () => {
+                        const wrap = document.querySelector('.post-time-wrapper');
+                        if (!wrap) return false;
+                        const checked = wrap.querySelector('.checked, input[type="checkbox"]:checked');
+                        const input = wrap.querySelector('input[type="text"], [contenteditable="true"]');
+                        if (checked && input) return true;
+                        const target = wrap.querySelector('.d-switch, .d-switch-simulator, .custom-switch-switch, input[type="checkbox"]');
+                        if (!target) return false;
+                        target.scrollIntoView({block: 'center', inline: 'nearest'});
+                        target.click();
+                        return true;
+                    }
+                    """
+                )
+                if switched:
+                    xiaohongshu_logger.info("  [-] 已再次尝试开启小红书定时发布开关")
+            except Exception as exc:
+                last_error = exc
+            await page.wait_for_timeout(1000)
+
+        if not date_filled:
+            await dump_xhs_debug(page, "xhs_schedule_datetime_missing")
+            raise TimeoutError(f"小红书定时时间输入框未找到或不可填写: {last_error}")
+
+        await page.wait_for_timeout(1000)
 
     async def handle_upload_error(self, page):
         xiaohongshu_logger.info('视频出错了，重新上传中')

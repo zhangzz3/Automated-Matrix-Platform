@@ -236,6 +236,7 @@ class XiaohongshuLoginService:
             ):
                 cookie_str = "; ".join([f"{c['name']}={c['value']}" for c in cookies])
                 login_info = await XiaohongshuLoginService.get_user_info_from_page(page, cookies)
+                await XiaohongshuLoginService.prime_login_domains(session["context"], page)
                 try:
                     full_state = await session["context"].storage_state()
                 except Exception as e:
@@ -254,6 +255,21 @@ class XiaohongshuLoginService:
         except Exception as e:
             logger.error(f"XHS poll failed: {e}")
             return {"status": "failed"}
+
+    @staticmethod
+    async def prime_login_domains(context: Any, page: Any) -> None:
+        """Visit XHS creator and main domains before storage_state is saved."""
+        for url in [
+            "https://creator.xiaohongshu.com/new/home",
+            "https://www.xiaohongshu.com",
+            "https://creator.xiaohongshu.com/new/home",
+        ]:
+            try:
+                await page.goto(url, wait_until="domcontentloaded", timeout=30000)
+                await page.wait_for_timeout(2500)
+                logger.info(f"[XHS] Primed login domain before storage_state: {url}")
+            except Exception as exc:
+                logger.warning(f"[XHS] Prime login domain failed: {url} ({exc})")
 
     @staticmethod
     async def get_user_info_from_page(page: Any, cookies_list: list = None) -> Dict[str, Any]:

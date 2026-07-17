@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo } from "react"
+import { useState, useEffect, useMemo, useCallback } from "react"
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter, DialogDescription } from "@/components/ui/dialog"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -47,7 +47,8 @@ const PLATFORMS = [
     { id: "xiaohongshu", name: "小红书", color: "bg-red-500" },
     { id: "bilibili", name: "B站", color: "bg-blue-400" },
     { id: "channels", name: "视频号", color: "bg-green-600" },
-]
+    { id: "tiktok", name: "TikTok", color: "bg-neutral-700" },
+  ]
 
 export function CreateCampaignDialog({ open, onOpenChange, onSuccess }: CreateCampaignDialogProps) {
     const { toast } = useToast()
@@ -76,27 +77,7 @@ export function CreateCampaignDialog({ open, onOpenChange, onSuccess }: CreateCa
     const [accounts, setAccounts] = useState<Account[]>([])
     const [materials, setMaterials] = useState<Material[]>([])
 
-    // Fetch Data
-    useEffect(() => {
-        if (open) {
-            // Reset form
-            setStep(1)
-            setName("")
-            setSelectedPlatforms([])
-            setSelectedAccounts([])
-            setSelectedMaterials([])
-            setScheduleType("immediate")
-            setIntervalEnabled(false)
-            setIntervalMode("account_video")
-            setIntervalMinutes(30)
-            setRemark("")
-
-            fetchAccounts()
-            fetchMaterials()
-        }
-    }, [open])
-
-    const fetchAccounts = async () => {
+    const fetchAccounts = useCallback(async () => {
         try {
             const res = await fetch("/api/v1/accounts/?limit=1000")
             const data = await res.json()
@@ -107,9 +88,9 @@ export function CreateCampaignDialog({ open, onOpenChange, onSuccess }: CreateCa
             console.error("Failed to fetch accounts", e)
             toast({ variant: "destructive", title: "获取账号列表失败" })
         }
-    }
+    }, [toast])
 
-    const fetchMaterials = async () => {
+    const fetchMaterials = useCallback(async () => {
         try {
             const res = await fetch("/api/v1/files/?limit=100")
             const data = await res.json()
@@ -128,7 +109,27 @@ export function CreateCampaignDialog({ open, onOpenChange, onSuccess }: CreateCa
             console.error("Failed to fetch materials", e)
             toast({ variant: "destructive", title: "获取素材列表失败" })
         }
-    }
+    }, [toast])
+
+    // Fetch Data
+    useEffect(() => {
+        if (open) {
+            // Reset form
+            setStep(1)
+            setName("")
+            setSelectedPlatforms([])
+            setSelectedAccounts([])
+            setSelectedMaterials([])
+            setScheduleType("immediate")
+            setIntervalEnabled(false)
+            setIntervalMode("account_video")
+            setIntervalMinutes(30)
+            setRemark("")
+
+            fetchAccounts()
+            fetchMaterials()
+        }
+    }, [open, fetchAccounts, fetchMaterials])
 
     // Helper: Get accounts for selected platforms
     const filteredAccounts = useMemo(() => {

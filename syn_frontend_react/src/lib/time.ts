@@ -19,8 +19,11 @@ const normalizeDateInput = (value: Date | string | number): Date => {
   return new Date(value)
 }
 
+const isValidDate = (date: Date): boolean => !Number.isNaN(date.getTime())
+
 export function formatBeijingDateTime(date: Date | string | number = new Date()): string {
   const d = normalizeDateInput(date)
+  if (!isValidDate(d)) return "—"
   return d.toLocaleString("zh-CN", {
     timeZone: "Asia/Shanghai",
     year: "numeric",
@@ -35,6 +38,7 @@ export function formatBeijingDateTime(date: Date | string | number = new Date())
 
 export function formatRelativeTime(date: Date | string | number): string {
   const d = new Date(date)
+  if (!isValidDate(d)) return "刚刚"
   const now = new Date()
   const diff = now.getTime() - d.getTime()
 
@@ -52,6 +56,7 @@ export function formatRelativeTime(date: Date | string | number): string {
 // 格式化北京时间为时钟格式 HH:mm
 export function formatBeijingClock(date: Date | string | number): string {
   const d = new Date(date)
+  if (!isValidDate(d)) return "—"
   return d.toLocaleString("zh-CN", {
     timeZone: "Asia/Shanghai",
     hour: "2-digit",
@@ -63,6 +68,7 @@ export function formatBeijingClock(date: Date | string | number): string {
 // 格式化北京时间为完整时间格式 HH:mm:ss
 export function formatBeijingTime(date: Date | string | number): string {
   const d = new Date(date)
+  if (!isValidDate(d)) return "—"
   return d.toLocaleString("zh-CN", {
     timeZone: "Asia/Shanghai",
     hour: "2-digit",
@@ -75,6 +81,7 @@ export function formatBeijingTime(date: Date | string | number): string {
 // 获取北京时间的日期key YYYY-MM-DD
 export function getBeijingDayKey(date?: Date | string | number): string {
   const d = date ? new Date(date) : new Date()
+  if (!isValidDate(d)) return "—"
   return d.toLocaleString("zh-CN", {
     timeZone: "Asia/Shanghai",
     year: "numeric",
@@ -85,11 +92,13 @@ export function getBeijingDayKey(date?: Date | string | number): string {
 
 // 解析日志时间戳
 export function parseLogTimestamp(timestamp: string): Date {
+  if (!timestamp || typeof timestamp !== "string") return new Date()
   // 支持多种时间戳格式
   // ISO格式: 2024-01-01T12:00:00.000Z
   // 北京时间格式: 2024-01-01 12:00:00
   if (timestamp.includes("T")) {
-    return new Date(timestamp)
+    const parsed = new Date(timestamp)
+    return isValidDate(parsed) ? parsed : new Date()
   }
   // 假设是北京时间,转换为UTC
   const [datePart, timePart] = timestamp.split(" ")
@@ -104,5 +113,5 @@ export function parseLogTimestamp(timestamp: string): Date {
     parseInt(minute),
     parseInt(second || "0")
   ))
-  return utcDate
+  return isValidDate(utcDate) ? utcDate : new Date()
 }

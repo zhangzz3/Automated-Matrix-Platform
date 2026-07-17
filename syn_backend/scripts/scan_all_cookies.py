@@ -27,7 +27,8 @@ PLATFORM_MAP = {
     "kuaishou": 4,
     "xiaohongshu": 1,
     "tencent": 2,
-    "bilibili": 5
+    "bilibili": 5,
+    "tiktok": 6,
 }
 
 def identify_platform(cookie_data):
@@ -50,6 +51,7 @@ def identify_platform(cookie_data):
         if "kuaishou" in domain: return "kuaishou"
         if "xiaohongshu" in domain: return "xiaohongshu"
         if "bilibili" in domain: return "bilibili"
+        if "tiktok" in domain: return "tiktok"
         if "channels.weixin.qq.com" in domain: return "tencent"
         # Tencent fallback
         if "qq.com" in domain and not "bilibili" in domain: return "tencent"

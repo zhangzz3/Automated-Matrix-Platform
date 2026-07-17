@@ -20,6 +20,7 @@ from fastapi_app.tasks.celery_app import celery_app
 from fastapi_app.tasks.task_state_manager import task_state_manager
 from fastapi_app.tasks.concurrency_controller import concurrency_controller, ConcurrencyLimitException
 from fastapi_app.core.timezone_utils import now_beijing_naive, now_beijing_iso
+from myUtils.analytics_db import upsert_video_analytics_by_key
 
 BASE_DIR = Path(__file__).resolve().parents[2]
 
@@ -203,7 +204,7 @@ def publish_single_task(self, task_data: Dict[str, Any]) -> Dict[str, Any]:
 
     Args:
         task_data: 发布任务数据
-            - platform: 平台ID (1=抖音, 2=小红书, 3=快手, 4=视频号, 5=B站)
+            - platform: 平台ID (1=小红书, 2=视频号, 3=抖音, 4=快手, 5=B站, 6=TikTok)
             - account_id: 账号ID
             - file_id: 素材ID
             - title: 标题
@@ -233,7 +234,8 @@ def publish_single_task(self, task_data: Dict[str, Any]) -> Dict[str, Any]:
         2: "channels",
         3: "douyin",
         4: "kuaishou",
-        5: "bilibili"
+        5: "bilibili",
+        6: "tiktok",
     }
     platform_name = PLATFORM_MAP.get(int(platform_id)) if platform_id else None
 
@@ -257,12 +259,22 @@ def publish_single_task(self, task_data: Dict[str, Any]) -> Dict[str, Any]:
             asyncio.set_event_loop(loop)
             try:
                 result = loop.run_until_complete(service.handle_single_publish(task_data))
+                try:
+                    loop.run_until_complete(
+                        asyncio.wait_for(_sync_tiktok_page_after_publish(task_data, result), timeout=90)
+                    )
+                except Exception as sync_exc:
+                    logger.warning(
+                        f"[TikTok Sync] Post-publish Studio sync skipped without blocking publish success: {sync_exc}"
+                    )
             finally:
                 loop.close()
 
             # 更新素材状态为已发布
             if task_data.get('file_id'):
                 _update_material_status(task_data)
+            _update_publish_task_result(task_id, result, task_data)
+            _sync_publish_result_to_analytics(task_data, result)
 
             logger.info(f"[Celery] Task {task_id} completed successfully")
             return result
@@ -359,6 +371,200 @@ def _update_material_status(task_data: Dict):
             logger.info(f"[Celery] Updated material status: file_id={file_id}")
     except Exception as e:
         logger.error(f"[Celery] Failed to update material status: {e}")
+
+
+def _sync_publish_result_to_analytics(task_data: Dict, result: Dict[str, Any]):
+    """发布成功后，将本次发布结果写入数据中心。"""
+    try:
+        if not isinstance(result, dict):
+            return
+
+        platform = str(task_data.get("platform") or "").strip().lower()
+        platform_name = {
+            "1": "xiaohongshu",
+            "2": "channels",
+            "3": "douyin",
+            "4": "kuaishou",
+            "5": "bilibili",
+            "6": "tiktok",
+        }.get(platform, platform)
+        if platform_name != "tiktok":
+            return
+
+        video_id = str(result.get("video_id") or "").strip()
+        if not video_id:
+            return
+
+        thumbnail = (
+            result.get("thumbnail")
+            or (result.get("data") or {}).get("thumbnail")
+            or task_data.get("thumbnail_path")
+            or ""
+        )
+        title = (
+            result.get("title")
+            or (result.get("data") or {}).get("title")
+            or task_data.get("title")
+            or "未命名视频"
+        )
+        video_url = result.get("video_url") or ""
+        publish_date = now_beijing_iso().split("T")[0]
+
+        upsert_video_analytics_by_key(
+            Path(__file__).resolve().parents[2] / "db" / "database.db",
+            platform="tiktok",
+            video_id=video_id,
+            data={
+                "task_id": task_data.get("file_id"),
+                "account_id": task_data.get("account_id"),
+                "video_id": video_id,
+                "video_url": video_url,
+                "title": str(title).strip() or "未命名视频",
+                "thumbnail": thumbnail,
+                "publish_date": publish_date,
+                "collected_at": now_beijing_iso(),
+                "play_count": 0,
+                "like_count": 0,
+                "comment_count": 0,
+                "collect_count": 0,
+                "share_count": 0,
+                "raw_data": {
+                    "source": "publish_success",
+                    "task_id": task_data.get("file_id"),
+                    "account_id": task_data.get("account_id"),
+                },
+            },
+        )
+        logger.info(f"[Celery] Synced TikTok publish result to analytics: {video_id}")
+    except Exception as e:
+        logger.warning(f"[Celery] Sync publish result to analytics skipped: {e}")
+
+
+async def _sync_tiktok_page_after_publish(task_data: Dict, result: Dict[str, Any]) -> None:
+    """TikTok 发布成功后自动打开 Studio 内容页同步最新作品数据。"""
+    try:
+        if not isinstance(result, dict) or not result.get("success"):
+            return
+
+        platform = str(task_data.get("platform") or "").strip().lower()
+        platform_name = {
+            "1": "xiaohongshu",
+            "2": "channels",
+            "3": "douyin",
+            "4": "kuaishou",
+            "5": "bilibili",
+            "6": "tiktok",
+        }.get(platform, platform)
+        if platform_name != "tiktok":
+            return
+
+        account_id = str(task_data.get("account_id") or result.get("account_id") or "").strip()
+        cookie_file = str(task_data.get("cookie_file") or "").strip()
+        if not account_id:
+            logger.warning("[TikTok Sync] Missing account_id after publish; skip Studio sync")
+            return
+
+        if not cookie_file:
+            try:
+                from myUtils.cookie_manager import cookie_manager
+
+                account = cookie_manager.get_account_by_id(account_id) or {}
+                cookie_file = str(account.get("cookie_file") or "").strip()
+            except Exception as exc:
+                logger.warning(f"[TikTok Sync] Failed to resolve cookie_file for {account_id}: {exc}")
+
+        if not cookie_file:
+            logger.warning(f"[TikTok Sync] Missing cookie_file for {account_id}; skip Studio sync")
+            return
+
+        from myUtils.video_collector import VideoDataCollector
+
+        collector = VideoDataCollector()
+        # TikTok Studio 的内容页发布后有延迟，先给平台一点刷新时间。
+        await asyncio.sleep(12)
+        last_error = None
+        for attempt in range(1, 4):
+            try:
+                sync_result = await collector.collect_tiktok_data(cookie_file, account_id)
+                if sync_result.get("success"):
+                    logger.info(
+                        f"[TikTok Sync] Studio page sync completed after publish: "
+                        f"account={account_id}, count={sync_result.get('count')}"
+                    )
+                    return
+                last_error = sync_result.get("error") or sync_result
+            except Exception as exc:
+                last_error = exc
+                logger.warning(f"[TikTok Sync] Studio sync attempt {attempt} failed: {exc}")
+            await asyncio.sleep(10)
+
+        logger.warning(f"[TikTok Sync] Studio page sync skipped after retries: {last_error}")
+    except Exception as exc:
+        logger.warning(f"[TikTok Sync] Unexpected error after publish: {exc}")
+
+
+def _update_publish_task_result(task_id: str, result: Dict[str, Any], task_data: Dict):
+    """把发布成功结果回写到 publish_tasks，方便任务详情和后续对账。"""
+    try:
+        if not isinstance(result, dict):
+            return
+
+        video_id = str(result.get("video_id") or "").strip()
+        result_json = json.dumps(result, ensure_ascii=False, default=str)
+        now = now_beijing_iso()
+
+        from fastapi_app.db.session import main_db_pool
+
+        with main_db_pool.get_connection() as db:
+            cursor = db.cursor()
+            cursor.execute("PRAGMA table_info(publish_tasks)")
+            columns = {row[1] for row in cursor.fetchall()}
+
+            updates = []
+            values = []
+
+            if video_id and "video_id" in columns:
+                updates.append("video_id = ?")
+                values.append(video_id)
+
+            if "video_url" in columns:
+                updates.append("video_url = ?")
+                values.append(result.get("video_url") or "")
+            if "title" in columns:
+                updates.append("title = ?")
+                values.append(
+                    str(result.get("title") or task_data.get("title") or "未命名视频").strip()
+                )
+            if "status" in columns:
+                updates.append("status = ?")
+                values.append("success")
+            if "result_metrics" in columns:
+                updates.append("result_metrics = ?")
+                values.append(result_json)
+            if "published_at" in columns:
+                updates.append("published_at = ?")
+                values.append(now)
+            if "completed_at" in columns:
+                updates.append("completed_at = ?")
+                values.append(now)
+            if "error_message" in columns:
+                updates.append("error_message = ?")
+                values.append(None)
+            if "updated_at" in columns:
+                updates.append("updated_at = ?")
+                values.append(now)
+
+            if not updates:
+                return
+
+            cursor.execute(
+                f"UPDATE publish_tasks SET {', '.join(updates)} WHERE celery_task_id = ? OR task_id = ?",
+                values + [task_id, task_id],
+            )
+            db.commit()
+            logger.info(f"[Celery] Updated publish_tasks result for task {task_id}: video_id={video_id}")
+    except Exception as e:
+        logger.warning(f"[Celery] Update publish_tasks result skipped: {e}")
 
 
 def _save_to_manual_tasks(task_id: str, task_data: Dict, error_msg: str):

@@ -10,6 +10,7 @@ from .douyin import DouyinAdapter
 from .kuaishou import KuaishouAdapter
 from .xiaohongshu import XiaohongshuAdapter
 from .tencent import TencentAdapter
+from .tiktok import TikTokAdapter
 
 __all__ = [
     "PlatformAdapter",
@@ -22,4 +23,5 @@ __all__ = [
     "KuaishouAdapter",
     "XiaohongshuAdapter",
     "TencentAdapter",
+    "TikTokAdapter",
 ]

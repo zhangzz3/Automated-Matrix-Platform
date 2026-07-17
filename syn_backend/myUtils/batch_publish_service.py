@@ -35,6 +35,43 @@ class BatchPublishService:
             logger.warning("[BatchPublish] task_manager 参数已弃用，任务已迁移到 Celery")
         self.task_manager = task_manager
 
+    def _resolve_account_proxy(self, account_id: str) -> Optional[Dict[str, str]]:
+        """Return Playwright proxy config for an account bound in the IP pool."""
+        try:
+            from fastapi_app.models.ip_pool import IPProtocol, IPStatus
+            from fastapi_app.services.ip_pool_service import get_ip_pool_service
+
+            service = get_ip_pool_service()
+            ip_obj = service.get_ip_for_account(str(account_id))
+            if not ip_obj:
+                logger.info(f"[Publish Proxy] 账号 {account_id} 未绑定代理IP，使用默认网络")
+                return None
+
+            if str(ip_obj.protocol) == IPProtocol.DIRECT.value:
+                logger.info(f"[Publish Proxy] 账号 {account_id} 绑定本机直连，不使用代理")
+                return None
+
+            if str(ip_obj.status) != IPStatus.AVAILABLE.value:
+                raise ValueError(
+                    f"账号 {account_id} 绑定的代理 {ip_obj.ip}:{ip_obj.port} 当前状态为 {ip_obj.status}，"
+                    "请先在 IP 资源池检测通过后再发布"
+                )
+
+            server = f"{ip_obj.protocol}://{ip_obj.ip}:{ip_obj.port}"
+            proxy: Dict[str, str] = {"server": server}
+            if ip_obj.username:
+                proxy["username"] = ip_obj.username
+            if ip_obj.password:
+                proxy["password"] = ip_obj.password
+
+            logger.info(f"[Publish Proxy] 账号 {account_id} 使用代理: {server}")
+            return proxy
+        except ValueError:
+            raise
+        except Exception as e:
+            logger.warning(f"[Publish Proxy] 解析账号 {account_id} 代理失败，使用默认网络: {e}")
+            return None
+
     async def handle_single_publish(self, data: Dict) -> Dict:
         """处理单个发布任务"""
         platform = data.get('platform')
@@ -103,6 +140,7 @@ class BatchPublishService:
                 or account_info.get("name")
                 or account_id
             )
+            proxy = self._resolve_account_proxy(account_id)
 
             # Fail fast with a clear error if file path is still invalid after resolution.
             try:
@@ -125,6 +163,7 @@ class BatchPublishService:
                 description=description or "",
                 account_id=account_id,
                 account_name=account_name,
+                proxy=proxy,
             )
 
             # 检查结果中是否包含验证码标识
@@ -170,6 +209,9 @@ class BatchPublishService:
                     "account_id": account_id,
                     "platform": platform,
                     "video_url": result.get('video_url'),
+                    "video_id": result.get("video_id") or (result.get("data") or {}).get("video_id") or "",
+                    "title": result.get("title") or (result.get("data") or {}).get("title") or upload_title,
+                    "thumbnail": result.get("thumbnail") or (result.get("data") or {}).get("thumbnail") or thumbnail_path or "",
                     "published_at": now_beijing_iso(),
                     "evidence": evidence,
                     "platform_result": result,

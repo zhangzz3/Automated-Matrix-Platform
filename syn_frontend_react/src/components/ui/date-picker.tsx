@@ -24,10 +24,15 @@ export function DatePicker({
 }: DatePickerProps) {
     const [open, setOpen] = useState(false)
 
-    const selectedDate = value ? new Date(value) : undefined
+    const parseDate = (input?: string) => {
+        if (!input) return undefined
+        const date = new Date(input)
+        return Number.isNaN(date.getTime()) ? undefined : date
+    }
+    const selectedDate = parseDate(value)
 
     const displayValue = value
-        ? format(new Date(value), "yyyy年MM月dd日")
+        ? (selectedDate ? format(selectedDate, "yyyy年MM月dd日") : placeholder)
         : placeholder
 
     return (

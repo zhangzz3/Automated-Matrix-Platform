@@ -30,7 +30,7 @@ from platforms.path_utils import resolve_cookie_file
 
 router = APIRouter(prefix="/analytics", tags=["数据分析"])
 
-DB_PATH: Path = Path(settings.BASE_DIR) / "db" / "database.db"
+DB_PATH: Path = Path(settings.DATABASE_PATH)
 DEFAULT_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
@@ -56,6 +56,114 @@ class CollectPayload(BaseModel):
     account_ids: Optional[List[str]] = Field(None, description="账号ID列表，空为所有有效账号")
     work_ids: Optional[List[str]] = Field(None, description="作品 ID 列表，若提供 platform 则全部使用该平台")
     tasks: Optional[List[CollectTask]] = Field(None, description="自定义任务列表，含平台与作品 ID")
+
+
+def _cleanup_missing_analytics_videos(account_id: str, platform: str, current_video_ids: List[str]) -> int:
+    platform = (platform or "").strip().lower()
+    account_id = str(account_id or "").strip()
+    ids = sorted({str(video_id or "").strip() for video_id in current_video_ids if str(video_id or "").strip()})
+    if not platform or not account_id or not ids:
+        return 0
+
+    placeholders = ",".join("?" for _ in ids)
+    try:
+        import sqlite3
+
+        with sqlite3.connect(DB_PATH) as conn:
+            conn.row_factory = sqlite3.Row
+            cursor = conn.cursor()
+            rows = cursor.execute(
+                f"""
+                SELECT id, video_id
+                FROM video_analytics
+                WHERE platform = ?
+                  AND CAST(account_id AS TEXT) = ?
+                  AND video_id NOT IN ({placeholders})
+                """,
+                [platform, account_id, *ids],
+            ).fetchall()
+            if not rows:
+                return 0
+
+            row_ids = [int(row["id"]) for row in rows]
+            row_placeholders = ",".join("?" for _ in row_ids)
+            history_exists = cursor.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='analytics_history'"
+            ).fetchone()
+            if history_exists:
+                cursor.execute(
+                    f"DELETE FROM analytics_history WHERE video_analytics_id IN ({row_placeholders})",
+                    row_ids,
+                )
+            cursor.execute(
+                f"DELETE FROM video_analytics WHERE id IN ({row_placeholders})",
+                row_ids,
+            )
+            deleted_count = cursor.rowcount
+            conn.commit()
+            return int(deleted_count or 0)
+    except Exception as exc:
+        print(f"[Analytics] stale cleanup failed for {platform}/{account_id}: {exc}")
+        return 0
+
+
+def _cleanup_orphan_account_analytics(platforms: Optional[List[str]] = None) -> int:
+    active_account_ids = {
+        str(account.get("account_id") or "").strip()
+        for account in cookie_manager.list_flat_accounts()
+        if str(account.get("account_id") or "").strip()
+    }
+    if not active_account_ids:
+        return 0
+
+    account_placeholders = ",".join("?" for _ in active_account_ids)
+    params: List[Any] = list(active_account_ids)
+    platform_clause = ""
+    clean_platforms = [str(platform or "").strip().lower() for platform in (platforms or []) if str(platform or "").strip()]
+    if clean_platforms:
+        platform_placeholders = ",".join("?" for _ in clean_platforms)
+        platform_clause = f" AND platform IN ({platform_placeholders})"
+        params.extend(clean_platforms)
+
+    try:
+        import sqlite3
+
+        with sqlite3.connect(DB_PATH) as conn:
+            conn.row_factory = sqlite3.Row
+            cursor = conn.cursor()
+            rows = cursor.execute(
+                f"""
+                SELECT id
+                FROM video_analytics
+                WHERE COALESCE(CAST(account_id AS TEXT), '') <> ''
+                  AND CAST(account_id AS TEXT) NOT IN ({account_placeholders})
+                  {platform_clause}
+                """,
+                params,
+            ).fetchall()
+            if not rows:
+                return 0
+
+            row_ids = [int(row["id"]) for row in rows]
+            row_placeholders = ",".join("?" for _ in row_ids)
+            history_exists = cursor.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='analytics_history'"
+            ).fetchone()
+            if history_exists:
+                cursor.execute(
+                    f"DELETE FROM analytics_history WHERE video_analytics_id IN ({row_placeholders})",
+                    row_ids,
+                )
+            cursor.execute(
+                f"DELETE FROM video_analytics WHERE id IN ({row_placeholders})",
+                row_ids,
+            )
+            deleted_count = cursor.rowcount
+            conn.commit()
+            return int(deleted_count or 0)
+    except Exception as exc:
+        print(f"[Analytics] orphan account cleanup failed: {exc}")
+        return 0
 
 
 
@@ -372,6 +480,7 @@ async def _collect_bilibili_accounts(account_ids: Optional[List[str]] = None) ->
         try:
             pn = 1
             max_pages = 5
+            current_video_ids: List[str] = []
             while pn <= max_pages:
                 payload = await crawler.fetch_user_post_videos(uid=str(uid), pn=pn)
                 vlist = _parse_bilibili_vlist(payload)
@@ -405,7 +514,12 @@ async def _collect_bilibili_accounts(account_ids: Optional[List[str]] = None) ->
                         "raw_data": item,
                     }
                     upsert_video_analytics_by_key(DB_PATH, platform="bilibili", video_id=str(video_id), data=record)
+                    current_video_ids.append(str(video_id))
                 pn += 1
+            if current_video_ids:
+                deleted_count = _cleanup_missing_analytics_videos(account_id, "bilibili", current_video_ids)
+                if deleted_count:
+                    print(f"[Bilibili] cleaned {deleted_count} stale videos for account={account_id}")
             success += 1
         except Exception as exc:  # noqa: BLE001
             failed.append({"account_id": account_id, "error": str(exc)})
@@ -468,6 +582,7 @@ async def _collect_douyin_tiktok_accounts(
 
         cursor = 0
         pages = 0
+        current_video_ids: List[str] = []
         try:
             while pages < max_pages:
                 pages += 1
@@ -505,12 +620,17 @@ async def _collect_douyin_tiktok_accounts(
                         "raw_data": item,
                     }
                     upsert_video_analytics_by_key(DB_PATH, platform="douyin", video_id=str(video_id), data=record)
+                    current_video_ids.append(str(video_id))
 
                 data = payload.get("data") if isinstance(payload, dict) else {}
                 has_more = data.get("has_more") if isinstance(data, dict) else None
                 cursor = data.get("max_cursor", cursor + page_size) if isinstance(data, dict) else cursor + page_size
                 if not has_more:
                     break
+            if current_video_ids:
+                deleted_count = _cleanup_missing_analytics_videos(account_id, "douyin", current_video_ids)
+                if deleted_count:
+                    print(f"[Douyin] cleaned {deleted_count} stale videos for account={account_id}")
             success += 1
         except Exception as exc:  # noqa: BLE001
             failed.append({"account_id": account_id, "error": str(exc)})
@@ -518,7 +638,8 @@ async def _collect_douyin_tiktok_accounts(
     return {"success": success, "failed": len(failed), "errors": failed}
 
 
-COLLECTOR_PLATFORMS = {"douyin", "bilibili", "xiaohongshu", "kuaishou", "channels"}
+COLLECTOR_PLATFORMS = {"douyin", "bilibili", "xiaohongshu", "kuaishou", "channels", "tiktok"}
+PLATFORM_COLLECT_TIMEOUT_SECONDS = 120
 PLATFORM_LABELS = {
     "all": "全部平台",
     "douyin": "抖音",
@@ -526,6 +647,7 @@ PLATFORM_LABELS = {
     "xiaohongshu": "小红书",
     "kuaishou": "快手",
     "channels": "视频号",
+    "tiktok": "TikTok",
 }
 
 
@@ -543,6 +665,64 @@ def _collection_counts(result: Dict[str, Any]) -> Dict[str, int]:
     if total == 0:
         total = success + failed
     return {"total": total, "success": success, "failed": failed}
+
+
+def _account_count_for_platform(platform: str, account_ids: Optional[List[str]] = None) -> int:
+    wanted = set(account_ids or [])
+    total = 0
+    for account in cookie_manager.list_flat_accounts():
+        if account.get("status") != "valid":
+            continue
+        if wanted and account.get("account_id") not in wanted:
+            continue
+        if str(account.get("platform") or "").lower() == platform:
+            total += 1
+    return total
+
+
+async def _collect_platform_data_with_timeout(
+    platform: str,
+    account_ids: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    try:
+        return await asyncio.wait_for(
+            _collect_platform_data(platform, account_ids=account_ids),
+            timeout=PLATFORM_COLLECT_TIMEOUT_SECONDS,
+        )
+    except asyncio.TimeoutError:
+        label = PLATFORM_LABELS.get(platform, platform)
+        total = _account_count_for_platform(platform, account_ids=account_ids)
+        error = f"{label}采集超时（超过 {PLATFORM_COLLECT_TIMEOUT_SECONDS} 秒），已跳过该平台"
+        return {
+            "total": total,
+            "success": 0,
+            "failed": total or 1,
+            "details": [
+                {
+                    "platform": platform,
+                    "success": False,
+                    "error": error,
+                }
+            ],
+            "error": error,
+        }
+    except Exception as exc:  # noqa: BLE001
+        label = PLATFORM_LABELS.get(platform, platform)
+        total = _account_count_for_platform(platform, account_ids=account_ids)
+        error = f"{label}采集失败: {exc}"
+        return {
+            "total": total,
+            "success": 0,
+            "failed": total or 1,
+            "details": [
+                {
+                    "platform": platform,
+                    "success": False,
+                    "error": error,
+                }
+            ],
+            "error": error,
+        }
 
 
 def _first_collection_error(result: Dict[str, Any]) -> Optional[str]:
@@ -605,6 +785,8 @@ async def _collect_platform_data(
         return await _collect_kuaishou_mediacrawler_accounts(account_ids=account_ids)
     if platform == "channels":
         return await _collect_local_collector_accounts("channels", account_ids=account_ids)
+    if platform == "tiktok":
+        return await _collect_local_collector_accounts("tiktok", account_ids=account_ids)
     raise HTTPException(status_code=501, detail=f"{platform} analytics collection is not implemented")
 
 
@@ -669,6 +851,8 @@ async def get_analytics(
 
         # Build account_ids list from accounts param
         account_ids = accounts
+        cleanup_platforms = platforms if platforms else ([platform] if platform and platform != "all" else None)
+        _cleanup_orphan_account_analytics(cleanup_platforms)
 
         summary = get_analytics_summary(DB_PATH, startDate, endDate, platforms=platforms, account_ids=account_ids)
         videos = get_analytics_videos(DB_PATH, startDate, endDate, limit, platforms=platforms, account_ids=account_ids)
@@ -841,9 +1025,15 @@ async def collect_analytics(payload: Optional[CollectPayload] = Body(default=Non
             "error": "没有找到可采集的有效账号",
         }
 
+    platform_results = await asyncio.gather(
+        *[
+            _collect_platform_data_with_timeout(platform, account_ids=account_ids)
+            for platform in platforms
+        ]
+    )
+
     combined: Dict[str, Any] = {"total": 0, "success": 0, "failed": 0, "details": []}
-    for platform in platforms:
-        result = await _collect_platform_data(platform, account_ids=account_ids)
+    for platform, result in zip(platforms, platform_results):
         counts = _collection_counts(result)
         combined["total"] += counts["total"]
         combined["success"] += counts["success"]
@@ -864,7 +1054,7 @@ async def collect_platform(platform: str, payload: Optional[CollectPayload] = Bo
     platform = (platform or "").lower()
     account_ids = payload.account_ids if payload else None
 
-    result = await _collect_platform_data(platform, account_ids=account_ids)
+    result = await _collect_platform_data_with_timeout(platform, account_ids=account_ids)
     return _collection_response(platform, result)
 
 

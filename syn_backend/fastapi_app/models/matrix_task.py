@@ -22,7 +22,7 @@ class TaskStatus(str, Enum):
 class MatrixTask(BaseModel):
     """矩阵发布任务"""
     task_id: str = Field(default_factory=lambda: str(uuid4()))
-    platform: str = Field(..., description="平台标识 (douyin/kuaishou/xiaohongshu/channels/bilibili)")
+    platform: str = Field(..., description="平台标识 (douyin/kuaishou/xiaohongshu/channels/bilibili/tiktok)")
     account_id: str = Field(..., description="账号ID")
     material_id: str = Field(..., description="素材ID")
     material_path: Optional[str] = Field(None, description="素材路径")

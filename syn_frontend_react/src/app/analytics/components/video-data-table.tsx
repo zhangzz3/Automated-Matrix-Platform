@@ -18,9 +18,10 @@ import {
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Badge } from "@/components/ui/badge"
-import { ExternalLink, ArrowUpDown, ChevronDown, Eye, SlidersHorizontal, ArrowUp, ArrowDown } from "lucide-react"
+import { ExternalLink, ArrowUpDown, ChevronDown, Eye, SlidersHorizontal, ArrowUp, ArrowDown, Video } from "lucide-react"
 import { format } from "date-fns"
 import { VideoAnalytics } from "../types"
+import { backendBaseUrl } from "@/lib/env"
 
 interface VideoDataTableProps {
     data: VideoAnalytics[]
@@ -30,6 +31,43 @@ interface VideoDataTableProps {
 type SortConfig = {
     key: keyof VideoAnalytics | null
     direction: 'asc' | 'desc'
+}
+
+function safeFormatDate(value: unknown) {
+    if (typeof value !== "string" || !value.trim()) return "-"
+    const date = new Date(value)
+    if (Number.isNaN(date.getTime())) return "-"
+    return format(date, 'yyyy-MM-dd HH:mm')
+}
+
+function normalizeThumbnailUrl(raw: unknown) {
+    const url = String(raw || "").trim()
+    if (!url) return ""
+    if (url.startsWith("http://") || url.startsWith("https://")) return url
+    if (url.startsWith("/getFile")) return `${backendBaseUrl}${url}`
+    return `${backendBaseUrl}/getFile?filename=${encodeURIComponent(url)}`
+}
+
+function VideoThumbnail({ src, alt }: { src: string; alt: string }) {
+    const [failed, setFailed] = useState(false)
+
+    if (!src || failed) {
+        return (
+            <div className="flex h-full w-full items-center justify-center bg-neutral-800 text-white/35">
+                <Video className="h-4 w-4" />
+            </div>
+        )
+    }
+
+    return (
+        <img
+            src={src}
+            alt={alt}
+            className="h-full w-full object-cover"
+            referrerPolicy="no-referrer"
+            onError={() => setFailed(true)}
+        />
+    )
 }
 
 export function VideoDataTable({ data, isLoading }: VideoDataTableProps) {
@@ -64,24 +102,29 @@ export function VideoDataTable({ data, isLoading }: VideoDataTableProps) {
         if (searchQuery) {
             const query = searchQuery.toLowerCase()
             filtered = filtered.filter(item =>
-                item.title.toLowerCase().includes(query) ||
-                item.videoId.toLowerCase().includes(query)
+                String(item.title ?? "").toLowerCase().includes(query) ||
+                String(item.videoId ?? "").toLowerCase().includes(query)
             )
         }
 
         // Sort
         if (sortConfig.key) {
             filtered.sort((a, b) => {
-                // Handle potential undefined values safely
                 const aValue = a[sortConfig.key!]
                 const bValue = b[sortConfig.key!]
+                const aComparable = sortConfig.key === "publishDate"
+                    ? (aValue ? new Date(String(aValue)).getTime() : 0)
+                    : (typeof aValue === "number" ? aValue : Number(aValue) || 0)
+                const bComparable = sortConfig.key === "publishDate"
+                    ? (bValue ? new Date(String(bValue)).getTime() : 0)
+                    : (typeof bValue === "number" ? bValue : Number(bValue) || 0)
 
-                if (aValue === undefined && bValue === undefined) return 0
-                if (aValue === undefined) return 1
-                if (bValue === undefined) return -1
+                if (Number.isNaN(aComparable) && Number.isNaN(bComparable)) return 0
+                if (Number.isNaN(aComparable)) return 1
+                if (Number.isNaN(bComparable)) return -1
 
-                if (aValue < bValue) return sortConfig.direction === 'asc' ? -1 : 1
-                if (aValue > bValue) return sortConfig.direction === 'asc' ? 1 : -1
+                if (aComparable < bComparable) return sortConfig.direction === 'asc' ? -1 : 1
+                if (aComparable > bComparable) return sortConfig.direction === 'asc' ? 1 : -1
                 return 0
             })
         }
@@ -216,15 +259,14 @@ export function VideoDataTable({ data, isLoading }: VideoDataTableProps) {
                                         <TableCell>
                                             <div className="flex items-center gap-3">
                                                 <div className="relative w-16 h-9 rounded overflow-hidden bg-neutral-800 shrink-0 border border-white/10">
-                                                    <img
-                                                        src={video.thumbnail || '/placeholder-video.png'}
-                                                        alt={video.title}
-                                                        className="w-full h-full object-cover"
+                                                    <VideoThumbnail
+                                                        src={normalizeThumbnailUrl(video.thumbnail)}
+                                                        alt={String(video.title || "未命名视频")}
                                                     />
                                                 </div>
                                                 <div className="max-w-[200px]">
-                                                    <p className="text-sm font-medium truncate text-white/90" title={video.title}>{video.title}</p>
-                                                    <p className="text-xs text-white/40 mt-0.5 truncate">ID: {video.videoId}</p>
+                                                    <p className="text-sm font-medium truncate text-white/90" title={String(video.title || "未命名视频")}>{String(video.title || "未命名视频")}</p>
+                                                    <p className="text-xs text-white/40 mt-0.5 truncate">ID: {String(video.videoId || "-")}</p>
                                                 </div>
                                             </div>
                                         </TableCell>
@@ -248,10 +290,10 @@ export function VideoDataTable({ data, isLoading }: VideoDataTableProps) {
                                     )}
                                     {visibleColumns.platform && (
                                         <TableCell>
-                                            <Badge variant="outline" className="bg-white/5 border-white/10 text-white/70 hover:bg-white/10">
-                                                {video.platform}
-                                            </Badge>
-                                        </TableCell>
+                                                <Badge variant="outline" className="bg-white/5 border-white/10 text-white/70 hover:bg-white/10">
+                                                    {String(video.platform || "-")}
+                                                </Badge>
+                                            </TableCell>
                                     )}
                                     {visibleColumns.playCount && (
                                         <TableCell className="font-medium text-blue-400/90">{formatNumber(video.playCount)}</TableCell>
@@ -267,7 +309,7 @@ export function VideoDataTable({ data, isLoading }: VideoDataTableProps) {
                                     )}
                                     {visibleColumns.publishDate && (
                                         <TableCell className="text-sm text-white/50 font-mono">
-                                            {format(new Date(video.publishDate), 'yyyy-MM-dd HH:mm')}
+                                            {safeFormatDate(video.publishDate)}
                                         </TableCell>
                                     )}
                                     {visibleColumns.action && (

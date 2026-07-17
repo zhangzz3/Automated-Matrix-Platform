@@ -1,8 +1,6 @@
 'use client'
 
 import React, { useState, Suspense } from "react"
-import { usePathname } from "next/navigation"
-import { HermesEmbeddedHost } from "@/components/hermes/hermes-embedded-host"
 import { SidebarNew } from "@/components/layout/sidebar-new"
 import { NavbarNew } from "@/components/layout/navbar-new"
 import { PublishOtpDialog } from "@/components/publish/publish-otp-dialog"
@@ -11,8 +9,6 @@ import { Sheet, SheetContent } from "@/components/ui/sheet"
 export function AppShell({ children }: { children: React.ReactNode }) {
   const [collapsed, setCollapsed] = useState(false)
   const [mobileNavOpen, setMobileNavOpen] = useState(false)
-  const pathname = usePathname()
-  const hermesActive = pathname === "/ai-agent"
 
   return (
     <div className="relative flex h-screen w-screen overflow-hidden bg-black text-foreground selection:bg-white/20 selection:text-white md:min-h-screen md:w-full">
@@ -26,20 +22,24 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
       {/* Desktop sidebar */}
       <div className="hidden md:flex">
-        <SidebarNew collapsed={collapsed} setCollapsed={setCollapsed} className="z-20" />
+        <Suspense fallback={<div className="z-20 h-screen w-[280px] border-r border-white/10 bg-black" />}>
+          <SidebarNew collapsed={collapsed} setCollapsed={setCollapsed} className="z-20" />
+        </Suspense>
       </div>
 
       {/* Mobile sidebar (sheet) */}
       <div className="md:hidden">
         <Sheet open={mobileNavOpen} onOpenChange={setMobileNavOpen}>
           <SheetContent side="left" className="p-0 bg-black border-white/10">
-            <SidebarNew
-              collapsed={false}
-              setCollapsed={() => { }}
-              showCollapseToggle={false}
-              onNavigate={() => setMobileNavOpen(false)}
-              className="border-r border-white/5"
-            />
+            <Suspense fallback={<div className="h-screen w-[280px] bg-black" />}>
+              <SidebarNew
+                collapsed={false}
+                setCollapsed={() => { }}
+                showCollapseToggle={false}
+                onNavigate={() => setMobileNavOpen(false)}
+                className="border-r border-white/5"
+              />
+            </Suspense>
           </SheetContent>
         </Sheet>
       </div>
@@ -50,11 +50,10 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         </Suspense>
         <main className="relative flex-1 overflow-y-auto p-0">
           <Suspense fallback={null}>
-            <div className={hermesActive ? "hidden" : "mx-auto w-full animate-in fade-in slide-in-from-bottom-4 duration-700"}>
+            <div className="mx-auto w-full animate-in fade-in slide-in-from-bottom-4 duration-700">
               {children}
             </div>
           </Suspense>
-          <HermesEmbeddedHost active={hermesActive} />
         </main>
       </div>
       <PublishOtpDialog />

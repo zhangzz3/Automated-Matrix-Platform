@@ -10,15 +10,59 @@ const platformDisplay: Record<string, string> = {
   "3": "抖音",
   "4": "快手",
   "5": "B站",
+  "6": "TikTok",
 }
 
-const normalizeStatus = (value: unknown, hasSchedule: boolean): TaskStatus => {
+const normalizeScheduleValue = (value: unknown): string | undefined => {
+  if (value === null || value === undefined) return undefined
+  const text = String(value).trim()
+  if (!text || text === "0" || text.toLowerCase() === "null" || text.toLowerCase() === "undefined") {
+    return undefined
+  }
+  return text
+}
+
+const resolveSchedule = (...values: unknown[]): string | undefined => {
+  for (const value of values) {
+    const schedule = normalizeScheduleValue(value)
+    if (schedule) return schedule
+  }
+  return undefined
+}
+
+const parseScheduleTime = (value?: string): number | undefined => {
+  if (!value) return undefined
+  const normalized = value.includes("T") ? value : value.replace(" ", "T")
+  const time = new Date(normalized).getTime()
+  return Number.isFinite(time) ? time : undefined
+}
+
+const isFutureSchedule = (value?: string) => {
+  const scheduleTime = parseScheduleTime(value)
+  return typeof scheduleTime === "number" && scheduleTime > Date.now()
+}
+
+const parseJsonRecord = (value: unknown): Record<string, unknown> => {
+  if (!value) return {}
+  if (typeof value === "object") return value as Record<string, unknown>
+  if (typeof value !== "string") return {}
+  try {
+    const parsed = JSON.parse(value)
+    return parsed && typeof parsed === "object" ? parsed as Record<string, unknown> : {}
+  } catch {
+    return {}
+  }
+}
+
+const normalizeStatus = (value: unknown, schedule?: string): TaskStatus => {
   const raw = typeof value === "string" ? value.toLowerCase() : ""
-  if (raw === "success" || raw === "published" || raw === "done") return "success"
   if (raw === "error" || raw === "failed" || raw === "fail") return "error"
   if (raw === "cancelled") return "cancelled"
+  if (raw === "success" || raw === "published" || raw === "done") {
+    return isFutureSchedule(schedule) ? "scheduled" : "success"
+  }
   if (raw === "running") return "running"
-  if (hasSchedule) return "scheduled"
+  if (raw === "scheduled") return "scheduled"
   return "pending"
 }
 
@@ -30,6 +74,7 @@ const resolvePlatformName = (value: unknown): string => {
   if (lower.includes("kuaishou")) return "快手"
   if (lower.includes("hongshu") || lower.includes("redbook") || lower.includes("xhs")) return "小红书"
   if (lower.includes("bili")) return "B站"
+  if (lower.includes("tiktok") || lower === "tk") return "TikTok"
   if (lower.includes("video") || lower.includes("channel") || lower.includes("shipin")) return "视频号"
   return key || "未知平台"
 }
@@ -109,8 +154,16 @@ const fetchMaterialsMap = async () => {
 
 const formatTaskQueueRow = (row: any, accountMap: Map<string, string>, materialMap: Map<string, string>): TaskRecord => {
   const payload = row?.data && typeof row.data === "object" ? (row.data as Record<string, unknown>) : {}
-  const schedule = (payload.schedule_time as string) ?? (payload.scheduleTime as string)
-  const status = normalizeStatus(row?.status, Boolean(schedule))
+  const schedule = resolveSchedule(
+    payload.schedule_time,
+    payload.scheduleTime,
+    payload.scheduled_at,
+    payload.scheduledAt,
+    payload.not_before,
+    payload.publish_date,
+    payload.publishDate
+  )
+  const status = normalizeStatus(row?.status, schedule)
   const platformRaw = payload.platform ?? payload.platform_code ?? payload.platformCode ?? row?.task_type
 
   const materialId = String(payload.material_id ?? payload.file_id ?? payload.video_path ?? payload.file_path ?? payload.material ?? "")
@@ -162,14 +215,7 @@ const fetchTaskQueueRecords = async (accountMap: Map<string, string>, materialMa
     const tasks = rows.map(row => formatTaskQueueRow(row, accountMap, materialMap))
     console.log("[fetchTaskQueueRecords] Formatted tasks count:", tasks.length)
 
-    const rawSummary = payload?.summary
-    const summary = rawSummary ? {
-      scheduled: rawSummary.scheduled ?? 0,
-      success: rawSummary.success ?? rawSummary.completed ?? 0,
-      error: rawSummary.error ?? rawSummary.failed ?? 0,
-      pending: (rawSummary.pending ?? 0) + (rawSummary.retry ?? 0) + (rawSummary.queued ?? 0),
-      total: rawSummary.total ?? tasks.length
-    } : buildSummaryFromTasks(tasks)
+    const summary = buildSummaryFromTasks(tasks)
 
     console.log("[fetchTaskQueueRecords] Final summary:", summary)
     return { tasks, summary }
@@ -203,8 +249,24 @@ const fetchPublishHistory = async (accountMap: Map<string, string>, materialMap:
     const tasks: TaskRecord[] = rows.map((row) => {
       const platform = String(row?.platform ?? "")
       const platformName = platformDisplay[platform] || platform || "未知平台"
-      const schedule = (row?.schedule_time as string) || undefined
-      const status = normalizeStatus(row?.status, Boolean(schedule))
+      const taskData = parseJsonRecord(row?.task_data)
+      const schedule = resolveSchedule(
+        row?.schedule_time,
+        row?.scheduleTime,
+        row?.scheduled_at,
+        row?.scheduledAt,
+        row?.not_before,
+        row?.publish_date,
+        row?.publishDate,
+        taskData.schedule_time,
+        taskData.scheduleTime,
+        taskData.scheduled_at,
+        taskData.scheduledAt,
+        taskData.not_before,
+        taskData.publish_date,
+        taskData.publishDate
+      )
+      const status = normalizeStatus(row?.status, schedule)
 
       const accountId = String(row?.account_id ?? "")
       const materialId = String(row?.material_id ?? "")

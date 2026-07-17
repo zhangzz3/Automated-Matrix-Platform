@@ -24,7 +24,9 @@ const PLATFORMS = [
     { value: "douyin", label: "抖音", icon: "/Tiktok.svg" },
     { value: "xiaohongshu", label: "小红书", icon: "/xiaoHongShu.svg" },
     { value: "kuaishou", label: "快手", icon: "/kuaiShou.svg" },
-    { value: "bilibili", label: "B站", icon: "/Bilibili.svg" },
+    { value: "bilibili", label: "B站", icon: "/bilibili.svg" },
+    { value: "channels", label: "视频号", icon: "/shiPingHao.svg" },
+    { value: "tiktok", label: "TikTok", icon: "/Tiktok.svg" },
 ]
 
 const TIME_PRESETS = [
@@ -77,12 +79,13 @@ export default function AnalyticsPage() {
     const accounts = useMemo(() => {
         if (Array.isArray(accountsData)) return accountsData
         if (Array.isArray((accountsData as any)?.data)) return (accountsData as any).data
+        if (Array.isArray((accountsData as any)?.items)) return (accountsData as any).items
         return []
     }, [accountsData])
 
     const accountIdOf = useCallback((account: any) => {
-        // Backend returns 'id' field (e.g., "account_1767686579461")
-        const result = String(account?.id ?? "").trim()
+        // Backend may return id/account_id depending on the source.
+        const result = String(account?.id ?? account?.account_id ?? account?.accountId ?? "").trim()
         return result
     }, [])
 
@@ -91,7 +94,7 @@ export default function AnalyticsPage() {
 
     useEffect(() => {
         if (accounts.length === 0 || initializedRef.current) return
-        const defaultPlatforms = PLATFORMS.map((platform) => platform.value)
+        const defaultPlatforms = Array.from(new Set(accounts.map((account: any) => account.platform).filter(Boolean)))
         const defaultAccountIds = accounts
             .filter((account: any) => defaultPlatforms.includes(account.platform))
             .map(accountIdOf)
@@ -109,9 +112,11 @@ export default function AnalyticsPage() {
             return []
         }
         // Filter by selected platforms
-        return accounts.filter((account: any) =>
-            selectedPlatforms.includes(account.platform)
-        )
+        return accounts.filter((account: any) => {
+            const platformValue = typeof account?.platform === "string" ? account.platform.trim().toLowerCase() : ""
+            const accountId = accountIdOf(account)
+            return selectedPlatforms.includes(platformValue) && Boolean(accountId)
+        })
     }, [accounts, selectedPlatforms])
 
     const accountIds = useMemo(
@@ -133,10 +138,15 @@ export default function AnalyticsPage() {
 
     // Get account display name
     const getAccountDisplayName = useCallback((account: any) => {
-        return (account.original_name && account.original_name.trim()) ||
-            (account.name && !account.name.startsWith("account_") ? account.name : null) ||
-            account.user_id ||
-            account.account_id
+        const originalName = typeof account?.original_name === "string" ? account.original_name.trim() : ""
+        const name = typeof account?.name === "string" ? account.name.trim() : ""
+        const userId = typeof account?.user_id === "string" ? account.user_id.trim() : ""
+        const accountId = typeof account?.account_id === "string" ? account.account_id.trim() : ""
+        return originalName ||
+            (name && !name.startsWith("account_") ? name : "") ||
+            userId ||
+            accountId ||
+            "未命名账号"
     }, [])
 
     // 根据时间预设自动计算日期
@@ -213,6 +223,21 @@ export default function AnalyticsPage() {
 
     const videos: VideoAnalytics[] = analyticsData?.videos || []
     const chartData = analyticsData?.chartData || []
+    const safeChartData = useMemo(() => {
+        return chartData.filter((item: any) => {
+            const dateValue = item?.date
+            return typeof dateValue === "string" && dateValue.trim() && !Number.isNaN(Date.parse(dateValue))
+        })
+    }, [chartData])
+    const safeVideos = useMemo(() => {
+        return videos.map((video: any) => ({
+            ...video,
+            title: String(video?.title || "未命名视频"),
+            videoId: String(video?.videoId || "-"),
+            publishDate: typeof video?.publishDate === "string" ? video.publishDate : "",
+            platform: String(video?.platform || "-"),
+        }))
+    }, [videos])
 
     const handleExport = async (format: 'csv' | 'excel') => {
         try {
@@ -317,7 +342,7 @@ export default function AnalyticsPage() {
         const keyword = accountSearchKeyword.toLowerCase()
         return filteredAccounts.filter((acc: any) => {
             const displayName = getAccountDisplayName(acc).toLowerCase()
-            const userId = (acc.user_id || "").toLowerCase()
+            const userId = String(acc?.user_id ?? "").toLowerCase()
             return displayName.includes(keyword) || userId.includes(keyword)
         })
     }, [filteredAccounts, accountSearchKeyword, getAccountDisplayName])
@@ -330,8 +355,18 @@ export default function AnalyticsPage() {
     const totalDrawerPages = Math.ceil(drawerFilteredAccounts.length / accountDrawerPerPage)
 
     const selectedAccountsList = useMemo(() => {
-        return accounts.filter((acc: any) => selectedAccounts.includes(accountIdOf(acc)))
+        return accounts
+            .filter((acc: any) => selectedAccounts.includes(accountIdOf(acc)))
+            .map((acc: any) => ({
+                ...acc,
+                platform: typeof acc?.platform === "string" ? acc.platform.trim().toLowerCase() : "",
+                user_id: String(acc?.user_id ?? ""),
+                avatar: typeof acc?.avatar === "string" ? acc.avatar : "",
+                name: typeof acc?.name === "string" ? acc.name : "",
+            }))
     }, [accounts, selectedAccounts, accountIdOf])
+
+    const hasSelectedPlatformAccounts = accountIds.length > 0
 
     return (
         <div className="space-y-8 px-4 py-4 md:px-6 md:py-6">
@@ -434,7 +469,7 @@ export default function AnalyticsPage() {
             </div>
 
             {/* Empty State or Data */}
-            {selectedAccounts.length === 0 ? (
+            {selectedAccounts.length === 0 || !hasSelectedPlatformAccounts ? (
                 <Card className="border-white/10 bg-black/40">
                     <CardContent className="py-16">
                         <div className="text-center space-y-4">
@@ -444,7 +479,7 @@ export default function AnalyticsPage() {
                             <div>
                                 <h3 className="text-lg font-semibold text-white/80 mb-2">请选择账号查看数据</h3>
                                 <p className="text-sm text-white/50 mb-4">
-                                    点击右上角&quot;筛选账号&quot;按钮选择要分析的账号
+                                    当前筛选平台下没有可用账号，请点击右上角&quot;筛选账号&quot;重新选择
                                 </p>
                                 <Button
                                     variant="outline"
@@ -525,7 +560,7 @@ export default function AnalyticsPage() {
                         </CardHeader>
                         <CardContent>
                             <AnalyticsChart
-                                data={chartData}
+                                data={safeChartData}
                                 dataKey={metricConfig[chartMetric].key}
                                 color={metricConfig[chartMetric].color}
                                 title={metricConfig[chartMetric].label}
@@ -544,7 +579,7 @@ export default function AnalyticsPage() {
                             </div>
                         </CardHeader>
                         <CardContent>
-                            <VideoDataTable data={videos} isLoading={isLoading} />
+                            <VideoDataTable data={safeVideos} isLoading={isLoading} />
                         </CardContent>
                     </Card>
                 </>
@@ -554,9 +589,9 @@ export default function AnalyticsPage() {
             <Sheet open={accountDrawerOpen} onOpenChange={setAccountDrawerOpen}>
                 <SheetContent
                     side="right"
-                    className="w-[95vw] sm:w-[90vw] lg:w-[75vw] xl:w-[700px] sm:max-w-none bg-neutral-900 border-white/10 text-white overflow-w-auto"
+                    className="flex h-screen w-[95vw] flex-col overflow-hidden bg-neutral-900 text-white sm:w-[90vw] sm:max-w-none lg:w-[75vw] xl:w-[700px] border-white/10"
                 >
-                    <SheetHeader>
+                    <SheetHeader className="shrink-0">
                         <SheetTitle className="text-white">选择账号</SheetTitle>
                         <SheetDescription className="text-white/60">
                             {selectedPlatforms.length === 0
@@ -565,7 +600,7 @@ export default function AnalyticsPage() {
                         </SheetDescription>
                     </SheetHeader>
 
-                    <div className="mt-6 space-y-4">
+                    <div className="mt-6 flex min-h-0 flex-1 flex-col gap-4">
                         {/* Platform Filter */}
                         <div className="space-y-3">
                             <Label className="text-sm text-white/70">平台筛选</Label>
@@ -642,8 +677,8 @@ export default function AnalyticsPage() {
                         </div>
 
                         {/* Account Table */}
-                        <div className="border border-white/10 rounded-lg overflow-hidden">
-                            <div className="bg-black/40">
+                        <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-lg border border-white/10">
+                            <div className="shrink-0 bg-black/40">
                                 <div className="grid grid-cols-[40px_60px_1fr_150px_100px_60px] gap-3 px-4 py-3 text-xs font-medium text-white/60 border-b border-white/10">
                                     <div className="text-center">#</div>
                                     <div>头像</div>
@@ -655,12 +690,16 @@ export default function AnalyticsPage() {
                             </div>
 
                             {drawerPaginatedAccounts.length > 0 ? (
-                                <div className="divide-y divide-white/10">
+                                <div className="min-h-0 flex-1 divide-y divide-white/10 overflow-y-auto overscroll-contain pr-1">
                                     {drawerPaginatedAccounts.map((account: any, index: number) => {
                                         const accountId = accountIdOf(account)
                                         const isSelected = selectedAccounts.includes(accountId)
                                         const displayName = getAccountDisplayName(account)
+                                        const platformValue = typeof account?.platform === "string" ? account.platform.trim().toLowerCase() : "tiktok"
                                         const globalIndex = (accountDrawerPage - 1) * accountDrawerPerPage + index + 1
+                                        const fallbackAvatar = displayName ? displayName.slice(0, 1) : "A"
+                                        const platformIcon = PLATFORMS.find(p => p.value === platformValue)?.icon ?? "/Tiktok.svg"
+                                        const platformLabel = PLATFORMS.find(p => p.value === platformValue)?.label || platformValue
 
                                         return (
                                             <div
@@ -674,7 +713,7 @@ export default function AnalyticsPage() {
                                                 <div className="text-center text-xs text-white/40">{globalIndex}</div>
                                                 <div className="relative w-10 h-10">
                                                     <div className="w-10 h-10 rounded-full bg-neutral-800 flex items-center justify-center border border-white/10 overflow-hidden">
-                                                        {account.avatar ? (
+                                                        {typeof account?.avatar === "string" && account.avatar.trim() ? (
                                                             <img
                                                                 src={account.avatar}
                                                                 alt={displayName}
@@ -682,13 +721,13 @@ export default function AnalyticsPage() {
                                                                 referrerPolicy="no-referrer"
                                                             />
                                                         ) : (
-                                                            <span className="text-sm font-medium">{displayName.slice(0, 1)}</span>
+                                                            <span className="text-sm font-medium">{fallbackAvatar}</span>
                                                         )}
                                                     </div>
                                                     <div className="absolute -bottom-0.5 -right-0.5 w-4 h-4 rounded-full bg-neutral-900 border border-white/10 flex items-center justify-center p-0.5">
                                                         <Image
-                                                            src={PLATFORMS.find(p => p.value === account.platform)?.icon ?? "/Tiktok.svg"}
-                                                            alt={account.platform}
+                                                            src={platformIcon}
+                                                            alt={platformLabel}
                                                             width={12}
                                                             height={12}
                                                             className="object-contain"
@@ -698,9 +737,9 @@ export default function AnalyticsPage() {
                                                 <div className={cn("text-sm font-medium truncate", isSelected ? "text-primary" : "text-white")}>
                                                     {displayName}
                                                 </div>
-                                                <div className="text-xs truncate text-white/50">{account.user_id || "未知"}</div>
+                                                <div className="text-xs truncate text-white/50">{typeof account?.user_id === "string" && account.user_id.trim() ? account.user_id : "未知"}</div>
                                                 <div className="text-xs truncate text-white/60">
-                                                    {PLATFORMS.find(p => p.value === account.platform)?.label || account.platform}
+                                                    {platformLabel}
                                                 </div>
                                                 <div className="flex justify-center">
                                                     <div
@@ -758,7 +797,7 @@ export default function AnalyticsPage() {
                         )}
 
                         {/* Footer Actions */}
-                        <div className="flex items-center justify-end gap-3 pt-4 border-t border-white/10">
+                        <div className="flex shrink-0 items-center justify-end gap-3 border-t border-white/10 pt-4">
                             <Button
                                 variant="ghost"
                                 onClick={() => setAccountDrawerOpen(false)}

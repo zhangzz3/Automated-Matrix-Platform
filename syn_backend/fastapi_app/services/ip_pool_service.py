@@ -5,12 +5,11 @@ import json
 from pathlib import Path
 from typing import List, Optional, Dict
 from datetime import datetime
-import random
-import asyncio
 import httpx
+import time
 
 from fastapi_app.models.ip_pool import (
-    ProxyIP, IPStatus, IPSourceType, AddIPRequest, IPStatsResponse
+    ProxyIP, IPStatus, IPSourceType, AddIPRequest, IPStatsResponse, IPProtocol
 )
 from fastapi_app.core.logger import logger
 
@@ -46,9 +45,81 @@ class IPPoolService:
                 json.dump(data, f, indent=2, ensure_ascii=False)
         except Exception as e:
             logger.error(f"保存IP池失败: {e}")
+
+    @staticmethod
+    def _is_direct(ip: ProxyIP) -> bool:
+        return IPPoolService._protocol_value(ip.protocol) == IPProtocol.DIRECT.value
+
+    @staticmethod
+    def _protocol_value(protocol) -> str:
+        if isinstance(protocol, IPProtocol):
+            return protocol.value
+        return str(protocol)
+
+    def _proxy_ips(self) -> List[ProxyIP]:
+        return [ip for ip in self.ips.values() if not self._is_direct(ip)]
+
+    @staticmethod
+    def _playwright_proxy_config(ip: ProxyIP) -> Dict[str, str]:
+        proxy: Dict[str, str] = {"server": f"{ip.protocol}://{ip.ip}:{ip.port}"}
+        if ip.username:
+            proxy["username"] = ip.username
+        if ip.password:
+            proxy["password"] = ip.password
+        return proxy
+
+    async def _check_with_publish_browser(self, ip: ProxyIP) -> bool:
+        """Use the same browser proxy path as publishing for proxy validation."""
+        try:
+            from playwright.async_api import async_playwright
+            from config.conf import APP_ROOT
+
+            proxy = self._playwright_proxy_config(ip)
+            launch_options = {"headless": True, "proxy": proxy}
+            chrome_candidates = sorted((APP_ROOT / "browsers").glob("chromium*/**/chrome.exe"))
+            if chrome_candidates:
+                launch_options["executable_path"] = str(chrome_candidates[-1].resolve())
+
+            async with async_playwright() as p:
+                browser = await p.chromium.launch(**launch_options)
+                try:
+                    page = await browser.new_page()
+                    response = await page.goto(
+                        "https://creator.douyin.com/creator-micro/content/upload",
+                        wait_until="domcontentloaded",
+                        timeout=30000,
+                    )
+                    title = await page.title()
+                    status_code = response.status if response else 0
+                    healthy = 200 <= status_code < 500 and bool(title)
+                    if healthy:
+                        logger.info(
+                            f"IP {ip.ip}:{ip.port} 发布浏览器检测通过，状态码 {status_code}，标题 {title}"
+                        )
+                    return healthy
+                finally:
+                    await browser.close()
+        except Exception as e:
+            logger.warning(f"IP {ip.ip}:{ip.port} 发布浏览器检测失败: {e}")
+            return False
     
     def add_ip(self, request: AddIPRequest) -> ProxyIP:
         """添加IP到池中"""
+        protocol_value = self._protocol_value(request.protocol)
+        if protocol_value == IPProtocol.DIRECT.value:
+            request.ip = "127.0.0.1"
+            request.port = 0
+        elif request.port <= 0 or request.port > 65535:
+            raise ValueError("代理端口必须在 1-65535 之间")
+
+        for existing in self.ips.values():
+            if (
+                existing.ip == request.ip
+                and existing.port == request.port
+                and self._protocol_value(existing.protocol) == protocol_value
+            ):
+                raise ValueError(f"IP {request.ip}:{request.port} 已存在")
+
         ip = ProxyIP(
             ip=request.ip,
             port=request.port,
@@ -64,6 +135,8 @@ class IPPoolService:
             note=request.note,
             provider=request.provider
         )
+        if not self._is_direct(ip):
+            ip.status = IPStatus.CHECKING
         
         self.ips[ip.id] = ip
         self._save_ips()
@@ -164,6 +237,7 @@ class IPPoolService:
                 if ip.region == prefer_region
                 and len(ip.bound_account_ids) < ip.max_bindings
                 and ip.status == IPStatus.AVAILABLE
+                and not self._is_direct(ip)
             ]
         
         # 2. 如果没有同地区的，选择任意可用IP
@@ -172,6 +246,7 @@ class IPPoolService:
                 ip for ip in self.ips.values()
                 if len(ip.bound_account_ids) < ip.max_bindings
                 and ip.status == IPStatus.AVAILABLE
+                and not self._is_direct(ip)
             ]
         
         if not candidates:
@@ -186,6 +261,13 @@ class IPPoolService:
     async def check_ip_health(self, ip: ProxyIP) -> bool:
         """检测IP健康状态"""
         try:
+            ip.last_check_at = datetime.now()
+
+            if self._is_direct(ip):
+                logger.info(f"本机直连配置不作为代理IP检测: {ip.ip}:{ip.port}")
+                self._save_ips()
+                return True
+
             proxy_url = ip.to_proxy_url()
             client_kwargs = {"timeout": 10.0}
             
@@ -194,25 +276,38 @@ class IPPoolService:
                 client_kwargs["proxy"] = proxy_url
             
             async with httpx.AsyncClient(**client_kwargs) as client:
-                # 测试请求到百度 (国内更稳定)
+                # 真实代理需要验证公网出口是否能通过代理访问。
+                started_at = time.perf_counter()
                 try:
-                    response = await client.get("https://www.baidu.com")
-                    ip.last_check_at = datetime.now()
+                    response = await client.get("https://api.ipify.org?format=json")
                     
                     if 200 <= response.status_code < 400:
-                        logger.info(f"IP {ip.ip}:{ip.port} 健康检测通过")
+                        latency_ms = round((time.perf_counter() - started_at) * 1000)
+                        outbound_ip = ""
+                        try:
+                            outbound_ip = response.json().get("ip", "")
+                        except Exception:
+                            outbound_ip = response.text.strip()
+                        logger.info(
+                            f"IP {ip.ip}:{ip.port} 健康检测通过，出口 {outbound_ip}，延迟 {latency_ms}ms"
+                        )
+                        self._save_ips()
                         return True
                     else:
                         logger.warning(f"IP {ip.ip}:{ip.port} 返回状态码 {response.status_code}")
                         return False
                 except Exception as e:
-                    # 如果百度失败，尝试备用地址 (myip)
+                    # 备用公网出口检测地址。
                     try:
-                        response = await client.get("https://myip.ipip.net")
+                        response = await client.get("https://httpbin.org/ip")
                         if response.status_code == 200:
+                            self._save_ips()
                             return True
                     except:
                         pass
+                    if await self._check_with_publish_browser(ip):
+                        self._save_ips()
+                        return True
                     raise e
                     
         except Exception as e:
@@ -225,6 +320,9 @@ class IPPoolService:
         tasks = []
         
         for ip_id, ip in self.ips.items():
+            if self._is_direct(ip):
+                ip.last_check_at = datetime.now()
+                continue
             task = self.check_ip_health(ip)
             tasks.append((ip_id, task))
         
@@ -256,20 +354,24 @@ class IPPoolService:
     
     def get_statistics(self) -> IPStatsResponse:
         """获取IP池统计"""
-        total = len(self.ips)
-        available = sum(1 for ip in self.ips.values() if ip.status == IPStatus.AVAILABLE)
-        in_use = sum(1 for ip in self.ips.values() if ip.status == IPStatus.IN_USE)
-        failed = sum(1 for ip in self.ips.values() if ip.status == IPStatus.FAILED)
-        banned = sum(1 for ip in self.ips.values() if ip.status == IPStatus.BANNED)
+        proxy_ips = self._proxy_ips()
+        total = len(proxy_ips)
+        direct = len(self.ips) - total
+        available = sum(1 for ip in proxy_ips if ip.status == IPStatus.AVAILABLE)
+        in_use = sum(1 for ip in proxy_ips if ip.status == IPStatus.IN_USE)
+        failed = sum(1 for ip in proxy_ips if ip.status == IPStatus.FAILED)
+        banned = sum(1 for ip in proxy_ips if ip.status == IPStatus.BANNED)
         
         total_bindings = sum(len(ip.bound_account_ids) for ip in self.ips.values())
         
         # 计算平均成功率
-        success_rates = [ip.success_rate for ip in self.ips.values() if ip.total_used > 0]
+        success_rates = [ip.success_rate for ip in proxy_ips if ip.total_used > 0]
         avg_success_rate = sum(success_rates) / len(success_rates) if success_rates else 0.0
         
         return IPStatsResponse(
             total=total,
+            total_with_direct=len(self.ips),
+            direct=direct,
             available=available,
             in_use=in_use,
             failed=failed,

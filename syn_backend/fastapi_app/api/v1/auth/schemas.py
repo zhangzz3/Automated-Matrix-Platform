@@ -13,6 +13,7 @@ class PlatformType(str, Enum):
     DOUYIN = "douyin"
     KUAISHOU = "kuaishou"
     TENCENT = "tencent"
+    TIKTOK = "tiktok"
     YOUTUBE = "youtube"
 
 

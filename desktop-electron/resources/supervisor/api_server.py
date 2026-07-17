@@ -37,9 +37,6 @@ class SupervisorAPIHandler(BaseHTTPRequestHandler):
                 "backend",
                 "playwright-worker",
                 "celery-worker",
-                "hermes-gateway",
-                "hermes-dashboard",
-                "hermes-webui",
             ]:
                 status[name.replace("-", "_")] = self.supervisor.get_service_status(name)
             self._send_json({"status": "success", "data": status})
@@ -97,9 +94,6 @@ class SupervisorAPIHandler(BaseHTTPRequestHandler):
                 "backend",
                 "playwright-worker",
                 "celery-worker",
-                "hermes-gateway",
-                "hermes-dashboard",
-                "hermes-webui",
             ]
             if service not in valid_services:
                 self._send_json(
@@ -112,18 +106,6 @@ class SupervisorAPIHandler(BaseHTTPRequestHandler):
                 return
 
             try:
-                if service == "hermes-gateway":
-                    gateway_platform_status = self.supervisor._get_gateway_platform_status()
-                    if not gateway_platform_status.get("configured"):
-                        self._send_json(
-                            {
-                                "status": "error",
-                                "message": str(gateway_platform_status.get("reason") or "Hermes gateway is not configured."),
-                            },
-                            409,
-                        )
-                        return
-
                 if self.supervisor.manager.is_running(service):
                     self.supervisor.manager.stop_process(service)
                     time.sleep(1)

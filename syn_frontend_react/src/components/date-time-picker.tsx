@@ -30,6 +30,7 @@ export function DateTimePicker({
   const [open, setOpen] = useState(false)
   const [tempDate, setTempDate] = useState<Date | undefined>(value ?? new Date())
   const [tempTime, setTempTime] = useState(() => (value ? format(value, "HH:mm") : "10:00"))
+  const isValidDate = (date: Date | undefined) => Boolean(date && !Number.isNaN(date.getTime()))
 
   useEffect(() => {
     if (open) {
@@ -39,7 +40,7 @@ export function DateTimePicker({
   }, [open, value])
 
   const displayValue = useMemo(() => {
-    if (!value) return placeholder
+    if (!value || !isValidDate(value)) return placeholder
     return format(value, "yyyy-MM-dd HH:mm")
   }, [value, placeholder])
 
@@ -76,7 +77,7 @@ export function DateTimePicker({
           <CardContent className="px-4 pt-4">
             <Calendar
               mode="single"
-              selected={tempDate}
+              selected={isValidDate(tempDate) ? tempDate : undefined}
               onSelect={setTempDate}
               className="bg-transparent p-0"
             />

@@ -13,16 +13,125 @@ function Test-ListeningPort([int]$Port) {
   return [bool](Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue)
 }
 
+function Stop-SynapseRuntimeProcesses {
+  $rootLower = $root.ToLowerInvariant()
+  $keywords = @(
+    "fastapi_app\run.py",
+    "fastapi_app/run.py",
+    "fastapi_app.main:app",
+    "playwright_worker\worker.py",
+    "playwright_worker/worker.py",
+    "fastapi_app.tasks.celery_app",
+    "synapse-worker"
+  )
+
+  $targets = Get-CimInstance Win32_Process | Where-Object {
+    $cmd = ([string]$_.CommandLine).ToLowerInvariant()
+    $exe = ([string]$_.ExecutablePath).ToLowerInvariant()
+    if (-not ($cmd.Contains($rootLower) -or $exe.Contains($rootLower))) {
+      $false
+    } else {
+      $matched = $false
+      foreach ($keyword in $keywords) {
+        if ($cmd.Contains($keyword.ToLowerInvariant())) {
+          $matched = $true
+          break
+        }
+      }
+      $matched
+    }
+  } | Select-Object -ExpandProperty ProcessId -Unique
+
+  foreach ($targetPid in $targets) {
+    if ($targetPid -and $targetPid -ne $PID) {
+      Write-Host "[INFO] Stopping stale Synapse runtime process PID $targetPid..."
+      Stop-Process -Id $targetPid -Force -ErrorAction SilentlyContinue
+    }
+  }
+}
+
+function Stop-SynapsePortOwner([int]$Port) {
+  $ownerPids = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue |
+    Select-Object -ExpandProperty OwningProcess -Unique
+  foreach ($ownerPid in $ownerPids) {
+    if ($ownerPid -and $ownerPid -ne $PID) {
+      Write-Host "[INFO] Stopping stale Synapse port $Port owner PID $ownerPid..."
+      Stop-Process -Id $ownerPid -Force -ErrorAction SilentlyContinue
+    }
+  }
+}
+
+function Test-PlaywrightWorkerHealthy {
+  try {
+    $health = Invoke-RestMethod -Uri "http://127.0.0.1:7001/health" -Method Get -TimeoutSec 3
+    return (
+      [string]$health.status -eq "ok" -and
+      [string]$health.service -eq "playwright-worker"
+    )
+  } catch {
+    return $false
+  }
+}
+
+function Stop-PlaywrightWorkerOnPort {
+  $ownerPids = Get-NetTCPConnection -LocalPort 7001 -State Listen -ErrorAction SilentlyContinue |
+    Select-Object -ExpandProperty OwningProcess -Unique
+  foreach ($ownerPid in $ownerPids) {
+    if ($ownerPid -and $ownerPid -ne $PID) {
+      Stop-Process -Id $ownerPid -Force -ErrorAction SilentlyContinue
+    }
+  }
+}
+
+function Ensure-PlaywrightWorker {
+  if (Test-PlaywrightWorkerHealthy) {
+    Write-Host "[OK] Playwright Worker already healthy on port 7001."
+    return
+  }
+
+  if (Test-ListeningPort 7001) {
+    Write-Host "[WARN] Port 7001 is occupied by an unhealthy process. Restarting Playwright Worker..."
+    Stop-PlaywrightWorkerOnPort
+    Start-Sleep -Seconds 1
+  } else {
+    Write-Host "[INFO] Playwright Worker is not running. Starting it now..."
+  }
+
+  Start-Process `
+    -FilePath $python `
+    -ArgumentList @("playwright_worker\worker.py") `
+    -WorkingDirectory $backend `
+    -WindowStyle Hidden `
+    -RedirectStandardOutput (Join-Path $logs "playwright_worker.out.log") `
+    -RedirectStandardError (Join-Path $logs "playwright_worker.err.log")
+
+  for ($i = 0; $i -lt 30; $i++) {
+    Start-Sleep -Seconds 1
+    if (Test-PlaywrightWorkerHealthy) {
+      Write-Host "[OK] Playwright Worker is healthy on port 7001."
+      return
+    }
+  }
+
+  throw "Playwright Worker failed to become healthy on port 7001."
+}
+
 $env:PYTHONUTF8 = "1"
 $env:PYTHONIOENCODING = "utf-8"
 $env:SYNAPSE_APP_ROOT = $root
 $env:PLAYWRIGHT_BROWSERS_PATH = Join-Path $root "browsers"
 $env:PLAYWRIGHT_AUTO_INSTALL = "0"
+$env:PLAYWRIGHT_WORKER_PORT = "7001"
 $env:BACKEND_PORT = "7000"
 $env:SYN_BACKEND_PORT = "7000"
 $env:SYN_BACKEND_URL = "http://127.0.0.1:7000"
 $env:NEXT_PUBLIC_API_BASE_URL = "http://127.0.0.1:7000"
 $env:PYTHONPATH = "$backend;$env:PYTHONPATH"
+
+Stop-SynapseRuntimeProcesses
+Stop-SynapsePortOwner 7000
+Stop-SynapsePortOwner 7001
+Start-Sleep -Seconds 1
 
 if (-not (Test-ListeningPort 6379)) {
   Start-Process -FilePath $redis -ArgumentList @("--port", "6379") -WorkingDirectory $backend -WindowStyle Hidden -RedirectStandardOutput (Join-Path $logs "redis.out.log") -RedirectStandardError (Join-Path $logs "redis.err.log")
@@ -35,9 +144,7 @@ if (-not (Test-ListeningPort 7000)) {
   Start-Process -FilePath $python -ArgumentList @("-m", "uvicorn", "fastapi_app.main:app", "--host", "0.0.0.0", "--port", "7000", "--log-level", "info") -WorkingDirectory $backend -WindowStyle Hidden -RedirectStandardOutput (Join-Path $logs "backend.out.log") -RedirectStandardError (Join-Path $logs "backend.err.log")
 }
 
-if (-not (Test-ListeningPort 7001)) {
-  Start-Process -FilePath $python -ArgumentList @("playwright_worker\worker.py") -WorkingDirectory $backend -WindowStyle Hidden -RedirectStandardOutput (Join-Path $logs "playwright_worker.out.log") -RedirectStandardError (Join-Path $logs "playwright_worker.err.log")
-}
+Ensure-PlaywrightWorker
 
 $celeryRunning = Get-CimInstance Win32_Process | Where-Object {
   $_.Name -eq "python.exe" -and

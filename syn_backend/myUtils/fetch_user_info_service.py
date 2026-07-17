@@ -55,6 +55,13 @@ PLATFORM_CONFIGS = {
             'avatar': ['.home-head img', 'div.home-head img'],
             # B站的user_id从cookie的DedeUserID提取，不从页面抓取
         }
+    },
+    'tiktok': {
+        'url': 'https://www.tiktok.com/tiktokstudio/content',
+        'selectors': {
+            'name': ['[data-e2e*="user"]', 'img[alt]'],
+            'avatar': ['img[src*="tiktokcdn"]', 'img[src*="avatar"]'],
+        }
     }
 }
 

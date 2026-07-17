@@ -2,7 +2,7 @@
  * 平台特定元数据配置和适配器
  */
 
-export type PlatformKey = "douyin" | "kuaishou" | "xiaohongshu" | "bilibili" | "channels"
+export type PlatformKey = "douyin" | "kuaishou" | "xiaohongshu" | "bilibili" | "channels" | "tiktok"
 
 /**
  * 平台字段配置
@@ -171,6 +171,34 @@ export const PLATFORM_CONFIGS: Record<PlatformKey, PlatformFieldConfig> = {
             }
         },
         layout: "title-combined"  // 实际上是纯合并，但为了区分
+    },
+
+    // TikTok: title + caption/description + tags.
+    tiktok: {
+        name: "TikTok",
+        code: 6,
+        fields: {
+            title: {
+                enabled: true,
+                maxLength: 150,
+                placeholder: "Enter a title",
+                label: "标题"
+            },
+            description: {
+                enabled: true,
+                maxLength: 2200,
+                placeholder: "Add caption #tags",
+                label: "描述",
+                supportsHashtags: true,
+                supportsNewline: true
+            },
+            tags: {
+                enabled: true,
+                maxCount: 10,
+                label: "标签"
+            }
+        },
+        layout: "title-description"
     }
 }
 
@@ -343,6 +371,13 @@ export class PlatformMetadataAdapter {
                 return {
                     description: "分享生活中的美好瞬间\n\n每一天都值得被记录",
                     tags: ["生活", "记录", "分享"]
+                }
+
+            case "tiktok":
+                return {
+                    title: "Daily moments worth sharing",
+                    description: "A quick slice of the day, captured for everyone who loves simple stories.",
+                    tags: ["daily", "vlog", "life"]
                 }
 
             default:

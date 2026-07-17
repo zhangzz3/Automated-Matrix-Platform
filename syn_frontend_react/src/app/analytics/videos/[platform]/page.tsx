@@ -39,6 +39,7 @@ import {
     SelectValue
 } from "@/components/ui/select"
 import { PageHeader } from "@/components/layout/page-scaffold"
+import { backendBaseUrl } from "@/lib/env"
 import { cn } from "@/lib/utils"
 
 const PLATFORMS_CONFIG: Record<string, {
@@ -57,6 +58,18 @@ const PLATFORMS_CONFIG: Record<string, {
             { label: "总收藏", key: "collects", icon: Bookmark, color: "text-amber-400" },
             { label: "总分享", key: "shares", icon: Share2, color: "text-green-400" },
             // { label: "总粉丝数", key: "follower", icon: Users, color: "text-white-400" },
+        ],
+        metrics: ["views", "likes", "comments", "shares", "collects"]
+    },
+    tiktok: {
+        label: "TikTok",
+        color: "from-neutral-900 to-neutral-990",
+        stats: [
+            { label: "总播放", key: "views", icon: Eye, color: "text-blue-400" },
+            { label: "总点赞", key: "likes", icon: Heart, color: "text-pink-400" },
+            { label: "总评论", key: "comments", icon: MessageCircle, color: "text-cyan-400" },
+            { label: "总分享", key: "shares", icon: Share2, color: "text-green-400" },
+            { label: "总收藏", key: "collects", icon: Bookmark, color: "text-amber-400" },
         ],
         metrics: ["views", "likes", "comments", "shares", "collects"]
     },
@@ -112,6 +125,48 @@ const PLATFORMS_CONFIG: Record<string, {
     }
 }
 
+function VideoCoverImage({ src, className }: { src?: string; className: string }) {
+    const [failed, setFailed] = useState(false)
+    const url = String(src || "").trim()
+
+    if (!url || failed) {
+        return (
+            <div className={cn("flex items-center justify-center bg-neutral-800 text-white/35", className)}>
+                <Video className="h-4 w-4" />
+            </div>
+        )
+    }
+
+    return (
+        <img
+            src={url}
+            className={className}
+            alt=""
+            referrerPolicy="no-referrer"
+            onError={() => setFailed(true)}
+        />
+    )
+}
+
+function AvatarImage({ src, className }: { src?: string; className: string }) {
+    const [failed, setFailed] = useState(false)
+    const url = String(src || "").trim()
+
+    if (!url || failed) {
+        return <div className={cn("rounded-full bg-white/10", className)} />
+    }
+
+    return (
+        <img
+            src={url}
+            className={className}
+            alt=""
+            referrerPolicy="no-referrer"
+            onError={() => setFailed(true)}
+        />
+    )
+}
+
 export default function PlatformVideosPage() {
     const params = useParams()
     const platform = (params.platform as string) || "douyin"
@@ -150,9 +205,10 @@ export default function PlatformVideosPage() {
     const normalizeCoverUrl = useCallback((raw: any) => {
         const url = String(raw || "").trim()
         if (!url) return ""
+        if (url.startsWith("http://") || url.startsWith("https://")) return url
+        if (url.startsWith("/getFile")) return `${backendBaseUrl}${url}`
         if (url.startsWith("//")) return `https:${url}`
-        if (url.startsWith("http://")) return `https://${url.slice(7)}`
-        return url
+        return `${backendBaseUrl}/getFile?filename=${encodeURIComponent(url)}`
     }, [])
 
     const parseRawData = useCallback((value: any) => {
@@ -393,6 +449,11 @@ export default function PlatformVideosPage() {
         return String(value)
     }
 
+    const safeText = (value: any, fallback = "-") => {
+        const text = typeof value === "string" ? value.trim() : String(value ?? "").trim()
+        return text || fallback
+    }
+
     // 打开视频链接
     const handleOpenVideo = (video: any) => {
         const videoUrl = video.video_url || video.videoUrl
@@ -585,10 +646,9 @@ export default function PlatformVideosPage() {
                                     {hotVideosData.leftColumn.map((video: any, idx: number) => (
                                         <div key={idx} className="group flex items-start gap-2 p-2 rounded-lg bg-black/20 hover:bg-black/40 transition-all border border-black/20 hover:border-white/10">
                                             <div className="relative shrink-0">
-                                                <img
-                                                    src={video.cover_url || "/placeholder-video.png"}
+                                                <VideoCoverImage
+                                                    src={video.cover_url}
                                                     className="w-24 h-32 object-cover rounded-lg border border-black"
-                                                    alt=""
                                                 />
                                                 <div className="absolute top-1 left-1 bg-black/80 backdrop-blur-md px-2 py-0.5 rounded-md text-xs text-white/90 font-bold">
                                                     #{(hotVideosPage - 1) * hotVideosPerPage + idx * 2 + 1}
@@ -599,15 +659,7 @@ export default function PlatformVideosPage() {
                                                     {video.title || "未命名视频"}
                                                 </h4>
                                                 <div className="flex items-center gap-2 mb-2 text-xs text-white/50">
-                                                    {video.author_avatar ? (
-                                                        <img
-                                                            src={video.author_avatar}
-                                                            className="h-4 w-4 rounded-full object-cover border border-white/10"
-                                                            alt=""
-                                                        />
-                                                    ) : (
-                                                        <div className="h-4 w-4 rounded-full bg-white/10" />
-                                                    )}
+                                                    <AvatarImage src={video.author_avatar} className="h-4 w-4 rounded-full object-cover border border-white/10" />
                                                     <span className="truncate">{video.author_name || "作者未填写"}</span>
                                                 </div>
 
@@ -645,7 +697,7 @@ export default function PlatformVideosPage() {
                                                 </div>
 
                                                 <div className="text-[10px] text-white/30 truncate">
-                                                    {video.publish_time || "刚刚"}
+                                                    {safeText(video.publish_time, "刚刚")}
                                                 </div>
                                             </div>
                                         </div>
@@ -657,10 +709,9 @@ export default function PlatformVideosPage() {
                                     {hotVideosData.rightColumn.map((video: any, idx: number) => (
                                         <div key={idx} className="group flex items-start gap-2 p-2 rounded-lg bg-black/20 hover:bg-black/40 transition-all border border-black/20 hover:border-white/10">
                                             <div className="relative shrink-0">
-                                                <img
-                                                    src={video.cover_url || "/placeholder-video.png"}
+                                                <VideoCoverImage
+                                                    src={video.cover_url}
                                                     className="w-24 h-32 object-cover rounded-lg border border-black"
-                                                    alt=""
                                                 />
                                                 <div className="absolute top-1 left-1 bg-black/80 backdrop-blur-md px-2 py-0.5 rounded-md text-xs text-white/90 font-bold">
                                                     #{(hotVideosPage - 1) * hotVideosPerPage + idx * 2 + 2}
@@ -671,15 +722,7 @@ export default function PlatformVideosPage() {
                                                     {video.title || "未命名视频"}
                                                 </h4>
                                                 <div className="flex items-center gap-2 mb-2 text-xs text-white/50">
-                                                    {video.author_avatar ? (
-                                                        <img
-                                                            src={video.author_avatar}
-                                                            className="h-4 w-4 rounded-full object-cover border border-white/10"
-                                                            alt=""
-                                                        />
-                                                    ) : (
-                                                        <div className="h-4 w-4 rounded-full bg-white/10" />
-                                                    )}
+                                                    <AvatarImage src={video.author_avatar} className="h-4 w-4 rounded-full object-cover border border-white/10" />
                                                     <span className="truncate">{video.author_name || "作者未填写"}</span>
                                                 </div>
 
@@ -717,7 +760,7 @@ export default function PlatformVideosPage() {
                                                 </div>
 
                                                 <div className="text-[10px] text-white/30 truncate">
-                                                    {video.publish_time || "刚刚"}
+                                                    {safeText(video.publish_time, "刚刚")}
                                                 </div>
                                             </div>
                                         </div>
@@ -825,19 +868,11 @@ export default function PlatformVideosPage() {
                                                 <TableRow className="border-black hover:bg-white/5 group">
                                                     <TableCell>
                                                         <div className="flex items-center gap-3">
-                                                            <img src={v.cover_url} className="h-10 w-8 rounded object-cover border border-black" alt="" />
+                                                            <VideoCoverImage src={v.cover_url} className="h-10 w-8 rounded object-cover border border-black" />
                                                             <div className="min-w-0">
                                                                 <span className="font-medium line-clamp-1">{v.title}</span>
                                                                 <div className="mt-1 flex items-center gap-2 text-[11px] text-white/50">
-                                                                    {v.author_avatar ? (
-                                                                        <img
-                                                                            src={v.author_avatar}
-                                                                            className="h-3.5 w-3.5 rounded-full object-cover border border-white/10"
-                                                                            alt=""
-                                                                        />
-                                                                    ) : (
-                                                                        <div className="h-3.5 w-3.5 rounded-full bg-white/10" />
-                                                                    )}
+                                                                    <AvatarImage src={v.author_avatar} className="h-3.5 w-3.5 rounded-full object-cover border border-white/10" />
                                                                     <span className="truncate">{v.author_name || "作者未填写"}</span>
                                                                 </div>
                                                             </div>
@@ -877,7 +912,7 @@ export default function PlatformVideosPage() {
                                                             {isExpanded ? "收起" : "详情"}
                                                         </Button>
                                                     </TableCell>
-                                                    <TableCell className="text-right text-xs text-white/40">{v.publish_time}</TableCell>
+                                                    <TableCell className="text-right text-xs text-white/40">{safeText(v.publish_time)}</TableCell>
                                                 </TableRow>
                                                 {isExpanded && (
                                                     <TableRow className="border-black bg-black/40">

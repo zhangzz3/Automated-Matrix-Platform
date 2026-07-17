@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="title desc">
+  <title id="title">AI Hub</title>
+  <desc id="desc">由几何 AI 字标与智能节点组成的蓝紫色图标</desc>
+  <defs>
+    <linearGradient id="surface" x1="8" y1="6" x2="57" y2="60" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#6366F1"/>
+      <stop offset="0.52" stop-color="#4F46E5"/>
+      <stop offset="1" stop-color="#0891B2"/>
+    </linearGradient>
+    <linearGradient id="shine" x1="12" y1="8" x2="45" y2="48" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#FFFFFF" stop-opacity="0.3"/>
+      <stop offset="1" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+    <filter id="shadow" x="-15%" y="-15%" width="130%" height="140%">
+      <feDropShadow dx="0" dy="2" stdDeviation="2" flood-color="#312E81" flood-opacity="0.28"/>
+    </filter>
+  </defs>
+
+  <rect x="3" y="3" width="58" height="58" rx="16" fill="url(#surface)" filter="url(#shadow)"/>
+  <path d="M8 25C12 13 22 7 35 7c8 0 15 3 21 8v14C47 19 39 15 29 15c-8 0-15 3-21 10Z" fill="url(#shine)"/>
+
+  <g fill="none" stroke="#FFFFFF" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M16.5 45 27 19.5a2.2 2.2 0 0 1 4.1 0L41.5 45" stroke-width="5"/>
+    <path d="M22.5 34.5h13" stroke-width="4.5"/>
+    <path d="M47 27v18" stroke-width="5"/>
+  </g>
+
+  <circle cx="47" cy="19.5" r="3.5" fill="#67E8F9" stroke="#FFFFFF" stroke-width="2"/>
+  <circle cx="47" cy="48.5" r="2" fill="#FFFFFF" opacity="0.95"/>
+</svg>

@@ -45,11 +45,13 @@ const PLATFORM_MAP: Record<number, string> = {
     3: "抖音",
     4: "快手",
     5: "B站",
+    6: "TikTok",
 }
 
 export default function PublishTasksPage() {
     const { toast } = useToast()
     const [autoRefresh, setAutoRefresh] = useState(true)
+    const [durationNow] = useState(() => Date.now())
 
     // 获取队列统计
     const { data: statsData, refetch: refetchStats } = useQuery({
@@ -121,7 +123,7 @@ export default function PublishTasksPage() {
         if (!task.started_at) return '-'
 
         const start = new Date(task.started_at).getTime()
-        const end = task.completed_at ? new Date(task.completed_at).getTime() : Date.now()
+        const end = task.completed_at ? new Date(task.completed_at).getTime() : durationNow
         const duration = Math.floor((end - start) / 1000)
 
         if (duration < 60) return `${duration}秒`
@@ -285,12 +287,17 @@ export default function PublishTasksPage() {
                                                 )}
                                             </TableCell>
                                             <TableCell className="text-xs text-white/60">
-                                                {new Date(task.created_at).toLocaleString('zh-CN', {
-                                                    month: '2-digit',
-                                                    day: '2-digit',
-                                                    hour: '2-digit',
-                                                    minute: '2-digit',
-                                                })}
+                                                {(() => {
+                                                    const date = new Date(task.created_at)
+                                                    return Number.isNaN(date.getTime())
+                                                        ? "-"
+                                                        : date.toLocaleString('zh-CN', {
+                                                            month: '2-digit',
+                                                            day: '2-digit',
+                                                            hour: '2-digit',
+                                                            minute: '2-digit',
+                                                        })
+                                                })()}
                                             </TableCell>
                                             <TableCell>
                                                 {task.status === 'pending' || task.status === 'running' ? (

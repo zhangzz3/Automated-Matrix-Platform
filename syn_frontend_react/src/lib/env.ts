@@ -46,14 +46,6 @@ export const API_ENDPOINTS = {
   aiModelConfigs: `${backendBaseUrl}/api/v1/ai/model-configs`,
   aiTestConnection: `${backendBaseUrl}/api/v1/ai/test-connection`,
 
-  agentContext: `${backendBaseUrl}/api/v1/agent/context`,
-  agentSaveScript: `${backendBaseUrl}/api/v1/agent/save-script`,
-  agentExecuteScript: `${backendBaseUrl}/api/v1/agent/execute-script`,
-  agentScripts: `${backendBaseUrl}/api/v1/agent/scripts`,
-  agentExecutions: `${backendBaseUrl}/api/v1/agent/executions`,
-  agentOpenClawRun: `${backendBaseUrl}/api/v1/agent/openclaw-run`,
-  agentHermesRun: `${backendBaseUrl}/api/v1/agent/hermes-run`,
-
   AI_PROMPTS: `${backendBaseUrl}/api/v1/ai-prompts`,
 
   health: `${backendBaseUrl}/health`,
@@ -66,6 +58,7 @@ export const PLATFORM_CODES = {
   DOUYIN: 3,
   KUAISHOU: 4,
   BILIBILI: 5,
+  TIKTOK: 6,
 } as const
 
 export const PLATFORM_NAMES = {
@@ -74,4 +67,5 @@ export const PLATFORM_NAMES = {
   [PLATFORM_CODES.DOUYIN]: "抖音",
   [PLATFORM_CODES.KUAISHOU]: "快手",
   [PLATFORM_CODES.BILIBILI]: "B 站",
+  [PLATFORM_CODES.TIKTOK]: "TikTok",
 } as const

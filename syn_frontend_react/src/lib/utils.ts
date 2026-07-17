@@ -19,6 +19,7 @@ export function formatBytes(bytes: number, decimals = 2) {
 
 export function formatDate(date: Date | string | number) {
   const d = new Date(date)
+  if (Number.isNaN(d.getTime())) return "-"
   return d.toLocaleDateString("zh-CN", {
     year: "numeric",
     month: "2-digit",

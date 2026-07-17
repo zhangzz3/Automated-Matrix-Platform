@@ -128,6 +128,8 @@ class BindAccountRequest(BaseModel):
 class IPStatsResponse(BaseModel):
     """IP统计响应"""
     total: int
+    total_with_direct: int = 0
+    direct: int = 0
     available: int
     in_use: int
     failed: int

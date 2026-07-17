@@ -21,7 +21,6 @@ from .ai_prompts.router import router as ai_prompts_router  # AI配置管理
 from .dashboard.router import router as dashboard_router
 from .system.router import router as system_router
 from .verification.router import router as verification_router
-from .agent.router import router as agent_router
 from .matrix.router import router as matrix_router
 from .manual_tasks.router import router as manual_tasks_router
 from .campaigns.plans_alias import router as plans_router
@@ -34,6 +33,8 @@ from .mediacrawler.router import router as mediacrawler_router
 from .crawler.router import router as crawler_router
 from .tikhub.router import router as tikhub_router
 from .integrations.router import router as integrations_router
+from .comment_replies.router import router as comment_replies_router
+from .account_warmup.router import router as account_warmup_router
 
 # 导入平台路由
 from .platforms.douyin.router import router as douyin_router
@@ -64,7 +65,6 @@ api_router.include_router(ai_prompts_router, tags=["AI配置管理"])  # AI配�
 api_router.include_router(dashboard_router)  # router 已自带 /dashboard 前缀
 api_router.include_router(system_router)  # router 已自带 /system 前缀
 api_router.include_router(verification_router)  # router 已自带 /verification 前缀
-api_router.include_router(agent_router)  # router 已自带 /agent 前缀
 api_router.include_router(matrix_router)  # router 已自带 /matrix 前缀
 api_router.include_router(manual_tasks_router)  # router 已自带 /manual-tasks 前缀
 api_router.include_router(plans_router)  # /plans (原 /api/plans 兼容入口升级为 v1)
@@ -77,6 +77,8 @@ api_router.include_router(mediacrawler_router)  # /mediacrawler
 api_router.include_router(crawler_router, prefix="/crawler", tags=["混合爬虫"])  # /crawler
 api_router.include_router(tikhub_router)  # router 已自带 /tikhub 前缀
 api_router.include_router(integrations_router)  # router 已自带 /integrations/publisher 前缀
+api_router.include_router(comment_replies_router)  # router 已自带 /comment-replies 前缀
+api_router.include_router(account_warmup_router)  # router 已自带 /account-warmup 前缀
 
 # 注册平台路由
 api_router.include_router(douyin_router)  # router 已自带 /platforms/douyin 前缀

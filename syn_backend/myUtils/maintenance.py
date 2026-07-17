@@ -142,7 +142,8 @@ async def maintain_account(platform_code: int, cookie_file: str, headless: bool 
         2: "https://channels.weixin.qq.com/platform", # Tencent
         3: "https://creator.douyin.com/creator-micro/content/upload", # Douyin
         4: "https://cp.kuaishou.com/article/publish/video", # Kuaishou
-        5: "https://member.bilibili.com/platform/home" # Bilibili
+        5: "https://member.bilibili.com/platform/home", # Bilibili
+        6: "https://www.tiktok.com/tiktokstudio/content", # TikTok
     }
     
     target_url = urls.get(platform_code)

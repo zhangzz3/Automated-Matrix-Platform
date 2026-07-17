@@ -67,6 +67,7 @@ export async function GET() {
     { code: 4, name: "快手", enabled: true },
     { code: 2, name: "视频号", enabled: true },
     { code: 1, name: "小红书", enabled: true },
+    { code: 6, name: "TikTok", enabled: true },
   ]
 
   const defaultCategories = [
@@ -93,6 +94,8 @@ export async function GET() {
       "2": "channels",
       "3": "douyin",
       "4": "kuaishou",
+      "5": "bilibili",
+      "6": "tiktok",
     }
     const first = Array.isArray(value) ? value[0] : value
     const key = String(first ?? "douyin").toLowerCase()
@@ -101,6 +104,8 @@ export async function GET() {
     if (key.includes("kuaishou")) return "kuaishou"
     if (key.includes("xhs") || key.includes("hongshu")) return "xiaohongshu"
     if (key.includes("video") || key.includes("shipinhao") || key.includes("channels")) return "channels"
+    if (key.includes("bilibili") || key.includes("bili")) return "bilibili"
+    if (key.includes("tiktok") || key === "tk") return "tiktok"
     return "douyin"
   }
 

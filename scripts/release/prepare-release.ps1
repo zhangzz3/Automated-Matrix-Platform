@@ -11,7 +11,11 @@ function Remove-IfExists {
     )
 
     if (Test-Path -LiteralPath $Path) {
-        Remove-Item -LiteralPath $Path -Recurse -Force -ErrorAction Stop
+        try {
+            Remove-Item -LiteralPath $Path -Recurse -Force -ErrorAction Stop
+        } catch {
+            Write-Warning "[prepare-release] Skip locked path: $Path ($($_.Exception.Message))"
+        }
     }
 
     if ($RecreateDirectory) {

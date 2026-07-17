@@ -133,6 +133,7 @@ export function ScriptManager() {
 
   const formatDate = (dateStr: string) => {
     const date = new Date(dateStr)
+    if (Number.isNaN(date.getTime())) return "-"
     return date.toLocaleString('zh-CN')
   }
 

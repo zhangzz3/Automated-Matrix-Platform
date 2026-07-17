@@ -10,7 +10,12 @@ interface AnalyticsChartProps {
 }
 
 export function AnalyticsChart({ data, dataKey = "playCount", color = "#3b82f6", title = "数据" }: AnalyticsChartProps) {
-    if (!data || data.length === 0) {
+    const safeData = (data || []).filter((item) => {
+        const dateValue = item?.date
+        return typeof dateValue === "string" && dateValue.trim() && !Number.isNaN(Date.parse(dateValue))
+    })
+
+    if (!safeData || safeData.length === 0) {
         return (
             <div className="h-[350px] flex items-center justify-center text-white/50 border border-dashed border-white/10 rounded-xl bg-gradient-to-br from-white/[0.02] to-transparent">
                 <div className="text-center space-y-3">
@@ -38,13 +43,10 @@ export function AnalyticsChart({ data, dataKey = "playCount", color = "#3b82f6",
         return value.toLocaleString()
     }
 
-    const maxValue = Math.max(...data.map(d => d[dataKey] || 0))
-    const minValue = Math.min(...data.map(d => d[dataKey] || 0))
-
     return (
         <ResponsiveContainer width="100%" height={350}>
             <AreaChart
-                data={data}
+                data={safeData}
                 margin={{ top: 10, right: 10, left: 0, bottom: 0 }}
             >
                 <defs>
@@ -68,7 +70,8 @@ export function AnalyticsChart({ data, dataKey = "playCount", color = "#3b82f6",
                     axisLine={{ stroke: 'rgba(255,255,255,0.1)' }}
                     dy={8}
                     tickFormatter={(value) => {
-                        const date = new Date(value)
+                        const date = new Date(String(value ?? ""))
+                        if (Number.isNaN(date.getTime())) return ""
                         return `${date.getMonth() + 1}/${date.getDate()}`
                     }}
                 />
@@ -108,7 +111,8 @@ export function AnalyticsChart({ data, dataKey = "playCount", color = "#3b82f6",
                         title
                     ]}
                     labelFormatter={(label) => {
-                        const date = new Date(label)
+                        const date = new Date(String(label ?? ""))
+                        if (Number.isNaN(date.getTime())) return "日期未知"
                         return `${date.getFullYear()}年${date.getMonth() + 1}月${date.getDate()}日`
                     }}
                 />

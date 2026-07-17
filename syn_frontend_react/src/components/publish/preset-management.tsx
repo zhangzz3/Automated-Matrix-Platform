@@ -148,7 +148,7 @@ export function PresetManagement({ onSelect }: PresetManagementProps) {
                             <div>
                                 <Label>适用平台</Label>
                                 <div className="flex flex-wrap gap-2 mt-2">
-                                    {["douyin", "kuaishou", "xiaohongshu", "bilibili", "channels"].map((platform) => (
+                                    {["douyin", "kuaishou", "xiaohongshu", "bilibili", "channels", "tiktok"].map((platform) => (
                                         <Button
                                             key={platform}
                                             variant={formData.platforms.includes(platform) ? "secondary" : "outline"}
@@ -161,6 +161,7 @@ export function PresetManagement({ onSelect }: PresetManagementProps) {
                                             {platform === "xiaohongshu" && "小红书"}
                                             {platform === "bilibili" && "B站"}
                                             {platform === "channels" && "视频号"}
+                                            {platform === "tiktok" && "TikTok"}
                                         </Button>
                                     ))}
                                 </div>
@@ -237,6 +238,7 @@ export function PresetManagement({ onSelect }: PresetManagementProps) {
                                                     {p === "xiaohongshu" && "小红书"}
                                                     {p === "bilibili" && "B站"}
                                                     {p === "channels" && "视频号"}
+                                                    {p === "tiktok" && "TikTok"}
                                                 </Badge>
                                             ))}
                                         </div>

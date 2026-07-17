@@ -243,7 +243,7 @@ class PlatformTaskManager:
         self.update_task_progress(task.task_id, 10, "准备登录...")
         
         # 登录统一通过 Playwright Worker，避免在 API 进程中运行浏览器（与 uvicorn --reload 冲突）
-        supported = {"kuaishou", "xiaohongshu", "tencent", "douyin", "bilibili"}
+        supported = {"kuaishou", "xiaohongshu", "tencent", "douyin", "bilibili", "tiktok"}
         if platform not in supported:
             raise ValueError(f"不支持的平台: {platform}")
 
@@ -403,6 +403,30 @@ class PlatformTaskManager:
                         tags=params.get("tags", []),
                         publish_date=params.get("publish_date") or None,
                         category_id=params.get("category_id", 160),
+                        description=params.get("description", "") or "",
+                    )
+                )
+            finally:
+                loop.close()
+
+            return result if isinstance(result, dict) else {"success": True, "message": "上传成功"}
+
+        elif platform == "tiktok":
+            tiktok_upload = _load_platform_uploader("platforms.tiktok.upload", "tiktok_upload")
+
+            self.update_task_progress(task.task_id, 30, "打开浏览器...")
+
+            loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(loop)
+            try:
+                result = loop.run_until_complete(
+                    tiktok_upload.upload(
+                        account_file=params["account_file"],
+                        title=params["title"],
+                        file_path=params["file_path"],
+                        tags=params.get("tags", []),
+                        publish_date=params.get("publish_date") or None,
+                        thumbnail_path=params.get("thumbnail_path"),
                         description=params.get("description", "") or "",
                     )
                 )

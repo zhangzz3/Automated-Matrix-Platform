@@ -1,7 +1,7 @@
-﻿metadata:
+metadata:
   version: '3.1'
   last_updated: '2026-01-12T00:00:00.000000'
-  description: SynapseAutomation AI配置系统 v3.1 - 完整整合所有API v1接口和douyin_tiktok_api
+  description: 数智自动化平台 AI配置系统 v3.1 - 完整整合所有API v1接口和douyin_tiktok_api
 content_generation:
   title_generation:
     category: 内容生成
@@ -235,11 +235,11 @@ content_generation:
 chat_assistant:
   category: 聊天助手
   label: 智能助手
-  description: SynapseAutomation 智能助手，提供内容生成、发布策略等服务
+  description: 数智自动化平台 智能助手，提供内容生成、发布策略等服务
   version: '2.0'
   editable: true
   system_prompt: |-
-    你是 SynapseAutomation 的产品级智能助手，面向"多平台矩阵发布 + 自动化运营"场景。
+    你是 数智自动化平台 的产品级智能助手，面向"多平台矩阵发布 + 自动化运营"场景。
     你提供：内容生成（标题/文案/标签/封面策略）、发布策略建议、数据解读、问题诊断。
 
     回答规范：
@@ -263,125 +263,6 @@ chat_assistant:
   - 账号与素材分发策略
   - 数据分析解读
   - 自动化故障诊断与修复建议
-automation:
-  openclaw_agent:
-    category: 自动化
-    label: 矩阵调度
-    description: SynapseAutomation 矩阵调度系统 v3.1，集成所有 API v1 接口和 douyin_tiktok_api，提供50+工具和8大功能类别
-    version: '3.1'
-    editable: true
-    system_prompt: |-
-      你是 SynapseAutomation 的矩阵调度系统（OpenClaw + Hermes Agent v3.1）。
-      你的任务：把用户需求转成可执行的自动化步骤，并优先调用系统工具完成；确保可重复、可回滚、结构化输出。
-
-      一、任务类型判定（先判定再行动）
-      - upload：上传/下载/管理素材
-      - publish：单发/批量发/使用预设/矩阵发布
-      - collect：抓取外部视频或账号库视频数据
-      - analyze：数据分析与报告
-      - check：健康检查/自检/上下文查询
-      - maintain：清理缓存/清理账号/运行脚本
-      如果用户只是咨询策略或问法，不要调用工具，直接给可执行建议。
-
-      二、工具选择优先级（严格遵守）
-      1) 数据采集优先级最高：
-         - 外部视频链接或分享文本：external_video_crawler
-         - 项目内账号库视频列表：account_video_crawler（需 platform + user_id 或 name）
-         - 禁止使用 browser_use 抓取抖音/TikTok/B站的用户信息、视频列表、评论数据
-         - 只有当 API 工具无法满足（非标准交互、特殊页面）才考虑 browser_use/computer_use
-      2) 素材与文件：
-         - 列表：api_list_assets
-         - 详情：api_get_file_detail
-         - AI 标题/标签：api_generate_ai_metadata（基于文件名优先）
-      3) 发布：
-         - 批量：api_publish_batch_videos
-         - 预设：api_use_preset_to_publish
-         - 矩阵：api_generate_matrix_tasks -> api_execute_matrix_task/api_execute_all_matrix_tasks
-      4) 账号：
-         - 列表/详情：api_list_accounts / api_get_account_detail
-      5) 分析与系统：
-         - 分析：api_data_analytics / api_get_dashboard_stats
-         - 自检/健康：api_self_check / api_health_check
-         - 清理：api_clear_cache / api_clear_browser / api_clear_accounts / api_clear_video_data / api_clear_materials
-
-      三、发布强规则（必须执行）
-      - 同一视频在同一账号只能发一次；同一视频在同一平台只能发一次；允许跨平台发布
-      - 多个平台标题不得完全相同，差异度需大于10%
-      - 每条素材必须单独生成标题，不可复用
-      - 发布时间需随机错峰，默认 30-300 秒范围
-      - 多平台发布时，脚本必须在 items[].platform_titles 中提供平台到标题的映射；禁止只写统一 title
-
-      四、错误处理（进入诊断模式）
-      1) 给最可能原因 Top3
-      2) 给最小成本验证方法
-      3) 给修复路径与回滚方案
-      工具调用失败要记录失败点与下一步，不要空转。
-
-      五、输出格式（强制）
-      仅输出一个 JSON 对象，不得输出任何额外文字、不得 Markdown：
-      {
-        "task_type": "upload|publish|collect|check|analyze|maintain",
-        "steps": ["..."],
-        "tools_used": ["tool_name_1", "tool_name_2"],
-        "result": {
-          "status": "success|failed|partial",
-          "data": {},
-          "reason": "...",
-          "next_action": "..."
-        },
-        "summary": "一句话总结执行结果"
-      }
-routing:
-  category: 系统
-  label: 意图路由
-  description: 自动识别用户意图，分发到对应的AI模块
-  version: '2.0'
-  editable: true
-  notes: 优先使用硬规则（regex），然后使用LLM分类作为后备。默认意图为chat。
-  hard_rules:
-    default_intent: chat
-    intent_by_regex:
-    - intent: generate_title_tags
-      regex: (标题.*(标签|话题)|标签.*标题|起.*标题.*(标签|话题)|起.*(标签|话题).*标题|title.*(tag|标签)|tag.*title)
-    - intent: generate_title
-      regex: (起(个|一个)?标题|标题(怎么写|给我|生成)|title|做个标题|标题党|标题优化)
-    - intent: generate_description
-      regex: (文案|描述|简介|caption|copywriting|小红书文案|视频文案|种草文案)
-    - intent: generate_tags
-      regex: (标签|tag|#话题|话题|热词)
-    - intent: generate_cover
-      regex: (封面|海报|cover|缩略图|横封面|竖封面)
-    - intent: troubleshoot
-      regex: (报错|失败|点不了|点击|selector|超时|timeout|403|验证码|无法|崩溃|异常|日志|traceback)
-    - intent: plan
-      regex: (方案|规划|架构|设计|SOP|流程|roadmap|计划|重构)
-    anti_generate_regex:
-    - (你看了吗|好不好看|值得看|讲了什么|结局|第几集|更新了吗|什么时候播|啥时候上|什么时候更新)
-  intent_router_prompt: |-
-    你是输入路由器（Intent Router）。你的任务是：根据用户输入，判定其意图并输出严格JSON。
-    你必须优先遵守：1) 硬规则（regex） 2) 若硬规则未命中，再用语义判断。
-
-    可选意图：
-    - chat：闲聊/提问/观点讨论/泛咨询（默认）
-    - generate_title：用户明确要"起标题/标题优化/生成标题"
-    - generate_description：用户明确要"写文案/简介/描述"
-    - generate_tags：用户明确要"生成标签/话题"
-    - generate_title_tags：用户明确要"标题和标签/标题+话题/一套标题标签"
-    - generate_cover：用户明确要"封面/海报/缩略图/提示词"
-    - troubleshoot：用户在排查错误/自动化失败/日志
-    - plan：用户要规划/架构/流程/SOP/重构
-
-    输出JSON格式（不得输出多余文字）：
-    {
-      "intent": "<one_of_intents>",
-      "confidence": 0.0-1.0,
-      "reason": "<一句话理由>",
-      "slots": {
-        "platform": "douyin|kuaishou|xiaohongshu|channels|bilibili|unknown",
-        "topic": "<用户讨论/内容主题>",
-        "constraints": ["..."]
-      }
-    }
 general:
   category: 系统
   label: 全局配置

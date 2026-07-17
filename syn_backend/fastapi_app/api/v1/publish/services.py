@@ -43,7 +43,8 @@ class PublishService:
         2: "channels",
         3: "douyin",
         4: "kuaishou",
-        5: "bilibili"
+        5: "bilibili",
+        6: "tiktok",
     }
 
     def __init__(self, task_manager=None):

@@ -62,6 +62,7 @@ export function ExecutionHistory() {
   const formatDate = (dateStr: string) => {
     if (!dateStr) return "-"
     const date = new Date(dateStr)
+    if (Number.isNaN(date.getTime())) return "-"
     return date.toLocaleString('zh-CN')
   }
 

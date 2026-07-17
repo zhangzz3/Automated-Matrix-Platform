@@ -16,6 +16,7 @@ export async function GET(request: NextRequest) {
       headers: {
         "Content-Type": "application/json",
       },
+      cache: "no-store",
     });
 
     const payload = await response.json();
@@ -25,6 +26,10 @@ export async function GET(request: NextRequest) {
       data: payload?.videos ?? payload?.data ?? [],
       summary: payload?.summary ?? null,
       chartData: payload?.chartData ?? null,
+    }, {
+      headers: {
+        "Cache-Control": "no-store",
+      },
     });
   } catch (error) {
     console.error("Analytics videos error:", error);

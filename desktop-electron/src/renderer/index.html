@@ -4,7 +4,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>SynapseAutomation</title>
+    <title>数智自动化平台</title>
     <style>
         @import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap');
 
@@ -199,9 +199,7 @@
         }
 
         .tab-item svg,
-        .sidebar-action svg,
-        .tab-item .hermes-logo-icon,
-        .sidebar-action .hermes-logo-icon {
+        .sidebar-action svg {
             width: 18px;
             height: 18px;
             transition: var(--transition);
@@ -212,16 +210,6 @@
             color: var(--text-dim);
         }
 
-        .tab-item .hermes-logo-icon,
-        .sidebar-action .hermes-logo-icon {
-            display: inline-block;
-            background-color: currentColor;
-            color: var(--text-dim);
-            opacity: 0.9;
-            mask: url("./assets/hermes-agent-logo.svg") no-repeat center / contain;
-            -webkit-mask: url("./assets/hermes-agent-logo.svg") no-repeat center / contain;
-        }
-
         .tab-item.active svg,
         .add-btn svg,
         .settings-btn:hover svg,
@@ -229,18 +217,7 @@
             color: var(--accent);
         }
 
-        .tab-item.active .hermes-logo-icon,
-        .sidebar-action:hover .hermes-logo-icon,
-        .sidebar-action.active .hermes-logo-icon {
-            color: var(--accent);
-            opacity: 1;
-        }
-
         .tab-item.active svg {
-            filter: drop-shadow(0 0 8px rgba(255, 255, 255, 0.12));
-        }
-
-        .tab-item.active .hermes-logo-icon {
             filter: drop-shadow(0 0 8px rgba(255, 255, 255, 0.12));
         }
 
@@ -769,7 +746,7 @@
                 <div class="settings-item" onclick="restartAllServices()">
                     <div class="settings-item-info">
                         <div class="settings-item-label">重启所有服务</div>
-                        <div class="settings-item-desc">Frontend + Supervisor + Backend + Worker + Hermes + Celery</div>
+                        <div class="settings-item-desc">Frontend + Supervisor + Backend + Worker + Celery</div>
                     </div>
                     <div class="settings-item-action">
                         <button class="settings-btn-small settings-btn-primary">重启</button>
@@ -884,23 +861,6 @@
                     <path d="M8.5 12h7"></path>
                 </svg>
             </button>
-
-            <div class="sidebar-action-group" id="hermes-menu-group">
-                <button class="sidebar-action hermes-btn" id="hermes-dashboard-btn" type="button" title="Hermes"
-                    data-tooltip="Hermes" aria-haspopup="menu" aria-expanded="false" aria-controls="hermes-entry-menu">
-                    <span class="hermes-logo-icon" aria-hidden="true"></span>
-                </button>
-                <div class="sidebar-action-menu" id="hermes-entry-menu" role="menu" aria-label="Hermes entries">
-                    <button class="sidebar-action-option" id="hermes-dashboard-entry" type="button" role="menuitem">
-                        <span class="sidebar-action-option-title">HermesAgentDashboard</span>
-                        <span class="sidebar-action-option-desc">进入 Dashboard 界面</span>
-                    </button>
-                    <button class="sidebar-action-option" id="hermes-webui-entry" type="button" role="menuitem">
-                        <span class="sidebar-action-option-title">HermesAgentWebUI</span>
-                        <span class="sidebar-action-option-desc">进入 WebUI 界面</span>
-                    </button>
-                </div>
-            </div>
 
             <button class="sidebar-action settings-btn" id="settings-btn" type="button" title="系统设置"
                 data-tooltip="系统设置">

@@ -127,7 +127,7 @@ export function AgentChat() {
       // 展示上下文信息
       const assistantMessage: Message = {
         role: "assistant",
-        content: `**系统状态概览：**\n\n📊 **账号统计：**\n- 总账号数：${context?.accounts?.length || 0}\n- 抖音账号：${context?.accounts?.filter((a: any) => a.platform === 'douyin').length || 0}\n- 快手账号：${context?.accounts?.filter((a: any) => a.platform === 'kuaishou').length || 0}\n- 小红书账号：${context?.accounts?.filter((a: any) => a.platform === 'xiaohongshu').length || 0}\n- 视频号账号：${context?.accounts?.filter((a: any) => a.platform === 'channels').length || 0}\n\n📹 **素材统计：**\n- 可用视频：${context?.videos?.length || 0} 个\n\n你想要做什么操作？`,
+        content: `**系统状态概览：**\n\n📊 **账号统计：**\n- 总账号数：${context?.accounts?.length || 0}\n- 抖音账号：${context?.accounts?.filter((a: any) => a.platform === 'douyin').length || 0}\n- 快手账号：${context?.accounts?.filter((a: any) => a.platform === 'kuaishou').length || 0}\n- 小红书账号：${context?.accounts?.filter((a: any) => a.platform === 'xiaohongshu').length || 0}\n- 视频号账号：${context?.accounts?.filter((a: any) => a.platform === 'channels').length || 0}\n- TikTok账号：${context?.accounts?.filter((a: any) => a.platform === 'tiktok').length || 0}\n\n📹 **素材统计：**\n- 可用视频：${context?.videos?.length || 0} 个\n\n你想要做什么操作？`,
         timestamp: new Date()
       }
 
@@ -385,7 +385,7 @@ export function AgentChat() {
             </div>
             <Separator className="my-2" />
 
-            {["douyin", "kuaishou", "xiaohongshu", "channels", "bilibili"].map(platform => {
+            {["douyin", "kuaishou", "xiaohongshu", "channels", "bilibili", "tiktok"].map(platform => {
               const count = context?.accounts?.filter((a: any) => a.platform === platform).length || 0
               if (count === 0) return null
 
@@ -395,7 +395,8 @@ export function AgentChat() {
                     {platform === "douyin" ? "抖音" :
                      platform === "kuaishou" ? "快手" :
                      platform === "xiaohongshu" ? "小红书" :
-                     platform === "channels" ? "视频号" : "B站"}
+                     platform === "channels" ? "视频号" :
+                     platform === "bilibili" ? "B站" : "TikTok"}
                   </span>
                   <span className="text-sm">{count}</span>
                 </div>

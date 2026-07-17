@@ -66,6 +66,7 @@ const PLATFORM_CODE_MAP: Record<PlatformKey, number> = {
   xiaohongshu: 1,
   bilibili: 5,
   channels: 2,
+  tiktok: 6,
 }
 
 type IntervalMode = "account_first" | "video_first"

@@ -14,11 +14,9 @@ import {
 import { Switch } from "@/components/ui/switch"
 import { useToast } from "@/components/ui/use-toast"
 import { AIServiceProviderCard } from "@/components/settings/ai-service-provider-card"
-import { HermesProviderCard } from "@/components/settings/hermes-provider-card"
 import {
   Activity,
   AlertTriangle,
-  Bot,
   Cookie,
   Database,
   Download,
@@ -64,9 +62,6 @@ const statusLabels: Record<string, string> = {
   supervisor: "调度器",
   playwright_worker: "Playwright Worker",
   celery_worker: "Celery Worker",
-  hermes_gateway: "Hermes Gateway",
-  hermes_dashboard: "Hermes Dashboard",
-  hermes_webui: "Hermes WebUI",
 }
 
 const sectionMeta: Array<{
@@ -76,7 +71,7 @@ const sectionMeta: Array<{
   icon: typeof Activity
 }> = [
   { key: "overview", label: "运行概览", description: "运行时与服务状态", icon: Activity },
-  { key: "models", label: "模型接入", description: "Hermes 模型与提供商", icon: Bot },
+  { key: "models", label: "模型接入", description: "图片、视频和语音模型", icon: Activity },
   { key: "browsers", label: "浏览器管理", description: "运行时与浏览器资源", icon: Globe },
   { key: "processes", label: "进程管理", description: "重启、停止与退出", icon: RotateCcw },
   { key: "storage", label: "数据清理", description: "缓存、账号与素材", icon: Database },
@@ -382,7 +377,6 @@ export default function SettingsPage() {
 
   const renderModels = () => (
     <div className="space-y-6">
-      <HermesProviderCard />
       <AIServiceProviderCard
         serviceType="cover_generation"
         title="图片生成"

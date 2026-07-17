@@ -15,6 +15,7 @@ PLATFORM_V2_SWITCHES = {
     "kuaishou": True,      # 快手使用V2 (复制自正确实现)
     "xiaohongshu": True,   # 小红书使用V2 (复制自正确实现)
     "tencent": True,       # 视频号使用V2 (复制自正确实现)
+    "tiktok": True,        # TikTok 使用V2
 }
 
 
@@ -23,7 +24,7 @@ def should_use_v2_service(platform: str) -> bool:
     判断是否应该使用V2服务
 
     Args:
-        platform: 平台名称 (bilibili/douyin/kuaishou/xiaohongshu/tencent)
+        platform: 平台名称 (bilibili/douyin/kuaishou/xiaohongshu/tencent/tiktok)
 
     Returns:
         bool: True使用V2, False使用旧版

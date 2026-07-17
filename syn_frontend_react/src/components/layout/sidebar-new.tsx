@@ -3,10 +3,11 @@
 import * as React from "react"
 import Image from "next/image"
 import Link from "next/link"
-import { usePathname } from "next/navigation"
+import { usePathname, useSearchParams } from "next/navigation"
 import { AnimatePresence, motion } from "framer-motion"
 import {
   BarChart3,
+  BookOpenText,
   ChevronsLeft,
   ChevronDown,
   ClipboardList,
@@ -14,6 +15,10 @@ import {
   Globe,
   LayoutDashboard,
   LayoutGrid,
+  MessageCircleReply,
+  Link2,
+  ListChecks,
+  Play,
   Settings,
   TrendingUp,
   UsersRound,
@@ -24,7 +29,6 @@ import { Button } from "@/components/ui/button"
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible"
 import { ScrollArea } from "@/components/ui/scroll-area"
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip"
-import { HermesLogoIcon } from "@/components/hermes-logo-icon"
 import { cn } from "@/lib/utils"
 
 const DouyinIcon = ({ className }: { className?: string }) => (
@@ -57,6 +61,12 @@ const ChannelsIcon = ({ className }: { className?: string }) => (
   </div>
 )
 
+const TiktokIcon = ({ className }: { className?: string }) => (
+  <div className={cn("relative flex shrink-0 items-center justify-center", className)}>
+    <Image src="/Tiktok.svg" alt="TikTok" width={16} height={16} className="object-contain" />
+  </div>
+)
+
 interface NavItem {
   label: string
   href?: string
@@ -85,6 +95,16 @@ const navSections: NavSection[] = [
     ],
   },
   {
+    label: "养号管理",
+    items: [
+      { label: "数据看板", href: "/account-warmup", icon: LayoutDashboard },
+      { label: "人设管理", href: "/account-warmup?section=personas", icon: BookOpenText },
+      { label: "账号关联", href: "/account-warmup?section=bindings", icon: Link2 },
+      { label: "养号操作", href: "/account-warmup?section=operate", icon: Play },
+      { label: "养号记录", href: "/account-warmup?section=records", icon: ListChecks },
+    ],
+  },
+  {
     label: "分发",
     items: [
       { label: "矩阵发布", href: "/publish/matrix", icon: LayoutGrid },
@@ -104,6 +124,7 @@ const navSections: NavSection[] = [
           { label: "快手", href: "/analytics/videos/kuaishou", icon: KuaishouIcon },
           { label: "小红书", href: "/analytics/videos/xiaohongshu", icon: XhsIcon },
           { label: "视频号", href: "/analytics/videos/channels", icon: ChannelsIcon },
+          { label: "TikTok", href: "/analytics/videos/tiktok", icon: TiktokIcon },
         ],
       },
       { label: "数据趋势", href: "/analytics/trends", icon: TrendingUp },
@@ -111,7 +132,9 @@ const navSections: NavSection[] = [
   },
   {
     label: "智能",
-    items: [{ label: "Hermes Agent", href: "/ai-agent", icon: HermesLogoIcon }],
+    items: [
+      { label: "评论回复", href: "/comment-replies", icon: MessageCircleReply },
+    ],
   },
   {
     label: "系统",
@@ -134,6 +157,9 @@ export function SidebarNew({
   onNavigate,
 }: SidebarProps) {
   const pathname = usePathname()
+  const searchParams = useSearchParams()
+  const query = searchParams.toString()
+  const currentHref = query ? `${pathname}?${query}` : pathname
 
   return (
     <div className="relative flex">
@@ -154,8 +180,8 @@ export function SidebarNew({
                 transition={{ duration: 0.3 }}
                 className="flex items-center gap-3"
               >
-                <img src="/logo.png" alt="Synapse Logo" className="h-10 w-10 rounded-full object-cover" />
-                <span className="whitespace-nowrap text-base font-semibold tracking-tight">SynapseAutomation</span>
+                <img src="/app-logo.svg" alt="数智自动化平台" className="h-10 w-10 rounded-2xl object-cover" />
+                <span className="whitespace-nowrap text-base font-semibold tracking-tight">数智自动化平台</span>
               </motion.div>
             ) : (
               <motion.div
@@ -165,7 +191,7 @@ export function SidebarNew({
                 exit={{ opacity: 0, scale: 0.8 }}
                 transition={{ duration: 0.3 }}
               >
-                <img src="/logo.png" alt="Synapse Logo" className="h-10 w-10 rounded-full object-cover" />
+                <img src="/app-logo.svg" alt="数智自动化平台" className="h-10 w-10 rounded-2xl object-cover" />
               </motion.div>
             )}
           </AnimatePresence>
@@ -194,16 +220,17 @@ export function SidebarNew({
                 <div className="space-y-1">
                   {section.items.map((item) => {
                     const Icon = item.icon
-                    const isActive = item.href ? pathname === item.href : false
+                    const isActive = item.href ? currentHref === item.href || pathname === item.href : false
                     const hasChildren = (item.children?.length ?? 0) > 0
 
                     if (hasChildren) {
-                      const shouldOpen = pathname.startsWith("/analytics/videos")
+                      const childActive = item.children?.some((child) => child.href === currentHref || child.href === pathname) ?? false
+                      const shouldOpen = childActive || (item.href ? pathname === item.href : false)
                       const triggerContent = (
                         <div
                           className={cn(
                             "group relative flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-sm font-medium transition-all duration-200",
-                            "text-white/70 hover:bg-white/5 hover:text-white",
+                            childActive || isActive ? "bg-white/10 text-white" : "text-white/70 hover:bg-white/5 hover:text-white",
                           )}
                         >
                           <Icon className="relative h-5 w-5 shrink-0" suppressHydrationWarning />
@@ -244,7 +271,7 @@ export function SidebarNew({
                           <CollapsibleContent className="space-y-1 pl-4 pt-1">
                             {item.children?.map((child) => {
                               const ChildIcon = child.icon
-                              const childActive = pathname === child.href
+                              const childActive = child.href === currentHref || child.href === pathname
                               return (
                                 <Link
                                   key={child.label}

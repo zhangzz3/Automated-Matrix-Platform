@@ -22,7 +22,7 @@ class SessionManager:
     def __init__(self, platform_name: str):
         """
         Args:
-            platform_name: 平台名称 (douyin/kuaishou/tencent/xiaohongshu)
+            platform_name: 平台名称 (douyin/kuaishou/tencent/xiaohongshu/tiktok)
         """
         self.platform_name = platform_name
         self._memory_sessions: Dict[str, Dict[str, Any]] = {}
@@ -209,3 +209,4 @@ douyin_session_manager = SessionManager("douyin")
 kuaishou_session_manager = SessionManager("kuaishou")
 tencent_session_manager = SessionManager("tencent")
 xiaohongshu_session_manager = SessionManager("xiaohongshu")
+tiktok_session_manager = SessionManager("tiktok")

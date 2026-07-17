@@ -28,6 +28,7 @@ def _load_adapter(platform: PlatformType):
         PlatformType.KUAISHOU: "app_new.platforms.kuaishou",
         PlatformType.XIAOHONGSHU: "app_new.platforms.xiaohongshu",
         PlatformType.TENCENT: "app_new.platforms.tencent",
+        PlatformType.TIKTOK: "app_new.platforms.tiktok",
     }[platform]
     class_name = {
         PlatformType.BILIBILI: "BilibiliAdapter",
@@ -35,6 +36,7 @@ def _load_adapter(platform: PlatformType):
         PlatformType.KUAISHOU: "KuaishouAdapter",
         PlatformType.XIAOHONGSHU: "XiaohongshuAdapter",
         PlatformType.TENCENT: "TencentAdapter",
+        PlatformType.TIKTOK: "TikTokAdapter",
     }[platform]
     module = importlib.import_module(module_name)
     return getattr(module, class_name)
@@ -146,6 +148,40 @@ class KuaishouLoginServiceV2:
         return None
 
 
+class TikTokLoginServiceV2:
+    @staticmethod
+    async def get_qrcode() -> Tuple[str, str, str]:
+        adapter = _load_adapter(PlatformType.TIKTOK)(get_adapter_config())
+        qr_data = await adapter.get_qrcode()
+        return qr_data.session_id, qr_data.qr_url, qr_data.qr_image
+
+    @staticmethod
+    async def poll_status(session_id: str) -> Dict[str, Any]:
+        adapter = _load_adapter(PlatformType.TIKTOK)(get_adapter_config())
+        result = await adapter.poll_status(session_id)
+        response = {"status": result.status.value, "message": result.message}
+        if result.status == _confirmed_status():
+            response["data"] = {
+                "cookies": result.cookies,
+                "user_info": {
+                    "user_id": result.user_info.user_id or "",
+                    "username": result.user_info.username or result.user_info.name or "",
+                    "name": result.user_info.name or "",
+                    "avatar": result.user_info.avatar or "",
+                },
+                "full_state": result.full_state,
+            }
+        return response
+
+    @staticmethod
+    async def supports_api_login() -> bool:
+        return True
+
+    @staticmethod
+    def get_sse_type() -> None:
+        return None
+
+
 class XiaohongshuLoginServiceV2:
     @staticmethod
     async def get_qrcode() -> Tuple[str, str, str]:
@@ -222,5 +258,6 @@ def get_login_service_v2(platform: PlatformType):
         PlatformType.DOUYIN: DouyinLoginServiceV2,
         PlatformType.KUAISHOU: KuaishouLoginServiceV2,
         PlatformType.TENCENT: TencentLoginServiceV2,
+        PlatformType.TIKTOK: TikTokLoginServiceV2,
     }
     return service_map[platform]

@@ -1,7 +1,7 @@
 {
-  "name": "SynapseAutomation",
+  "name": "shuzhi-automation-platform",
   "version": "1.1.0",
-  "description": "SynapseAutomation",
+  "description": "数智自动化平台",
   "main": "src/main/index.js",
   "author": "Laihiujin",
   "license": "Apache-2.0",
@@ -23,8 +23,8 @@
   },
   "build": {
     "appId": "com.synapse.automation",
-    "productName": "SynapseAutomation",
-    "artifactName": "SynapseAutomation-${version}-setup.${ext}",
+    "productName": "数智自动化平台",
+    "artifactName": "数智自动化平台-${version}-setup.${ext}",
     "asar": true,
     "asarUnpack": [
       "src/renderer/**",
@@ -48,14 +48,6 @@
         ]
       },
       {
-        "from": "../dist/services",
-        "to": "services",
-        "filter": [
-          "**/*",
-          "!**/nul"
-        ]
-      },
-      {
         "from": "../synenv",
         "to": "synenv",
         "filter": [
@@ -72,47 +64,6 @@
         "filter": [
           "hibbiki-*/**/*",
           "!**/nul"
-        ]
-      },
-      {
-        "from": "../tools/hermes-agent",
-        "to": "tools/hermes-agent",
-        "filter": [
-          "**/*",
-          "!**/.git/**",
-          "!**/__pycache__/**",
-          "!**/*.pyc",
-          "!**/*.pyo",
-          "!**/.pytest_cache/**",
-          "!**/tests/**",
-          "!**/node_modules/**",
-          "!**/web/**",
-          "!**/.venv/**",
-          "!**/*.egg-info/**",
-          "!**/nul"
-        ]
-      },
-      {
-        "from": "../tools/hermes-webui",
-        "to": "tools/hermes-webui",
-        "filter": [
-          "**/*",
-          "!**/.git/**",
-          "!**/.github/**",
-          "!**/__pycache__/**",
-          "!**/*.pyc",
-          "!**/*.pyo",
-          "!**/tests/**",
-          "!**/docs/**",
-          "!**/nul"
-        ]
-      },
-      {
-        "from": "../scripts/hermes",
-        "to": "scripts/hermes",
-        "filter": [
-          "*.ps1",
-          "*.cmd"
         ]
       },
       {
@@ -146,10 +97,12 @@
           "!**/browser_profiles/**",
           "!**/videoFile/**",
           "!**/logs/**",
+          "!**/debug_screenshots/**",
           "!**/db/*.db",
           "!**/db/*.db-*",
           "!**/db/*.sqlite",
           "!**/db/*.sqlite-*",
+          "!**/db/*.json",
           "!**/db/frontend_accounts_snapshot.json",
           "!**/backups/**",
           "!**/nul"
@@ -180,18 +133,13 @@
         "from": "../config",
         "to": "config",
         "filter": [
-          "**/*"
-        ]
-      },
-      {
-        "from": "resources/redis",
-        "to": "redis",
-        "filter": [
-          "redis-server.exe",
-          "redis-cli.exe",
-          "redis.windows.conf",
-          "redis.windows-service.conf",
-          "EventLog.dll"
+          "**/*",
+          "!**/__pycache__/**",
+          "!**/*.pyc",
+          "!**/cookiesFile/**",
+          "!**/browser_profiles/**",
+          "!**/logs/**",
+          "!**/nul"
         ]
       }
     ],
@@ -216,7 +164,7 @@
       "perMachine": false,
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true,
-      "shortcutName": "SynapseAutomation",
+      "shortcutName": "数智自动化平台",
       "installerIcon": "build/icon.ico",
       "uninstallerIcon": "build/icon.ico",
       "installerHeaderIcon": "build/icon.ico",

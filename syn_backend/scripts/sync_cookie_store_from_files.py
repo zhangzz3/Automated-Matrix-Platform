@@ -4,7 +4,7 @@ from pathlib import Path
 from myUtils.cookie_manager import cookie_manager
 
 
-PLATFORMS = {"bilibili", "kuaishou", "douyin", "xiaohongshu", "channels"}
+PLATFORMS = {"bilibili", "kuaishou", "douyin", "xiaohongshu", "channels", "tiktok"}
 
 
 def _parse_platform_and_account_id(filename: str):

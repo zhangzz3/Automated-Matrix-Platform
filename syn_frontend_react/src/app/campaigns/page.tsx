@@ -1,6 +1,6 @@
 "use client"
 
-import { useMemo, useState } from "react"
+import { Suspense, useMemo, useState } from "react"
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query"
 import { Plus, Search, Package, MoreHorizontal, Pause, Play, Trash2 } from "lucide-react"
 import { format } from "date-fns"
@@ -23,7 +23,7 @@ import {
 } from "@/components/ui/dropdown-menu"
 import { PageHeader } from "@/components/layout/page-scaffold"
 
-export default function CampaignsPage() {
+function CampaignsPageContent() {
     const router = useRouter()
     const { toast } = useToast()
     const queryClient = useQueryClient()
@@ -274,5 +274,13 @@ export default function CampaignsPage() {
                 onSuccess={() => queryClient.invalidateQueries({ queryKey: ["campaigns"] })}
             />
         </div>
+    )
+}
+
+export default function CampaignsPage() {
+    return (
+        <Suspense fallback={<div className="px-6 py-6 text-sm text-muted-foreground">加载中...</div>}>
+            <CampaignsPageContent />
+        </Suspense>
     )
 }

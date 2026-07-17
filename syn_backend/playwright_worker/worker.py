@@ -200,6 +200,7 @@ from app_new.platforms.douyin import DouyinAdapter
 from app_new.platforms.kuaishou import KuaishouAdapter
 from app_new.platforms.xiaohongshu import XiaohongshuAdapter
 from app_new.platforms.bilibili import BilibiliAdapter
+from app_new.platforms.tiktok import TikTokAdapter
 from app_new.platforms.base import LoginStatus
 
 # 创建 FastAPI 应用
@@ -239,11 +240,13 @@ PLATFORM_ADAPTERS = {
     "kuaishou": KuaishouAdapter,
     "xiaohongshu": XiaohongshuAdapter,
     "bilibili": BilibiliAdapter,
+    "tiktok": TikTokAdapter,
+    "tk": TikTokAdapter,
 }
 
 
 class EnrichAccountRequest(BaseModel):
-    platform: str = Field(..., description="平台名称 (tencent/douyin/kuaishou/xiaohongshu/bilibili)")
+    platform: str = Field(..., description="平台名称 (tencent/douyin/kuaishou/xiaohongshu/bilibili/tiktok)")
     storage_state: Dict[str, Any] = Field(default_factory=dict, description="Playwright storage_state JSON")
     account_id: str | None = Field(default=None, description="账号ID(用于设备指纹)")
     # None => 使用环境变量 `PLAYWRIGHT_HEADLESS` 的默认值
@@ -252,7 +255,7 @@ class EnrichAccountRequest(BaseModel):
 
 
 class OpenCreatorCenterRequest(BaseModel):
-    platform: str = Field(..., description="平台名称 (tencent/channels/douyin/kuaishou/xiaohongshu/bilibili)")
+    platform: str = Field(..., description="平台名称 (tencent/channels/douyin/kuaishou/xiaohongshu/bilibili/tiktok)")
     storage_state: Dict[str, Any] = Field(..., description="Playwright storage_state JSON")
     account_id: str | None = Field(default=None, description="账号ID(用于设备指纹)")
     apply_fingerprint: bool = Field(default=True, description="是否应用设备指纹")
@@ -278,6 +281,8 @@ _PLATFORM_PROFILE_URL = {
     "kuaishou": "https://cp.kuaishou.com/profile",
     "xiaohongshu": "https://creator.xiaohongshu.com/new/home",
     "bilibili": "https://member.bilibili.com/platform/home",
+    "tiktok": "https://www.tiktok.com/tiktokstudio/content",
+    "tk": "https://www.tiktok.com/tiktokstudio/content",
 }
 
 _CHANNELS_LOGIN_TEXT_MARKERS = (
@@ -650,6 +655,20 @@ async def fetch_creator_sec_uid(req: CreatorSecUidRequest):
         browser = None
         context = None
         try:
+            launch_kwargs = {"args": ["--no-sandbox"]}
+            if platform_code in {"tiktok", "tk"}:
+                for chrome_path in (
+                    Path(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+                    Path(r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe"),
+                    Path(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"),
+                ):
+                    if chrome_path.is_file():
+                        launch_kwargs = {
+                            "executable_path": str(chrome_path),
+                            "args": ["--no-sandbox", "--disable-quic", "--disable-http2"],
+                        }
+                        break
+
             browser, context, _, _ = await create_context_with_policy(
                 pw,
                 platform=platform_code,
@@ -657,7 +676,7 @@ async def fetch_creator_sec_uid(req: CreatorSecUidRequest):
                 headless=headless,
                 storage_state=req.storage_state,
                 force_ephemeral=bool(req.storage_state),
-                launch_kwargs={"args": ["--no-sandbox"]},
+                launch_kwargs=launch_kwargs,
             )
             _append_sec_uid_log("context created")
             page = await context.new_page()
@@ -854,6 +873,8 @@ async def _check_single_account_login_worker(account_id: str, platform: str, coo
         "kuaishou": "https://cp.kuaishou.com/profile",
         "channels": "https://channels.weixin.qq.com/platform/home",
         "tencent": "https://channels.weixin.qq.com/platform/home",
+        "tiktok": "https://www.tiktok.com/tiktokstudio/content",
+        "tk": "https://www.tiktok.com/tiktokstudio/content",
     }
 
     creator_url = creator_urls.get(platform)
@@ -937,7 +958,7 @@ async def _check_single_account_login_worker(account_id: str, platform: str, coo
         except Exception as e:
             logger.warning(f"[Worker] Cleanup failed: {e}")
 
-    if result["login_status"] in {"logged_in", "session_expired"}:
+    if result["login_status"] in {"logged_in", "session_expired", "error"}:
         try:
             from myUtils.login_status_checker import login_status_checker
 
@@ -1090,15 +1111,39 @@ async def enrich_account(req: EnrichAccountRequest):
         browser = None
         context = None
         try:
-            browser, context, _, _ = await create_context_with_policy(
-                pw,
-                platform=platform_code,
-                account_id=req.account_id,
-                headless=headless,
-                storage_state=req.storage_state,
-                force_ephemeral=bool(req.storage_state),
-                launch_kwargs={"args": ["--no-sandbox"]},
-            )
+            if platform_code in {"tiktok", "tk"}:
+                chrome_executable = None
+                for chrome_path in (
+                    Path(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+                    Path(r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe"),
+                    Path(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"),
+                ):
+                    if chrome_path.is_file():
+                        chrome_executable = str(chrome_path)
+                        break
+                launch_kwargs = {
+                    "headless": headless,
+                    "args": ["--no-sandbox", "--disable-quic", "--disable-http2"],
+                }
+                if chrome_executable:
+                    launch_kwargs["executable_path"] = chrome_executable
+                browser = await pw.chromium.launch(**launch_kwargs)
+                context = await browser.new_context(
+                    storage_state=req.storage_state,
+                    viewport={"width": 1280, "height": 800},
+                    locale="en-US",
+                )
+            else:
+                browser, context, _, _ = await create_context_with_policy(
+                    pw,
+                    platform=platform_code,
+                    account_id=req.account_id,
+                    headless=headless,
+                    storage_state=req.storage_state,
+                    force_ephemeral=bool(req.storage_state),
+                    launch_kwargs={"args": ["--no-sandbox"]},
+                )
+
             page = await context.new_page()
             await page.goto(profile_url, timeout=req.timeout_ms, wait_until="domcontentloaded")
             await asyncio.sleep(2)
@@ -1118,7 +1163,6 @@ async def enrich_account(req: EnrichAccountRequest):
                     user_info = await extract_fn(page, cookies_list)
             else:
                 user_info = None
-
             if not user_info:
                 return {"success": True, "data": {"user_id": None, "name": None, "avatar": None, "extra": None}}
 
@@ -1146,14 +1190,13 @@ async def enrich_account(req: EnrichAccountRequest):
         logger.error(f"[Worker] enrich_account failed: {err}", exc_info=True)
         return JSONResponse(status_code=500, content={"success": False, "error": err})
 
-
 @app.post("/qrcode/generate")
 async def generate_qrcode(platform: str, account_id: str, headless: bool | None = None):
     """
     生成登录二维码
 
     Args:
-        platform: 平台名称 (tencent/douyin/kuaishou/xiaohongshu/bilibili)
+        platform: 平台名称 (tencent/douyin/kuaishou/xiaohongshu/bilibili/tiktok)
         account_id: 账号ID
         headless: 是否无头模式
     """
@@ -1170,8 +1213,8 @@ async def generate_qrcode(platform: str, account_id: str, headless: bool | None 
 
         if headless is None:
             headless = _env_bool("PLAYWRIGHT_HEADLESS", True)
-        if platform.lower() == "douyin" and headless:
-            logger.info("[Worker] Forcing visible browser for Douyin QR login")
+        if platform.lower() in {"douyin", "tiktok", "tk"} and headless:
+            logger.info(f"[Worker] Forcing visible browser for {platform} QR login")
             headless = False
 
         # 创建适配器实例
@@ -1294,6 +1337,18 @@ async def debug_qrcode_session(session_id: str):
                 from app_new.session_manager import douyin_session_manager
 
                 platform_session = douyin_session_manager.get_session(session_id)
+                if platform_session:
+                    page = platform_session.get("page")
+                    context = platform_session.get("context")
+                else:
+                    context = None
+            except Exception:
+                context = None
+        elif not page and hasattr(adapter, "platform_name") and adapter.platform_name == "tiktok":
+            try:
+                from app_new.session_manager import tiktok_session_manager
+
+                platform_session = tiktok_session_manager.get_session(session_id)
                 if platform_session:
                     page = platform_session.get("page")
                     context = platform_session.get("context")

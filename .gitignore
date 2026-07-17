@@ -31,6 +31,14 @@ ENV/
 /test_*.py
 /check_*.py
 /debug_*.py
+/debug_*.png
+/debug_*.jpg
+/temp_*.jpg
+/temp_*.jpeg
+/temp_*.png
+/temp_publish_payload.json
+/debug_screenshots/
+/release-data-backup-*/
 /scripts/test_*.py
 /QRCODE_*.md
 /TEST_*.md
@@ -88,7 +96,9 @@ syn_backend/data/ip_pool.json
 syn_backend/data/account_stats.json
 syn_backend/data/campaigns.json
 syn_backend/data/published_works.json
+syn_backend/db/account_warmup.json
 syn_backend/db/frontend_accounts_snapshot.json
+syn_backend/debug_screenshots/
 syn_backend/uploader/**/qrcode.png
 syn_backend/Redis/
 
@@ -106,6 +116,8 @@ syn_backend/config/hermes_agent.toml
 /.tmp-hibbiki/
 tmp/
 browsers/.links/
+browsers/.install.lock
+browsers/chromium-*/
 browsers/chromium/hibbiki-*/
 browsers/chromium_headless_shell-*/
 browsers/ffmpeg-*/

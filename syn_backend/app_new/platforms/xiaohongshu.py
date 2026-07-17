@@ -22,7 +22,10 @@ class XiaohongshuAdapter(PlatformAdapter):
     def __init__(self, config: Dict[str, Any] = None):
         super().__init__(config)
         self.platform_name = "xiaohongshu"
-        self.headless = config.get("headless", True) if config else True
+        # XHS warmup needs both creator.xiaohongshu.com and www.xiaohongshu.com
+        # login states. The main site may show a second QR code, so keep this
+        # login browser visible until both domains are confirmed.
+        self.headless = False
         self.account_id = config.get("account_id") if config else None
 
     async def get_qrcode(self) -> QRCodeData:
@@ -52,7 +55,9 @@ class XiaohongshuAdapter(PlatformAdapter):
                 "playwright": playwright,
                 "browser": browser,
                 "context": context,
-                "page": page
+                "page": page,
+                "creator_confirmed": False,
+                "main_site_checked": False,
             })
 
             # 访问小红书创作者中心
@@ -141,15 +146,28 @@ class XiaohongshuAdapter(PlatformAdapter):
 
             logger.debug(f"[XHS] poll cookies: {cookie_names}, url={page.url}")
 
-            # 检查关键Cookie
-            if (
-                any(c["name"] in ["web_session", "xhsuid", "customer-sso-sid", "a1", "webId"] for c in cookies)
-                and "login" not in page.url.lower()
-            ):
+            # 检查创作者中心关键 Cookie
+            if self._has_xhs_login_cookie(cookies) and "login" not in page.url.lower():
                 cookie_str = "; ".join([f"{c['name']}={c['value']}" for c in cookies])
 
-                # 提取用户信息
-                user_info = await self._extract_user_info(page, cookies)
+                # 提取一次创作者中心用户信息，随后转到主站二次确认登录态
+                if not session.get("creator_confirmed"):
+                    session["creator_user_info"] = await self._extract_user_info(page, cookies)
+                    session["creator_confirmed"] = True
+                    logger.info("[XHS] Creator login confirmed, checking www.xiaohongshu.com login state")
+
+                main_site_ready = await self._ensure_main_site_login(session, context, page)
+                if not main_site_ready:
+                    return LoginResult(
+                        status=LoginStatus.WAITING,
+                        message="创作者中心已登录，请在打开的小红书主站页面继续扫码登录"
+                    )
+
+                cookies = await context.cookies()
+                cookie_str = "; ".join([f"{c['name']}={c['value']}" for c in cookies])
+                user_info = session.get("creator_user_info") or await self._extract_user_info(page, cookies)
+
+                await self._prime_login_domains(context, page)
 
                 try:
                     full_state = await context.storage_state()
@@ -159,7 +177,7 @@ class XiaohongshuAdapter(PlatformAdapter):
 
                 await self.cleanup_session(session_id)
 
-                logger.info(f"[XHS] Login confirmed: uid={user_info.user_id}")
+                logger.info(f"[XHS] Login confirmed on creator + main site: uid={user_info.user_id}")
 
                 return LoginResult(
                     status=LoginStatus.CONFIRMED,
@@ -201,6 +219,76 @@ class XiaohongshuAdapter(PlatformAdapter):
         return False  # 需要Playwright
 
     # ========== Helper Methods ==========
+
+    def _has_xhs_login_cookie(self, cookies: list) -> bool:
+        return any(c.get("name") in ["web_session", "xhsuid", "customer-sso-sid", "a1", "webId"] for c in cookies)
+
+    async def _ensure_main_site_login(self, session: Dict[str, Any], context: Any, page: Page) -> bool:
+        if not session.get("main_site_checked") or "xiaohongshu.com" not in page.url:
+            try:
+                await page.goto("https://www.xiaohongshu.com/search_result?keyword=%E8%82%B2%E5%84%BF%E7%A7%91%E6%99%AE&source=web_search_result_notes", wait_until="domcontentloaded", timeout=45000)
+                await page.wait_for_timeout(3000)
+                session["main_site_checked"] = True
+            except Exception as exc:
+                logger.warning(f"[XHS] Open main site for dual login failed: {exc}")
+                return False
+
+        if await self._is_main_site_login_required(page):
+            logger.info("[XHS] Main site login is still required; waiting for second QR scan")
+            return False
+
+        cookies = await context.cookies("https://www.xiaohongshu.com")
+        if self._has_xhs_login_cookie(cookies):
+            logger.info("[XHS] Main site login cookies confirmed")
+            return True
+
+        # Some XHS pages keep shared cookies under the parent domain. If no login
+        # modal is visible, treat the main site as usable even when cookies are
+        # not scoped exactly to www.xiaohongshu.com.
+        all_cookies = await context.cookies()
+        return self._has_xhs_login_cookie(all_cookies)
+
+    async def _is_main_site_login_required(self, page: Page) -> bool:
+        try:
+            if "website-login/error" in page.url:
+                return True
+            body = await page.locator("body").inner_text(timeout=2500)
+            login_markers = [
+                "登录后查看搜索结果",
+                "手机号登录",
+                "输入手机号",
+                "获取验证码",
+                "扫码",
+            ]
+            if any(marker in body for marker in login_markers):
+                # If the user profile/avatar area is already present, XHS may
+                # still contain the word 登录 in footer/legal text. Require the
+                # modal-ish markers above to avoid false positives.
+                return True
+        except Exception:
+            pass
+        return False
+
+    async def _prime_login_domains(self, context: Any, page: Page) -> None:
+        """Visit creator and main XHS domains before saving storage_state.
+
+        Xiaohongshu keeps part of the web login state under www.xiaohongshu.com
+        while creator flows use creator.xiaohongshu.com. Visiting both domains
+        in the same context lets Playwright persist cookies plus localStorage
+        origins for later publish and warmup runs.
+        """
+        urls = [
+            "https://creator.xiaohongshu.com/new/home",
+            "https://www.xiaohongshu.com",
+            "https://creator.xiaohongshu.com/new/home",
+        ]
+        for url in urls:
+            try:
+                await page.goto(url, wait_until="domcontentloaded", timeout=30000)
+                await page.wait_for_timeout(2500)
+                logger.info(f"[XHS] Primed login domain before storage_state: {url}")
+            except Exception as exc:
+                logger.warning(f"[XHS] Prime login domain failed: {url} ({exc})")
 
     async def _extract_user_info(self, page: Page, cookies_list: list) -> UserInfo:
         """从页面提取用户信息（参考fetch_user_info_service的逻辑）"""

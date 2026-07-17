@@ -88,6 +88,20 @@ PLATFORM_CONFIGS: Dict[int, PlatformFieldConfig] = {
         layout=PlatformLayout.TITLE_COMBINED,
         description_enabled=True,
         description_supports_hashtags=True
+    ),
+
+    # TikTok: caption-style title/description with tags.
+    6: PlatformFieldConfig(
+        name="TikTok",
+        code=6,
+        layout=PlatformLayout.TITLE_DESCRIPTION,
+        title_enabled=True,
+        title_max_length=150,
+        description_enabled=True,
+        description_max_length=2200,
+        description_supports_hashtags=True,
+        tags_enabled=True,
+        tags_max_count=10
     )
 }
 

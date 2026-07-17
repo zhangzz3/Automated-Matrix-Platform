@@ -61,6 +61,7 @@ PLATFORM_CODES = {
     "douyin": 3,
     "kuaishou": 4,
     "bilibili": 5,
+    "tiktok": 6,
 }
 CODE_TO_PLATFORM = {value: key for key, value in PLATFORM_CODES.items()}
 
@@ -408,6 +409,7 @@ class CookieManager:
                 'xiaohongshu': [],  # 小红书 - 不从cookie提取,只能从DOM/JS提取（customer-sso-sid/web_session是会话ID，不是user_id）
                 'channels': ['wxuin', 'uin'],  # 视频号
                 'bilibili': ['DedeUserID', 'DedeUserID__ckMd5'],  # B站
+                'tiktok': ['uid_tt', 'uid_tt_ss', 'sso_uid_tt', 'sso_uid_tt_ss', 'sid_tt', 'sessionid', 'passport_auth_id'],  # TikTok - 仅作为兜底账号标识
             }
 
             id_fields = platform_id_map.get(platform, [])
@@ -458,7 +460,7 @@ class CookieManager:
                 user_info = cookie_data.get("user_info") or cookie_data.get("login_info") or {}
                 tokens = cookie_data.get("platform_tokens") or cookie_data.get("token_info") or {}
                 # user_id
-                for key in ["user_id", "finder_username", "mid", "redId", "red_id"]:
+                for key in ["user_id", "uid", "unique_id", "uniqueId", "sec_uid", "secUid", "finder_username", "mid", "redId", "red_id"]:
                     if not info["user_id"] and tokens.get(key):
                         info["user_id"] = str(tokens.get(key))
                 if platform == "douyin" and not info["user_id"] and isinstance(user_info, dict):
@@ -470,7 +472,7 @@ class CookieManager:
                     if not info["user_id"] and user_info.get("sec_uid"):
                         info["user_id"] = str(user_info.get("sec_uid"))
                 # name
-                for key in ["name", "username", "finder_username", "finderUsername", "user_id", "redId", "red_id"]:
+                for key in ["name", "username", "nickname", "display_name", "displayName", "finder_username", "finderUsername", "user_id", "redId", "red_id"]:
                     if not info["name"] and user_info.get(key):
                         info["name"] = str(user_info.get(key))
                 if not info["name"]:
@@ -489,7 +491,7 @@ class CookieManager:
                     for ck in cookies_list:
                         if not isinstance(ck, dict):
                             continue
-                        if not info["user_id"] and ck.get("name") in ["userId", "bUserId", "kuaishou.user.id", "DedeUserID"]:
+                        if not info["user_id"] and ck.get("name") in ["userId", "bUserId", "kuaishou.user.id", "DedeUserID", "sessionid", "sid_tt", "uid_tt", "uid_tt_ss", "sso_uid_tt", "sso_uid_tt_ss", "passport_auth_id"]:
                             info["user_id"] = str(ck.get("value"))
                         if not info["name"] and ck.get("name") in ["finder_username", "finderUsername"]:
                             info["name"] = str(ck.get("value"))

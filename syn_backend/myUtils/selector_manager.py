@@ -100,7 +100,7 @@ class SelectorManager:
 
         Args:
             page: Playwright Page 对象
-            platform: 平台名称 (douyin, channels, bilibili, kuaishou, xiaohongshu)
+            platform: 平台名称 (douyin, channels, bilibili, kuaishou, xiaohongshu, tiktok)
             element_name: 元素名称 (file_upload, title_input, publish_button, etc.)
             **kwargs: 额外参数传递给 locator
 

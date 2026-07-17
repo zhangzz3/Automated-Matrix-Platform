@@ -592,6 +592,62 @@ async def cookie_auth_bilibili(file_path):
         finally:
             await _close_context(browser, context)
 
+
+async def cookie_auth_tiktok(file_path):
+    """Validate TikTok cookie by opening TikTok Studio."""
+    async with async_playwright() as p:
+        browser, context, _, _ = await _open_context_with_policy(p, "tiktok", Path(file_path))
+        page = await context.new_page()
+        try:
+            await page.goto(
+                "https://www.tiktok.com/tiktokstudio/content",
+                wait_until="domcontentloaded",
+                timeout=60000,
+            )
+            await asyncio.sleep(2)
+            if "login" in (page.url or "").lower():
+                return {"status": "expired"}
+
+            cookies = await context.cookies()
+            user_id = None
+            for cookie in cookies:
+                if cookie.get("name") in ["uid_tt", "sid_tt", "sessionid"] and cookie.get("value"):
+                    user_id = cookie.get("value")
+                    break
+
+            name = None
+            avatar = None
+            try:
+                info = await page.evaluate(
+                    """() => {
+                        const firstText = (selectors) => {
+                            for (const sel of selectors) {
+                                const el = document.querySelector(sel);
+                                const text = (el && el.textContent || '').trim();
+                                if (text && text.length <= 80) return text.split('\\n')[0].trim();
+                            }
+                            return '';
+                        };
+                        const img = document.querySelector('img[src*="avatar"], [class*="avatar"] img');
+                        return {
+                            name: firstText(['[data-e2e*="username"]', '[class*="UserName"]', '[class*="username"]']),
+                            avatar: img ? img.src : ''
+                        };
+                    }"""
+                )
+                if isinstance(info, dict):
+                    name = info.get("name") or None
+                    avatar = info.get("avatar") or None
+            except Exception:
+                pass
+
+            return {"status": "valid", "avatar": avatar, "name": name, "user_id": user_id}
+        except Exception as e:
+            logger.error(f"[TikTok Check] Error: {e}")
+            return {"status": "error"}
+        finally:
+            await _close_context(browser, context)
+
 async def _check_cookie_impl(type, file_path):
     """
     内部实现：验证Cookie并返回状态和用户信息
@@ -604,6 +660,7 @@ async def _check_cookie_impl(type, file_path):
         case 3: return await cookie_auth_douyin(resolved_path)
         case 4: return await cookie_auth_ks(resolved_path)
         case 5: return await cookie_auth_bilibili(resolved_path)
+        case 6: return await cookie_auth_tiktok(resolved_path)
         case _: return {"status": "unknown"}
 
 

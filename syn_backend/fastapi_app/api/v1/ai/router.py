@@ -886,7 +886,7 @@ async def generate_cover(request: GenerateCoverRequest):
         api_key = config['api_key']
         base_url = _normalize_images_base_url(config.get('base_url'))
         model_name = config.get('model_name')
-        extra_config = config.get('extra_config', {})
+        extra_config = config.get('extra_config') or {}
         
         # 根据提供商调用不同的 API
         async with httpx.AsyncClient() as client:
@@ -1099,18 +1099,26 @@ async def generate_cover(request: GenerateCoverRequest):
                     raise HTTPException(status_code=500, detail="通义千问未返回有效结果")
 
             elif provider == "openai_compatible":
-                # OpenAI 兼容接口 (可用于硅基流动、Ollama等)
+                # OpenAI 兼容接口 (可用于方舟、硅基流动、Ollama等)
                 if not base_url:
                     raise HTTPException(status_code=400, detail="OpenAI兼容接口需要配置 base_url")
 
                 model = model_name or "dall-e-3"
 
-                # OpenAI的尺寸映射
-                size_map = {
-                    "3:4": "1024x1792",  # 竖屏
-                    "16:9": "1792x1024",  # 横屏
-                    "1:1": "1024x1024"   # 方形
-                }
+                if "volces.com" in base_url or "volcengine" in base_url.lower():
+                    # Ark image endpoints require at least 3686400 pixels.
+                    size_map = {
+                        "3:4": "1664x2496",
+                        "16:9": "2560x1440",
+                        "1:1": "1920x1920",
+                    }
+                else:
+                    # OpenAI-compatible default sizes.
+                    size_map = {
+                        "3:4": "1024x1792",  # 竖屏
+                        "16:9": "1792x1024",  # 横屏
+                        "1:1": "1024x1024",   # 方形
+                    }
                 size = size_map.get(request.aspect_ratio, "1024x1792")
 
                 payload = {
@@ -1415,7 +1423,7 @@ async def test_model_connection(request: TestConnectionRequest):
 
     支持的 service_type:
     - chat: 对话模型测试
-    - function_calling: Function Calling 模型测试（OpenClaw/Hermes Agent）
+    - function_calling: Function Calling 模型测试
     - cover_generation: 图像生成模型测试
     - tikhub: TikHub API 鉴权测试
     """
@@ -1562,14 +1570,15 @@ async def test_model_connection(request: TestConnectionRequest):
                     test_payload = {
                         "model": request_model,
                         "prompt": "测试图片：一朵小花",
-                        "size": "512x512"
+                        # Ark image models reject tiny probes; keep the test image at 3686400 pixels.
+                        "size": "1920x1920"
                     }
                 # OpenAI 兼容接口
                 else:
                     test_payload = {
                         "model": request_model,
                         "prompt": "测试图片：一朵小花",
-                        "size": "512x512",
+                        "size": "1024x1024",
                         "n": 1
                     }
 
@@ -1845,7 +1854,7 @@ class FunctionCallingRequest(BaseModel):
 @router.post("/function-calling", summary="执行 Function Calling（原生）")
 async def function_calling(request: FunctionCallingRequest):
     """
-    使用原生 Function Calling 执行任务（供 OpenClaw/Hermes 调度）
+    使用原生 Function Calling 执行任务
 
     特点：
     - 单次可控的执行流程

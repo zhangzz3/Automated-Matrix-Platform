@@ -3,11 +3,11 @@ chcp 65001 >nul 2>&1
 setlocal enabledelayedexpansion
 
 :: ============================================
-::   SynapseAutomation Package Script
+::   数智自动化平台 Package Script
 :: ============================================
 echo.
 echo ============================================
-echo   SynapseAutomation Package Script
+echo   数智自动化平台 Package Script
 echo ============================================
 echo.
 
@@ -40,9 +40,9 @@ echo OK: release workspace sanitized
 echo.
 
 :: ============================================
-:: 0.25 Prepare packaged synenv and Hermes runtime
+:: 0.25 Prepare packaged synenv runtime
 :: ============================================
-echo [0.25/7] Prepare packaged synenv and Hermes runtime...
+echo [0.25/7] Prepare packaged synenv runtime...
 echo.
 if not exist "%PROJECT_ROOT%synenv\Scripts\python.exe" (
     python -m venv "%PROJECT_ROOT%synenv"
@@ -88,13 +88,6 @@ if errorlevel 1 (
     exit /b 1
 )
 
-powershell -NoProfile -ExecutionPolicy Bypass -File "%PROJECT_ROOT%scripts\hermes\setup-local-hermes.ps1" -Branch main -WebUIVersion v0.51.91
-if errorlevel 1 (
-    echo ERROR: failed to prepare embedded Hermes runtime
-    pause
-    exit /b 1
-)
-
 if not exist "%PROJECT_ROOT%synenv\Scripts\python.exe" (
     echo ERROR: embedded runtime missing python: %PROJECT_ROOT%synenv\Scripts\python.exe
     pause
@@ -105,22 +98,7 @@ if not exist "%PROJECT_ROOT%synenv\_python\python.exe" (
     pause
     exit /b 1
 )
-if not exist "%PROJECT_ROOT%synenv\.hermes-runtime-ready" (
-    echo ERROR: embedded runtime readiness marker missing: %PROJECT_ROOT%synenv\.hermes-runtime-ready
-    pause
-    exit /b 1
-)
-if not exist "%PROJECT_ROOT%tools\hermes-agent\run_agent.py" (
-    echo ERROR: embedded Hermes agent missing: %PROJECT_ROOT%tools\hermes-agent\run_agent.py
-    pause
-    exit /b 1
-)
-if not exist "%PROJECT_ROOT%tools\hermes-webui\server.py" (
-    echo ERROR: embedded Hermes WebUI missing: %PROJECT_ROOT%tools\hermes-webui\server.py
-    pause
-    exit /b 1
-)
-echo OK: packaged synenv and Hermes runtime ready
+echo OK: packaged synenv runtime ready
 echo.
 
 :: ============================================
@@ -146,9 +124,9 @@ echo.
 :: ============================================
 echo [1/7] Check and stop running process...
 echo.
-tasklist /FI "IMAGENAME eq SynapseAutomation.exe" 2>NUL | find /I /N "SynapseAutomation.exe">NUL
+tasklist /FI "IMAGENAME eq 数智自动化平台.exe" 2>NUL | find /I /N "数智自动化平台.exe">NUL
 if "%ERRORLEVEL%"=="0" (
-    echo WARNING: SynapseAutomation.exe is running
+    echo WARNING: 数智自动化平台.exe is running
     if /I "%AUTO_YES%"=="1" (
         echo Auto mode: stopping process
     ) else (
@@ -160,7 +138,7 @@ if "%ERRORLEVEL%"=="0" (
         )
     )
     echo Stopping process...
-    taskkill /F /IM SynapseAutomation.exe >nul 2>&1
+    taskkill /F /IM 数智自动化平台.exe >nul 2>&1
     timeout /t 2 >nul
     echo OK: process stopped
 ) else (
@@ -412,7 +390,7 @@ if exist "%UNPACKED_RES%" (
             rd /s /q "%UNPACKED_RES%\syn_backend" 2>nul
         )
         echo   - Copying latest syn_backend ^(excluding user data^)...
-        robocopy "%PROJECT_ROOT%syn_backend" "%UNPACKED_RES%\syn_backend" /E /NFL /NDL /NJH /NJS /XD "__pycache__" ".pytest_cache" "tests" "logs" "backups" "browser_profiles" "videoFile" "cookiesFile" "fingerprints" /XF "*.pyc" "*.pyo" "test_*" "*.db" "*.db-*" "*.sqlite" "*.sqlite-*" "frontend_accounts_snapshot.json" >nul
+        robocopy "%PROJECT_ROOT%syn_backend" "%UNPACKED_RES%\syn_backend" /E /NFL /NDL /NJH /NJS /XD "__pycache__" ".pytest_cache" "tests" "logs" "backups" "browser_profiles" "videoFile" "cookiesFile" "fingerprints" "debug_screenshots" "data" "chrome-cookie-sniffer" /XF "*.pyc" "*.pyo" "test_*" "*.db" "*.db-*" "*.sqlite" "*.sqlite-*" "frontend_accounts_snapshot.json" "account_warmup.json" "cookies.json" "dump.rdb" "appendonly.aof" "appendonly.*" >nul
         if errorlevel 8 (
             echo ERROR: failed to copy syn_backend
             pause
@@ -423,23 +401,6 @@ if exist "%UNPACKED_RES%" (
         echo WARNING: syn_backend source missing: %PROJECT_ROOT%syn_backend
     )
 
-    if not exist "%UNPACKED_RES%\tools\hermes-agent\run_agent.py" (
-        if exist "%PROJECT_ROOT%tools\hermes-agent\run_agent.py" (
-            echo Copying Hermes agent into win-unpacked resources...
-            xcopy /E /I /Y "%PROJECT_ROOT%tools\hermes-agent" "%UNPACKED_RES%\tools\hermes-agent\" >nul
-        ) else (
-            echo WARNING: Hermes agent source missing: %PROJECT_ROOT%tools\hermes-agent
-        )
-    )
-
-    if not exist "%UNPACKED_RES%\tools\hermes-webui\server.py" (
-        if exist "%PROJECT_ROOT%tools\hermes-webui\server.py" (
-            echo Copying Hermes WebUI into win-unpacked resources...
-            xcopy /E /I /Y "%PROJECT_ROOT%tools\hermes-webui" "%UNPACKED_RES%\tools\hermes-webui\" >nul
-        ) else (
-            echo WARNING: Hermes WebUI source missing: %PROJECT_ROOT%tools\hermes-webui
-        )
-    )
 ) else (
     echo WARNING: %UNPACKED_RES% not found; skip resource sync.
 )
@@ -502,7 +463,7 @@ echo.
 echo Output directory: %OUTPUT_DIR%\win-unpacked
 echo.
 echo Please test:
-echo   1. Run: %OUTPUT_DIR%\win-unpacked\SynapseAutomation.exe
+echo   1. Run: %OUTPUT_DIR%\win-unpacked\数智自动化平台.exe
 echo   2. Check Supervisor starts
 echo   3. Check backend service status
 echo   4. Check frontend access
@@ -557,7 +518,7 @@ if "!PACKAGE_TYPE!"=="2" (
     if not exist "!SOURCE_DIR!\resources\syn_backend" (
         if exist "!PROJECT_ROOT!syn_backend" (
             echo INFO: syn_backend missing in output; copying...
-            robocopy "!PROJECT_ROOT!syn_backend" "!SOURCE_DIR!\resources\syn_backend" /E /NFL /NDL /NJH /NJS /XD "__pycache__" ".pytest_cache" "tests" "logs" "backups" "browser_profiles" "videoFile" "cookiesFile" "fingerprints" /XF "*.pyc" "*.pyo" "test_*" "*.db" "*.db-*" "*.sqlite" "*.sqlite-*" "frontend_accounts_snapshot.json" >nul
+            robocopy "!PROJECT_ROOT!syn_backend" "!SOURCE_DIR!\resources\syn_backend" /E /NFL /NDL /NJH /NJS /XD "__pycache__" ".pytest_cache" "tests" "logs" "backups" "browser_profiles" "videoFile" "cookiesFile" "fingerprints" "debug_screenshots" "data" "chrome-cookie-sniffer" /XF "*.pyc" "*.pyo" "test_*" "*.db" "*.db-*" "*.sqlite" "*.sqlite-*" "frontend_accounts_snapshot.json" "account_warmup.json" "cookies.json" "dump.rdb" "appendonly.aof" "appendonly.*" >nul
             if errorlevel 8 (
                 echo ERROR: failed to copy syn_backend
                 pause

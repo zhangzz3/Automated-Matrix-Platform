@@ -84,6 +84,7 @@ async def update_concurrency_config(config: ConcurrencyConfig):
       - kuaishou: 快手最大并发数
       - bilibili: B站最大并发数
       - channels: 视频号最大并发数
+      - tiktok: TikTok最大并发数
     - account_max: 账号级别最大并发数（1-10，建议1）
     - task_type_max: 任务类型最大并发数
       - publish: 发布任务最大并发数
@@ -206,6 +207,7 @@ async def reset_concurrency_config():
       - kuaishou: 0
       - bilibili: 0
       - channels: 0
+      - tiktok: 0
     - account_max: 1（每个账号最多1个并发，防止冲突）
     - task_type_max: 所有类型均为0（无限制）
       - publish: 0

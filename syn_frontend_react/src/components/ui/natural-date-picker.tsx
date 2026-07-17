@@ -19,6 +19,10 @@ function formatDate(date: Date | undefined) {
         return ""
     }
 
+    if (Number.isNaN(date.getTime())) {
+        return ""
+    }
+
     return date.toLocaleDateString("zh-CN", {
         day: "2-digit",
         month: "long",

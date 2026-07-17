@@ -87,9 +87,6 @@ $common = @(
 )
 
 $backendExcludes = @(
-  "--exclude-module", "patchright",
-  "--exclude-module", "patchright.async_api",
-  "--exclude-module", "patchright.sync_api",
   "--exclude-module", "playwright",
   "--exclude-module", "playwright.async_api",
   "--exclude-module", "playwright.sync_api",
@@ -99,7 +96,14 @@ $backendExcludes = @(
   "--exclude-module", "fastapi_app.api.v1.auth.services",
   "--exclude-module", "myUtils.auth",
   "--exclude-module", "myUtils.platform_explorer",
-  "--exclude-module", "myUtils.maintenance"
+  "--exclude-module", "myUtils.maintenance",
+  "--exclude-module", "datasets",
+  "--exclude-module", "transformers",
+  "--exclude-module", "torch",
+  "--exclude-module", "torchvision",
+  "--exclude-module", "torchaudio",
+  "--exclude-module", "tensorflow",
+  "--exclude-module", "keras"
 )
 
 $targetOptions = @{
@@ -126,6 +130,7 @@ $targetOptions = @{
     "--collect-all", "pydantic",
     "--collect-all", "pydantic_core",
     "--collect-all", "pydantic_settings",
+    "--collect-all", "patchright",
     "--collect-all", "rich"
   )
   "celery-worker" = @(
@@ -142,7 +147,8 @@ $targetOptions = @{
     "--collect-all", "vine",
     "--collect-all", "amqp",
     "--collect-all", "pydantic",
-    "--collect-all", "pydantic_core"
+    "--collect-all", "pydantic_core",
+    "--collect-all", "patchright"
   )
   "playwright-worker" = @(
     "--hidden-import", "fastapi.middleware",
@@ -291,7 +297,7 @@ function Prune-PlaywrightDriverNode {
   $expectedPatchrightNode = Join-Path $targetDir "_internal\patchright\driver\node.exe"
 
   if (-not $patchrightNode) {
-    if ($TargetName -eq "playwright-worker") {
+    if ($TargetName -eq "backend" -or $TargetName -eq "celery-worker" -or $TargetName -eq "playwright-worker") {
       $sourcePatchrightNode = Get-PatchrightDriverNodeSource
       if ($sourcePatchrightNode) {
         New-Item -ItemType Directory -Force -Path (Split-Path -Parent $expectedPatchrightNode) | Out-Null
@@ -320,7 +326,7 @@ function Prune-PlaywrightDriverNode {
     throw "Duplicate Playwright driver node.exe still packaged in $TargetName after pruning: $remainingList"
   }
 
-  if ($TargetName -eq "playwright-worker") {
+  if ($TargetName -eq "backend" -or $TargetName -eq "celery-worker" -or $TargetName -eq "playwright-worker") {
     $verifiedPatchrightNode = Find-PackagedDriverNode -TargetDir $targetDir -RuntimeName "patchright"
     if (-not $verifiedPatchrightNode) {
       throw "Missing patchright driver node.exe in packaged $TargetName after pruning."

@@ -1,12 +1,11 @@
 /**
- * SynapseAutomation - Core Renderer
+ * 数智自动化平台 - Core Renderer
  * 精致化标签管理与自动化环境适配
  */
 
 const ICONS = {
     home: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="4"></rect><path d="M8 9.5h8"></path><path d="M8 14h5"></path></svg>`,
     browser: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.5"></circle><path d="M12 3.5c2.8 2.2 4.2 5 4.2 8.5S14.8 18.3 12 20.5c-2.8-2.2-4.2-5-4.2-8.5S9.2 5.7 12 3.5Z"></path><path d="M3.8 12h16.4"></path></svg>`,
-    hermes: `<span class="hermes-logo-icon" aria-hidden="true"></span>`,
     douyin: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M14 4v8.75a3.75 3.75 0 1 1-3.75-3.75"></path><path d="M14 4c1.1 2 2.8 3.5 5 4.25"></path></svg>`,
     kuaishou: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="5.5" y="5" width="5.5" height="5.5" rx="1.8"></rect><rect x="13" y="5" width="5.5" height="5.5" rx="1.8"></rect><rect x="5.5" y="13.5" width="5.5" height="5.5" rx="1.8"></rect><rect x="13" y="13.5" width="5.5" height="5.5" rx="1.8"></rect></svg>`,
     xiaohongshu: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="4.5" y="4.5" width="15" height="15" rx="4.2"></rect><path d="M8.5 8.5 15.5 15.5"></path><path d="M15.5 8.5 8.5 15.5"></path></svg>`,
@@ -14,11 +13,8 @@ const ICONS = {
 };
 
 const TAB_LABELS = {
-    'hermes-dashboard': 'HermesAgentDashboard',
-    'hermes-webui': 'HermesAgentWebUI',
     home: '工作台',
     browser: '浏览器',
-    hermes: 'Hermes 控制台',
     douyin: '抖音',
     kuaishou: '快手',
     xiaohongshu: '小红书',
@@ -40,13 +36,6 @@ class TabManager {
         this.popup = document.getElementById('tab-popup');
         this.pUrlDisplay = document.getElementById('p-url-display');
         this.pUrlInput = document.getElementById('p-url-input');
-        this.hermesButton = document.getElementById('hermes-dashboard-btn');
-        this.hermesMenuGroup = document.getElementById('hermes-menu-group');
-        this.hermesMenu = document.getElementById('hermes-entry-menu');
-        this.hermesDashboardEntry = document.getElementById('hermes-dashboard-entry');
-        this.hermesWebuiEntry = document.getElementById('hermes-webui-entry');
-        this.hermesMenuOpen = false;
-
         if (this.sidebar) {
             this.sidebar.innerHTML = '';
         }
@@ -72,54 +61,6 @@ class TabManager {
         document.getElementById('add-tab').onclick = () => {
             this.addTab('https://www.google.com', 'browser');
         };
-
-        if (this.hermesButton) {
-            this.hermesButton.onclick = (event) => {
-                event.preventDefault();
-                event.stopPropagation();
-                this.toggleHermesMenu();
-            };
-        }
-
-        if (this.hermesDashboardEntry) {
-            this.hermesDashboardEntry.onclick = (event) => {
-                event.preventDefault();
-                event.stopPropagation();
-                this.closeHermesMenu();
-                this.openHermesDashboard();
-            };
-        }
-
-        if (this.hermesWebuiEntry) {
-            this.hermesWebuiEntry.onclick = (event) => {
-                event.preventDefault();
-                event.stopPropagation();
-                this.closeHermesMenu();
-                this.openHermesWebui();
-            };
-        }
-
-        document.addEventListener('pointerdown', (event) => {
-            if (!this.hermesMenuOpen || !this.hermesMenuGroup) {
-                return;
-            }
-
-            if (!this.hermesMenuGroup.contains(event.target)) {
-                this.closeHermesMenu();
-            }
-        });
-
-        document.addEventListener('keydown', (event) => {
-            if (event.key === 'Escape') {
-                this.closeHermesMenu();
-            }
-        });
-
-        if (this.hermesMenu) {
-            this.hermesMenu.addEventListener('pointerdown', (event) => {
-                event.stopPropagation();
-            });
-        }
 
         // 设置按钮点击 - 打开/关闭设置面板
         document.getElementById('settings-btn').onclick = () => {
@@ -324,7 +265,7 @@ class TabManager {
             return true;
         }
 
-        return this.isHermesTabType(tab.type) || tab.type === 'lumenx';
+        return tab.type === 'lumenx';
     }
 
     scheduleManagedTabRetry(tab, failedUrl) {
@@ -604,7 +545,7 @@ class TabManager {
         webview.setAttribute('preload', new URL('webview-preload.js', window.location.href).toString());
         if (!pinned) {
             const userAgent = options.userAgent || navigator.userAgent
-                .replace(/\sSynapseAutomation\/[^\s]+/g, '')
+                .replace(/\s数智自动化平台\/[^\s]+/g, '')
                 .replace(/\sElectron\/[^\s]+/g, '');
             webview.setAttribute('useragent', userAgent);
         }
@@ -670,128 +611,7 @@ class TabManager {
         return id;
     }
 
-    isHermesTabType(type) {
-        return ['hermes', 'hermes-dashboard', 'hermes-webui'].includes(type);
-    }
-
-    setHermesMenuOpen(open) {
-        this.hermesMenuOpen = Boolean(open);
-
-        if (this.hermesButton) {
-            this.hermesButton.classList.toggle('menu-open', this.hermesMenuOpen);
-            this.hermesButton.setAttribute('aria-expanded', this.hermesMenuOpen ? 'true' : 'false');
-        }
-
-        if (this.hermesMenu) {
-            this.hermesMenu.classList.toggle('open', this.hermesMenuOpen);
-        }
-    }
-
-    toggleHermesMenu() {
-        this.setHermesMenuOpen(!this.hermesMenuOpen);
-        this.syncUtilityButtons();
-    }
-
-    closeHermesMenu() {
-        if (!this.hermesMenuOpen) {
-            return;
-        }
-
-        this.setHermesMenuOpen(false);
-        this.syncUtilityButtons();
-    }
-
-    async resolveHermesRuntimeUrls() {
-        const urls = {
-            dashboard: 'http://127.0.0.1:9119',
-            webui: 'http://127.0.0.1:9131'
-        };
-
-        try {
-            if (window.electronAPI?.supervisor?.getStatus) {
-                const status = await window.electronAPI.supervisor.getStatus();
-                const dashboardCandidate = String(
-                    status?.hermes_dashboard?.dashboard_url
-                    || status?.hermes_dashboard?.url
-                    || ''
-                ).trim();
-                if (dashboardCandidate) {
-                    urls.dashboard = dashboardCandidate;
-                }
-
-                const webuiCandidate = String(
-                    status?.hermes_webui?.webui_url
-                    || status?.hermes_webui?.url
-                    || ''
-                ).trim();
-                if (webuiCandidate) {
-                    urls.webui = webuiCandidate;
-                }
-            }
-
-            let backendBase = 'http://127.0.0.1:7000';
-            if (window.electronAPI?.app?.getInfo) {
-                const info = await window.electronAPI.app.getInfo();
-                backendBase = String(info?.backendUrl || backendBase).replace(/\/+$/, '');
-            }
-
-            const response = await fetch(`${backendBase}/api/v1/agent/config/hermes/runtime`);
-            const payload = await response.json().catch(() => ({}));
-            const dashboardCandidate = String(payload?.data?.dashboard_url || '').trim();
-            if (dashboardCandidate) {
-                urls.dashboard = dashboardCandidate;
-            }
-
-            const webuiCandidate = String(payload?.data?.webui_url || '').trim();
-            if (webuiCandidate) {
-                urls.webui = webuiCandidate;
-            }
-        } catch (error) {
-            console.warn('[Shell] Failed to resolve Hermes runtime URLs, using fallback:', error);
-        }
-
-        return urls;
-    }
-
-    async openHermesSurface(surface) {
-        const runtimeUrls = await this.resolveHermesRuntimeUrls();
-        const tabType = surface === 'webui' ? 'hermes-webui' : 'hermes-dashboard';
-        const url = surface === 'webui' ? runtimeUrls.webui : runtimeUrls.dashboard;
-        const partition = surface === 'webui' ? 'persist:hermes-webui' : 'persist:hermes-dashboard';
-        const existing = this.tabs.find((tab) => tab.type === tabType);
-
-        if (existing) {
-            const currentUrl = this.getWebviewUrl(existing.webview, existing.url);
-            if (currentUrl !== url) {
-                existing.url = url;
-                this.loadWebviewUrl(existing.webview, url);
-            }
-            this.switchTab(existing.id);
-            return;
-        }
-
-        this.addTab(url, tabType, false, {
-            initialUrl: url,
-            partition
-        });
-    }
-
-    async openHermesDashboard() {
-        await this.openHermesSurface('dashboard');
-    }
-
-    async openHermesWebui() {
-        await this.openHermesSurface('webui');
-    }
-
-    syncUtilityButtons() {
-        if (!this.hermesButton) return;
-        const active = this.activeTab();
-        this.hermesButton.classList.toggle('active', this.hermesMenuOpen || this.isHermesTabType(active?.type));
-    }
-
     switchTab(id) {
-        this.closeHermesMenu();
         this.tabs.forEach(t => {
             t.webview.classList.remove('active');
             t.tabItem.classList.remove('active');
@@ -805,7 +625,6 @@ class TabManager {
             this.activeId = id;
         }
 
-        this.syncUtilityButtons();
     }
 
     removeTab(id) {
@@ -823,7 +642,6 @@ class TabManager {
             this.switchTab(this.tabs[this.tabs.length - 1].id);
         }
 
-        this.syncUtilityButtons();
     }
 
     activeTab() {
@@ -847,12 +665,8 @@ class TabManager {
     }
 
     getPopupTitle(tab) {
-        if (this.isHermesTabType(tab?.type)) {
-            return 'HermesAgent';
-        }
-
         if (tab?.pinned) {
-            return 'SynapseAutomation';
+            return '数智自动化平台';
         }
 
         return tab?.title || '无标题会话';

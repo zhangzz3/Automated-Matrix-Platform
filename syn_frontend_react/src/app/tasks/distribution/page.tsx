@@ -28,6 +28,14 @@ import { NaturalDatePicker } from "@/components/ui/natural-date-picker"
 import type { Material } from "@/lib/mock-data"
 import { TaskDrawer } from "./components/task-drawer"
 import { Progress } from "@/components/ui/progress"
+import { PageHeader } from "@/components/layout/page-scaffold"
+import { cn } from "@/lib/utils"
+
+function safeFormatDateTime(value: unknown) {
+    const date = new Date(String(value ?? ""))
+    if (Number.isNaN(date.getTime())) return "-"
+    return date.toLocaleString("zh-CN")
+}
 
 interface DistributionTask {
     task_id: number
@@ -455,7 +463,7 @@ export default function DistributionPage() {
                                         </TableCell>
                                         <TableCell>{task.distributed_count}</TableCell>
                                         <TableCell className="text-sm text-white/50">
-                                            {new Date(task.created_at).toLocaleString()}
+                                            {safeFormatDateTime(task.created_at)}
                                         </TableCell>
                                         <TableCell>
                                             <div className="flex items-center gap-3">

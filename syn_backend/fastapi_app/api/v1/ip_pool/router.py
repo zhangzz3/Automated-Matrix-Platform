@@ -88,12 +88,25 @@ async def add_ip(
     """添加IP到池中"""
     try:
         ip = service.add_ip(request)
+        is_direct = str(ip.protocol) == IPProtocol.DIRECT.value
+        checked = False
+        healthy = True
+        if not is_direct:
+            checked = True
+            healthy = await service.check_ip_health(ip)
+            service.update_ip_status(ip.id, IPStatus.AVAILABLE if healthy else IPStatus.FAILED)
         return {
             "status": "success",
             "result": {
                 "success": True,
                 "ip_id": ip.id,
-                "message": f"成功添加IP {ip.ip}:{ip.port}"
+                "checked": checked,
+                "healthy": healthy,
+                "message": (
+                    "已添加本机直连配置（不是代理IP）"
+                    if is_direct
+                    else f"成功添加代理 {ip.ip}:{ip.port}，检测{'通过' if healthy else '失败'}"
+                )
             }
         }
     except Exception as e:
@@ -226,19 +239,23 @@ async def check_ip_health(
     
     healthy = await service.check_ip_health(ip)
     
-    # 更新状态
-    if healthy:
-        service.update_ip_status(ip_id, IPStatus.AVAILABLE)
-    else:
-        service.update_ip_status(ip_id, IPStatus.FAILED)
+    is_direct = str(ip.protocol) == IPProtocol.DIRECT.value
+    if not is_direct:
+        # 更新真实代理状态；本机直连不作为代理健康检测结果处理。
+        if healthy:
+            service.update_ip_status(ip_id, IPStatus.AVAILABLE)
+        else:
+            service.update_ip_status(ip_id, IPStatus.FAILED)
     
     return {
         "status": "success",
         "result": {
             "success": True,
             "healthy": healthy,
-            "ip_status": IPStatus.AVAILABLE if healthy else IPStatus.FAILED,
-            "message": "IP可用 (连接成功)" if healthy else "IP不可用 (连接失败)"
+            "ip_status": ip.status if is_direct else (IPStatus.AVAILABLE if healthy else IPStatus.FAILED),
+            "message": "本机直连，不属于代理IP" if is_direct else (
+                "代理可用 (公网出口检测通过)" if healthy else "代理不可用 (连接失败)"
+            )
         }
     }
 
@@ -261,7 +278,11 @@ async def check_all_health(
             "healthy": healthy_count,
             "failed": total_count - healthy_count,
             "details": results,
-            "message": f"检测完成: {healthy_count}/{total_count} 个IP可用"
+            "message": (
+                "当前没有真实代理IP需要检测"
+                if total_count == 0
+                else f"检测完成: {healthy_count}/{total_count} 个代理IP可用"
+            )
         }
     }
 
@@ -334,12 +355,15 @@ async def fetch_ip_from_url(
     # 3. 添加到池
     try:
         new_ip = service.add_ip(add_req)
+        healthy = await service.check_ip_health(new_ip)
+        service.update_ip_status(new_ip.id, IPStatus.AVAILABLE if healthy else IPStatus.FAILED)
         return {
             "status": "success",
             "result": {
                 "success": True,
                 "ip": new_ip.model_dump(mode="json"),
-                "message": f"成功提取: {ip_str}:{port}"
+                "healthy": healthy,
+                "message": f"成功提取: {ip_str}:{port}，检测{'通过' if healthy else '失败'}"
             }
         }
     except Exception as e:
