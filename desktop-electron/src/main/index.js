@@ -1396,7 +1396,10 @@ class SynapseApp {
 
         const backendReady = isServiceReady(status.backend);
         const workerReady = isServiceReady(status.playwright_worker || status.worker);
-        const celeryReady = isServiceReady(status.celery_worker || status.celery);
+        // Celery powers background publishing tasks, but the desktop UI must be
+        // usable even if its process status is delayed or reported as stopped.
+        // Blocking frontend startup on Celery leaves the app shell on a black page.
+        const celeryReady = true;
         const restartInProgress = Boolean(restartState?.data?.restart_in_progress);
 
         if (
