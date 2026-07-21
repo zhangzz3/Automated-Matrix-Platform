@@ -38,6 +38,7 @@ class SynapseApp {
     this.playwrightBrowserPath = null;
     this.visualBrowserWindows = new Map();
     this.servicesStarted = false;
+    this.servicesStartupPromise = null;
     this.appIconPath = null;
     this.tray = null;
     this.isQuitting = false;
@@ -101,9 +102,11 @@ class SynapseApp {
     if (shouldStartServices) {
       console.log('Starting services...');
       log.info('Starting services...');
-      await this.startServices();
-      console.log('Services started');
-      log.info('Services started');
+      // The login shell only depends on the local Next.js server. Start it first
+      // and let the heavier Python automation stack warm up in the background.
+      await this.startServices({ waitForReady: false });
+      console.log('Service startup initiated');
+      log.info('Service startup initiated');
     }
 
     // 3. 鍒涘缓绐楀彛锛堝鏋滃惎鐢ㄥ惎鍔ㄧ鐞嗗櫒锛屽垯鏄剧ず鍚姩绠＄悊鍣紱鍚﹀垯鍒涘缓涓荤獥鍙ｏ級
@@ -2041,28 +2044,67 @@ class SynapseApp {
     }
   }
 
-  async startServices() {
+  async startServices({ waitForReady = true } = {}) {
     if (this.servicesStarted) {
+      if (waitForReady && this.servicesStartupPromise) {
+        await this.servicesStartupPromise;
+      }
       return;
     }
 
-    this.cleanupStaleManagedServices();
+    // Resolve the ports and launch the lightweight frontend before doing the
+    // relatively expensive Windows process scan and Python imports.
     await this.prepareManagedServicePorts();
-    console.log('Using supervisor to manage backend services...');
-    log.info('Using supervisor to manage backend services...');
-    this.startSupervisor();
-    await this.waitForSupervisorServices(180000, 1500);
     await this.startFrontend(this.buildServiceEnv());
     this.servicesStarted = true;
+
+    const startupPromise = (async () => {
+      // Yield once so initialize() can create and display the main window.
+      await new Promise((resolve) => setImmediate(resolve));
+      // A full CIM process scan is expensive on Windows. Only pay that cost
+      // after an unclean shutdown leaves one of our managed ports occupied.
+      const managedPorts = [this.backendPort, this.playwrightWorkerPort, 7002]
+        .filter((port) => Number.isInteger(port) && port > 0);
+      const occupiedPorts = await Promise.all(
+        managedPorts.map(async (port) => ({ port, occupied: await this.isPortInUse(port) }))
+      );
+      if (occupiedPorts.some(({ occupied }) => occupied)) {
+        log.warn('Managed port already occupied; checking for stale service processes:', occupiedPorts);
+        this.cleanupStaleManagedServices();
+      }
+      console.log('Using supervisor to manage backend services...');
+      log.info('Using supervisor to manage backend services...');
+      this.startSupervisor({ cleanupStale: false });
+      await this.waitForSupervisorServices(180000, 750);
+      console.log('Managed backend services are ready');
+      log.info('Managed backend services are ready');
+    })();
+
+    this.servicesStartupPromise = startupPromise;
+    startupPromise.finally(() => {
+      if (this.servicesStartupPromise === startupPromise) {
+        this.servicesStartupPromise = null;
+      }
+    }).catch(() => {});
+
+    if (waitForReady) {
+      await startupPromise;
+    } else {
+      startupPromise.catch((error) => {
+        log.error('Background service startup failed:', error);
+      });
+    }
   }
 
-  startSupervisor() {
+  startSupervisor({ cleanupStale = true } = {}) {
     if (this.supervisorProcess) {
       return;
     }
 
     this.ensureSynenvConfig();
-    this.cleanupStaleSupervisorOnPort(7002);
+    if (cleanupStale) {
+      this.cleanupStaleSupervisorOnPort(7002);
+    }
     const supervisorPaths = this.getSupervisorPaths();
     const supervisorExe = supervisorPaths.exePath;
     const supervisorScript = supervisorPaths.scriptPath;
@@ -3185,6 +3227,7 @@ class SynapseApp {
     this.supervisorProcess = null;
 
     this.servicesStarted = false;
+    this.servicesStartupPromise = null;
     log.info('Resource cleanup complete');
   }
 }

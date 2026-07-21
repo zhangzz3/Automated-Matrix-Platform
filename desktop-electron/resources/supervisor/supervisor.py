@@ -878,7 +878,12 @@ class Supervisor:
         if redis_conf and redis_conf.exists():
             redis_cmd.append(str(redis_conf))
         self.manager.start_process("redis", redis_cmd, str(redis_dir), env)
-        time.sleep(2)
+        deadline = time.time() + 2.0
+        while time.time() < deadline:
+            if self.is_port_in_use(6379):
+                return
+            time.sleep(0.05)
+        logger.warning("Redis did not open port 6379 within 2 seconds")
 
     def start_services(self) -> None:
         logger.info("=" * 60)
@@ -892,10 +897,11 @@ class Supervisor:
 
         self.start_redis(env)
 
-        if self.start_named_service("playwright-worker", env):
-            time.sleep(2)
-        if self.start_named_service("backend", env):
-            time.sleep(3)
+        # The API is required by almost every screen, so warm it first. Starting
+        # both Python services together causes heavy import I/O contention on
+        # Windows and delays the API considerably on a cold disk cache.
+        self.start_named_service("backend", env)
+        self.start_named_service("playwright-worker", env)
         self.start_named_service("celery-worker", env)
 
         logger.info("=" * 60)
