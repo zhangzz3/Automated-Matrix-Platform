@@ -1,6 +1,7 @@
 'use client'
 
 import React, { useState, Suspense } from "react"
+import { AuthGate } from "@/components/auth/auth-gate"
 import { SidebarNew } from "@/components/layout/sidebar-new"
 import { NavbarNew } from "@/components/layout/navbar-new"
 import { PublishOtpDialog } from "@/components/publish/publish-otp-dialog"
@@ -11,7 +12,8 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const [mobileNavOpen, setMobileNavOpen] = useState(false)
 
   return (
-    <div className="relative flex h-screen w-screen overflow-hidden bg-black text-foreground selection:bg-white/20 selection:text-white md:min-h-screen md:w-full">
+    <AuthGate>
+      <div className="relative flex h-screen w-screen overflow-hidden bg-black text-foreground selection:bg-white/20 selection:text-white md:min-h-screen md:w-full">
       {/* Animated Background */}
       <div className="fixed inset-0 z-0">
         {/* Grid Pattern */}
@@ -57,6 +59,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         </main>
       </div>
       <PublishOtpDialog />
-    </div>
+      </div>
+    </AuthGate>
   )
 }

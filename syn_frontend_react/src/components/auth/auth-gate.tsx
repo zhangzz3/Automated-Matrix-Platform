@@ -1,0 +1,300 @@
+"use client"
+
+import type { FormEvent, ReactNode } from "react"
+import { useEffect, useState } from "react"
+import { Activity, Cpu, Loader2, LockKeyhole, LogIn, ShieldCheck, Sparkles, UserRound } from "lucide-react"
+
+import { Button } from "@/components/ui/button"
+import { Checkbox } from "@/components/ui/checkbox"
+import { Input } from "@/components/ui/input"
+import { Label } from "@/components/ui/label"
+
+const AUTH_STORAGE_KEY = "shuzhi:user-auth"
+const SAVED_LOGIN_STORAGE_KEY = "shuzhi:saved-login"
+const AUTH_EXPIRED_EVENT = "shuzhi-auth-expired"
+const AUTH_FETCH_INTERCEPTOR_FLAG = "__shuzhiAuthFetchInterceptorInstalled"
+const TOKEN_EXPIRED_CODES = new Set([401, 403, 900009, 900010, 900011, 900012, 900013])
+
+type AuthUser = {
+  token: string
+  id?: number
+  account?: string
+  deptId?: number
+  userId?: number
+}
+
+type AuthResponse = {
+  code?: number
+  subCode?: number
+  msg?: string
+  message?: string
+  data?: AuthUser | null
+}
+
+type SavedLogin = {
+  account: string
+  password: string
+}
+
+type FetchInput = Parameters<typeof fetch>[0]
+type FetchInit = Parameters<typeof fetch>[1]
+
+function readStoredAuth(): AuthUser | null {
+  try {
+    const raw = window.localStorage.getItem(AUTH_STORAGE_KEY) || window.sessionStorage.getItem(AUTH_STORAGE_KEY)
+    if (!raw) return null
+    const parsed = JSON.parse(raw) as AuthUser
+    if (!parsed?.token) return null
+    window.localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify(parsed))
+    window.sessionStorage.removeItem(AUTH_STORAGE_KEY)
+    return parsed
+  } catch {
+    window.localStorage.removeItem(AUTH_STORAGE_KEY)
+    window.sessionStorage.removeItem(AUTH_STORAGE_KEY)
+    return null
+  }
+}
+
+function saveStoredAuth(user: AuthUser) {
+  window.localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify(user))
+  window.sessionStorage.removeItem(AUTH_STORAGE_KEY)
+}
+
+function readSavedLogin(): SavedLogin | null {
+  try {
+    const raw = window.localStorage.getItem(SAVED_LOGIN_STORAGE_KEY)
+    if (!raw) return null
+    const parsed = JSON.parse(raw) as SavedLogin
+    return parsed?.account && parsed?.password ? parsed : null
+  } catch {
+    window.localStorage.removeItem(SAVED_LOGIN_STORAGE_KEY)
+    return null
+  }
+}
+
+function getResponseMessage(payload: AuthResponse | null | undefined, fallback: string) {
+  return payload?.msg || payload?.message || fallback
+}
+
+function dispatchAuthExpired(reason: string) {
+  window.localStorage.removeItem(AUTH_STORAGE_KEY)
+  window.sessionStorage.removeItem(AUTH_STORAGE_KEY)
+  window.dispatchEvent(new CustomEvent(AUTH_EXPIRED_EVENT, { detail: { reason } }))
+}
+
+function getFetchUrl(input: FetchInput) {
+  if (typeof input === "string") return input
+  if (input instanceof URL) return input.href
+  return input.url
+}
+
+function shouldGuardFetch(input: FetchInput) {
+  try {
+    const target = new URL(getFetchUrl(input), window.location.origin)
+    if (target.pathname.startsWith("/api/user-account/")) return false
+    if (target.pathname.startsWith("/_next/")) return false
+    if (target.pathname.startsWith("/api/")) return true
+    return ["127.0.0.1", "localhost", "::1"].includes(target.hostname) && target.pathname.startsWith("/api/")
+  } catch {
+    return false
+  }
+}
+
+async function readJsonSafely(response: Response): Promise<AuthResponse | null> {
+  try {
+    return (await response.clone().json()) as AuthResponse
+  } catch {
+    return null
+  }
+}
+
+function createAuthExpiredResponse(reason: string) {
+  return new Response(JSON.stringify({ code: 401, msg: reason, ok: false, data: null }), {
+    status: 401,
+    headers: { "Content-Type": "application/json" },
+  })
+}
+
+function installAuthFetchInterceptor() {
+  const authWindow = window as Window & { [AUTH_FETCH_INTERCEPTOR_FLAG]?: boolean }
+  if (authWindow[AUTH_FETCH_INTERCEPTOR_FLAG]) return
+  authWindow[AUTH_FETCH_INTERCEPTOR_FLAG] = true
+
+  const originalFetch = window.fetch.bind(window)
+  let pendingTokenCheck: Promise<{ valid: boolean; reason?: string }> | null = null
+
+  const checkCurrentToken = async () => {
+    const storedAuth = readStoredAuth()
+    if (!storedAuth?.token) return { valid: false, reason: "登录已失效，请重新登录" }
+
+    try {
+      const response = await originalFetch("/api/user-account/checkToken", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ token: storedAuth.token }),
+        cache: "no-store",
+      })
+      const payload = (await response.json().catch(() => null)) as AuthResponse | null
+      if (!response.ok || payload?.code !== 0 || !payload.data?.token) {
+        return { valid: false, reason: getResponseMessage(payload, "登录已失效，请重新登录") }
+      }
+      saveStoredAuth({ ...storedAuth, ...payload.data, account: payload.data.account || storedAuth.account })
+      return { valid: true }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "登录状态校验失败"
+      return { valid: false, reason: `登录状态校验失败：${message}` }
+    }
+  }
+
+  window.fetch = async (input: FetchInput, init?: FetchInit) => {
+    if (!shouldGuardFetch(input)) return originalFetch(input, init)
+    if (!pendingTokenCheck) {
+      pendingTokenCheck = checkCurrentToken().finally(() => {
+        pendingTokenCheck = null
+      })
+    }
+
+    const tokenCheck = await pendingTokenCheck
+    if (!tokenCheck.valid) {
+      const reason = tokenCheck.reason || "登录已失效，请重新登录"
+      dispatchAuthExpired(reason)
+      return createAuthExpiredResponse(reason)
+    }
+
+    const response = await originalFetch(input, init)
+    const contentType = response.headers.get("content-type") || ""
+    if (response.status === 401 || response.status === 403) {
+      dispatchAuthExpired(getResponseMessage(await readJsonSafely(response), "登录已失效，请重新登录"))
+    } else if (contentType.includes("application/json")) {
+      const payload = await readJsonSafely(response)
+      const code = Number(payload?.subCode ?? payload?.code ?? response.status)
+      if (TOKEN_EXPIRED_CODES.has(code)) {
+        dispatchAuthExpired(getResponseMessage(payload, "登录已失效，请重新登录"))
+      }
+    }
+    return response
+  }
+}
+
+export function AuthGate({ children }: { children: ReactNode }) {
+  const [user, setUser] = useState<AuthUser | null>(null)
+  const [authReady, setAuthReady] = useState(false)
+  const [account, setAccount] = useState("")
+  const [password, setPassword] = useState("")
+  const [rememberLogin, setRememberLogin] = useState(false)
+  const [error, setError] = useState("")
+  const [submitting, setSubmitting] = useState(false)
+
+  useEffect(() => {
+    installAuthFetchInterceptor()
+    const handleAuthExpired = (event: Event) => {
+      const reason =
+        event instanceof CustomEvent && typeof event.detail?.reason === "string"
+          ? event.detail.reason
+          : "登录已失效，请重新登录"
+      setUser(null)
+      setSubmitting(false)
+      setError(reason)
+    }
+
+    window.addEventListener(AUTH_EXPIRED_EVENT, handleAuthExpired)
+    const currentUrl = new URL(window.location.href)
+    if (currentUrl.searchParams.has("_logout")) {
+      window.localStorage.removeItem(AUTH_STORAGE_KEY)
+      window.sessionStorage.removeItem(AUTH_STORAGE_KEY)
+      setError("已退出当前账号，请重新登录")
+      currentUrl.searchParams.delete("_logout")
+      window.history.replaceState(null, "", `${currentUrl.pathname}${currentUrl.search}${currentUrl.hash}`)
+    } else {
+      setUser(readStoredAuth())
+    }
+
+    const savedLogin = readSavedLogin()
+    if (savedLogin) {
+      setAccount(savedLogin.account)
+      setPassword(savedLogin.password)
+      setRememberLogin(true)
+    }
+    setAuthReady(true)
+    return () => window.removeEventListener(AUTH_EXPIRED_EVENT, handleAuthExpired)
+  }, [])
+
+  const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    const nextAccount = account.trim()
+    if (!nextAccount || !password) {
+      setError("请输入账号和密码")
+      return
+    }
+
+    setSubmitting(true)
+    setError("")
+    try {
+      const response = await fetch("/api/user-account/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ account: nextAccount, password }),
+        cache: "no-store",
+      })
+      const payload = (await response.json().catch(() => null)) as AuthResponse | null
+      if (!response.ok || payload?.code !== 0 || !payload.data?.token) {
+        setError(getResponseMessage(payload, "登录失败，请检查账号密码"))
+        return
+      }
+
+      const authenticatedUser = { ...payload.data, account: payload.data.account || nextAccount }
+      saveStoredAuth(authenticatedUser)
+      if (rememberLogin) {
+        window.localStorage.setItem(SAVED_LOGIN_STORAGE_KEY, JSON.stringify({ account: nextAccount, password }))
+      } else {
+        window.localStorage.removeItem(SAVED_LOGIN_STORAGE_KEY)
+      }
+      setUser(authenticatedUser)
+      if (!rememberLogin) setPassword("")
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "登录服务连接失败")
+    } finally {
+      setSubmitting(false)
+    }
+  }
+
+  if (user?.token) return <>{children}</>
+  if (!authReady) return <div className="min-h-screen w-screen bg-black" aria-label="正在恢复登录状态" />
+
+  return (
+    <div className="relative flex min-h-screen w-screen overflow-hidden bg-black text-white">
+      <div className="absolute inset-0 bg-[radial-gradient(circle_at_25%_15%,rgba(34,211,238,0.16),transparent_34%),radial-gradient(circle_at_80%_80%,rgba(99,102,241,0.14),transparent_38%)]" />
+      <div className="absolute inset-0 bg-[linear-gradient(to_right,#ffffff0d_1px,transparent_1px),linear-gradient(to_bottom,#ffffff0a_1px,transparent_1px)] bg-[size:32px_32px]" />
+      <div className="relative z-10 grid min-h-screen w-full grid-cols-1 items-center gap-8 px-5 py-8 lg:grid-cols-[1fr_460px] lg:px-16 xl:px-24">
+        <section className="hidden max-w-3xl lg:block">
+          <div className="mb-8 inline-flex items-center gap-2 rounded-full border border-cyan-300/20 bg-cyan-300/5 px-4 py-2 text-sm text-cyan-100">
+            <Sparkles className="h-4 w-4" />多平台矩阵自动化工作台
+          </div>
+          <h1 className="max-w-2xl text-5xl font-semibold leading-tight">数智自动化平台</h1>
+          <p className="mt-5 max-w-xl text-base leading-8 text-white/60">统一管理账号、素材、矩阵发布、数据回收和自动辅助任务。</p>
+          <div className="mt-10 grid max-w-2xl grid-cols-3 gap-3">
+            <div className="rounded-2xl border border-white/10 bg-white/[0.045] p-4"><Activity className="mb-4 h-5 w-5 text-cyan-200" /><div className="text-sm text-white/45">运行状态</div><div className="mt-2 text-lg font-semibold">实时同步</div></div>
+            <div className="rounded-2xl border border-white/10 bg-white/[0.045] p-4"><Cpu className="mb-4 h-5 w-5 text-indigo-200" /><div className="text-sm text-white/45">任务调度</div><div className="mt-2 text-lg font-semibold">自动执行</div></div>
+            <div className="rounded-2xl border border-white/10 bg-white/[0.045] p-4"><ShieldCheck className="mb-4 h-5 w-5 text-emerald-200" /><div className="text-sm text-white/45">访问保护</div><div className="mt-2 text-lg font-semibold">登录验证</div></div>
+          </div>
+        </section>
+        <section className="mx-auto w-full max-w-[460px] rounded-3xl border border-white/12 bg-black/55 p-6 shadow-2xl backdrop-blur-2xl sm:p-8">
+          <div className="mb-8 flex items-center gap-4">
+            <div className="h-14 w-14 rounded-2xl border border-white/12 bg-[url('/app-logo.svg')] bg-contain bg-center bg-no-repeat" />
+            <div><div className="text-xl font-semibold">欢迎回来</div><div className="mt-1 text-sm text-white/50">登录数智自动化平台</div></div>
+          </div>
+          <form className="space-y-5" onSubmit={handleSubmit}>
+            <div className="space-y-2"><Label htmlFor="system-account">账号</Label><div className="relative"><UserRound className="pointer-events-none absolute left-4 top-1/2 h-4 w-4 -translate-y-1/2 text-cyan-100/55" /><Input id="system-account" value={account} onChange={(event) => setAccount(event.target.value)} className="h-12 rounded-2xl border-white/12 bg-white/[0.055] pl-11" placeholder="请输入账号" autoComplete="username" disabled={submitting} /></div></div>
+            <div className="space-y-2"><Label htmlFor="system-password">密码</Label><div className="relative"><LockKeyhole className="pointer-events-none absolute left-4 top-1/2 h-4 w-4 -translate-y-1/2 text-cyan-100/55" /><Input id="system-password" type="password" value={password} onChange={(event) => setPassword(event.target.value)} className="h-12 rounded-2xl border-white/12 bg-white/[0.055] pl-11" placeholder="请输入密码" autoComplete="current-password" disabled={submitting} /></div></div>
+            <label className="flex cursor-pointer items-center gap-2 text-sm text-white/60"><Checkbox checked={rememberLogin} onCheckedChange={(checked) => setRememberLogin(checked === true)} disabled={submitting} /><span>记住账号密码</span></label>
+            {error ? <div className="rounded-2xl border border-red-400/30 bg-red-500/10 px-4 py-3 text-sm text-red-50">{error}</div> : null}
+            <Button type="submit" className="h-12 w-full rounded-2xl bg-cyan-300 text-base font-semibold text-black hover:bg-cyan-200" disabled={submitting}>
+              {submitting ? <><Loader2 className="mr-2 h-4 w-4 animate-spin" />正在登录...</> : <><LogIn className="mr-2 h-4 w-4" />登录系统</>}
+            </Button>
+          </form>
+          <div className="mt-6 rounded-2xl border border-white/10 bg-white/[0.035] px-4 py-3 text-xs leading-6 text-white/45">当前登录将用于系统访问控制。请使用管理员分配的账号密码进入平台。</div>
+        </section>
+      </div>
+    </div>
+  )
+}

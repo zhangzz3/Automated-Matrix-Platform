@@ -67,6 +67,10 @@ class TabManager {
             toggleSettingsPanel();
         };
 
+        document.getElementById('settings-logout-btn')?.addEventListener('click', () => {
+            logoutCurrentUser();
+        });
+
         // 设置面板关闭按钮
         document.getElementById('settings-close').onclick = () => {
             closeSettingsPanel();
@@ -687,6 +691,8 @@ class TabManager {
 // ========== 设置面板功能 ==========
 
 let API_BASE = 'http://127.0.0.1:7000/api/v1/system';
+let logoutConfirmResolver = null;
+let logoutInProgress = false;
 
 async function hydrateSystemApiBase() {
     if (!window.electronAPI?.app?.getInfo) {
@@ -717,6 +723,7 @@ function toggleSettingsPanel() {
     } else {
         panel.classList.add('open');
         overlay.classList.add('open');
+        updateSettingsUserInfo();
     }
 }
 
@@ -725,6 +732,154 @@ function closeSettingsPanel() {
     const overlay = document.getElementById('settings-overlay');
     panel.classList.remove('open');
     overlay.classList.remove('open');
+}
+
+function setupLogoutConfirmDialog() {
+    const overlay = document.getElementById('logout-confirm-overlay');
+    const okButton = document.getElementById('logout-confirm-ok');
+    const cancelButton = document.getElementById('logout-confirm-cancel');
+    if (!overlay || !okButton || !cancelButton) return;
+
+    const resolveDialog = (confirmed) => {
+        overlay.classList.remove('open');
+        overlay.setAttribute('aria-hidden', 'true');
+        if (logoutConfirmResolver) {
+            logoutConfirmResolver(confirmed);
+            logoutConfirmResolver = null;
+        }
+    };
+
+    okButton.onclick = () => resolveDialog(true);
+    cancelButton.onclick = () => resolveDialog(false);
+    overlay.onclick = (event) => {
+        if (event.target === overlay) resolveDialog(false);
+    };
+    document.addEventListener('keydown', (event) => {
+        if (event.key === 'Escape' && overlay.classList.contains('open')) resolveDialog(false);
+    });
+}
+
+function confirmLogout() {
+    const overlay = document.getElementById('logout-confirm-overlay');
+    const okButton = document.getElementById('logout-confirm-ok');
+    if (!overlay || !okButton) return Promise.resolve(true);
+    overlay.classList.add('open');
+    overlay.setAttribute('aria-hidden', 'false');
+    setTimeout(() => okButton.focus(), 0);
+    return new Promise((resolve) => {
+        logoutConfirmResolver = resolve;
+    });
+}
+
+function getHomeWebview() {
+    const manager = window.__tabManagerInstance;
+    if (!manager) {
+        return document.querySelector('webview.active') || document.querySelector('webview[src*="127.0.0.1:3000"]') || document.querySelector('webview[src*="localhost:3000"]') || document.querySelector('webview');
+    }
+    const homeTab = manager.tabs?.find((tab) => tab.id === manager.homeTabId) || manager.tabs?.find((tab) => tab.pinned);
+    return homeTab?.webview || document.querySelector('webview.active') || document.querySelector('webview');
+}
+
+async function readCurrentUserFromHome() {
+    const webview = getHomeWebview();
+    if (!webview?.executeJavaScript) return null;
+    try {
+        return await webview.executeJavaScript(`
+            (() => {
+                const saved = (() => {
+                    try { return JSON.parse(window.localStorage.getItem('shuzhi:saved-login') || '{}'); }
+                    catch (_) { return {}; }
+                })();
+                const raw = window.localStorage.getItem('shuzhi:user-auth') || window.sessionStorage.getItem('shuzhi:user-auth');
+                if (!raw) return saved.account ? { account: saved.account } : null;
+                try {
+                    const user = JSON.parse(raw);
+                    if (!user?.token) return saved.account ? { account: saved.account } : null;
+                    if (!user.account && saved.account) user.account = saved.account;
+                    return user;
+                } catch (_) {
+                    return saved.account ? { account: saved.account } : null;
+                }
+            })();
+        `, true);
+    } catch (error) {
+        console.warn('[Shell] Failed to read current user:', error);
+        return null;
+    }
+}
+
+async function updateSettingsUserInfo() {
+    const accountNode = document.getElementById('settings-user-account');
+    if (!accountNode) return;
+    accountNode.textContent = '读取中...';
+    const user = await readCurrentUserFromHome();
+    const account = user?.account || user?.userId || user?.id || '';
+    accountNode.textContent = account ? String(account) : '未检测到登录账号';
+}
+
+function getLogoutUrl(rawUrl) {
+    const fallback = 'http://127.0.0.1:3000';
+    try {
+        const url = new URL(rawUrl || fallback);
+        url.searchParams.set('_logout', String(Date.now()));
+        return url.toString();
+    } catch (_) {
+        return `${fallback}/?_logout=${Date.now()}`;
+    }
+}
+
+async function forceLogoutWebview(webview, logoutUrl, manager = null) {
+    if (!webview) return false;
+    try {
+        if (webview.executeJavaScript) {
+            await webview.executeJavaScript(`
+                (() => {
+                    window.localStorage.removeItem('shuzhi:user-auth');
+                    window.sessionStorage.removeItem('shuzhi:user-auth');
+                    window.dispatchEvent(new CustomEvent('shuzhi-auth-expired', { detail: { reason: '已退出当前账号，请重新登录' } }));
+                    window.location.href = ${JSON.stringify(logoutUrl)};
+                    return true;
+                })();
+            `, true);
+        }
+    } catch (error) {
+        console.warn('[Shell] Failed to execute logout inside webview:', error);
+    }
+
+    try {
+        if (manager?.loadWebviewUrl) manager.loadWebviewUrl(webview, logoutUrl);
+        else if (webview.loadURL) webview.loadURL(logoutUrl);
+        else {
+            webview.setAttribute('src', logoutUrl);
+            webview.src = logoutUrl;
+        }
+        return true;
+    } catch (error) {
+        console.warn('[Shell] Failed to navigate logout webview:', error);
+        return false;
+    }
+}
+
+async function logoutCurrentUser() {
+    if (logoutInProgress || !(await confirmLogout())) return;
+    const manager = window.__tabManagerInstance;
+    try {
+        logoutInProgress = true;
+        if (manager?.homeTabId) manager.switchTab(manager.homeTabId);
+        const homeUrl = manager?.resolveHomeUrl ? await manager.resolveHomeUrl() : manager?.homeUrl;
+        const logoutUrl = getLogoutUrl(homeUrl);
+        const homeTab = manager?.tabs?.find((tab) => tab.id === manager.homeTabId) || manager?.tabs?.find((tab) => tab.pinned);
+        const webview = homeTab?.webview || getHomeWebview();
+        if (homeTab) homeTab.url = logoutUrl;
+        await forceLogoutWebview(webview, logoutUrl, manager);
+        closeSettingsPanel();
+        showToast('已退出当前账号，正在返回登录页');
+    } catch (error) {
+        showToast(`退出失败: ${error.message}`, 'error');
+    } finally {
+        logoutInProgress = false;
+        updateSettingsUserInfo();
+    }
 }
 
 function showToast(message, type = 'info') {
@@ -976,6 +1131,7 @@ function bootstrapShell() {
         return window.__tabManagerInstance;
     }
 
+    setupLogoutConfirmDialog();
     const manager = new TabManager();
     window.__tabManagerInstance = manager;
     return manager;

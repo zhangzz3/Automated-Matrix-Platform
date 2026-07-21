@@ -625,6 +625,30 @@
             margin-bottom: 28px;
         }
 
+        .settings-user-card {
+            background: linear-gradient(135deg, rgba(99, 102, 241, 0.12), rgba(34, 211, 238, 0.06)), rgba(18, 18, 20, 0.9);
+            border: 1px solid rgba(255, 255, 255, 0.1);
+            border-radius: 16px;
+            padding: 14px 16px;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 12px;
+        }
+
+        .settings-user-name {
+            font-size: 14px;
+            color: var(--text-main);
+            font-weight: 700;
+            margin-bottom: 4px;
+        }
+
+        .settings-user-account {
+            font-size: 12px;
+            color: var(--text-dim);
+            word-break: break-all;
+        }
+
         .settings-section-title {
             font-size: 12px;
             font-weight: 700;
@@ -729,11 +753,78 @@
             opacity: 1;
             pointer-events: auto;
         }
+
+        .confirm-overlay {
+            position: fixed;
+            inset: 0;
+            z-index: 12000;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            padding: 24px;
+            background: rgba(0, 0, 0, 0.62);
+            backdrop-filter: blur(12px);
+            opacity: 0;
+            pointer-events: none;
+            transition: opacity 0.22s ease;
+        }
+
+        .confirm-overlay.open {
+            opacity: 1;
+            pointer-events: auto;
+        }
+
+        .confirm-dialog {
+            width: min(420px, calc(100vw - 48px));
+            border-radius: 24px;
+            border: 1px solid rgba(255, 255, 255, 0.12);
+            background: linear-gradient(145deg, rgba(24, 24, 28, 0.98), rgba(8, 8, 10, 0.98));
+            box-shadow: 0 28px 80px rgba(0, 0, 0, 0.58);
+            padding: 22px;
+        }
+
+        .confirm-icon {
+            width: 44px;
+            height: 44px;
+            border-radius: 16px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            color: #fca5a5;
+            background: rgba(248, 113, 113, 0.12);
+            border: 1px solid rgba(248, 113, 113, 0.22);
+            margin-bottom: 16px;
+        }
+
+        .confirm-icon svg { width: 22px; height: 22px; }
+        .confirm-title { font-size: 18px; font-weight: 800; color: var(--text-main); }
+        .confirm-desc { margin-top: 8px; font-size: 13px; line-height: 1.7; color: var(--text-dim); }
+        .confirm-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 22px; }
+        .confirm-btn { min-width: 92px; height: 38px; border-radius: 12px; border: 1px solid rgba(255, 255, 255, 0.1); font-size: 13px; font-weight: 800; cursor: pointer; }
+        .confirm-btn-cancel { background: rgba(255, 255, 255, 0.06); color: var(--text-dim); }
+        .confirm-btn-danger { background: rgba(248, 113, 113, 0.18); color: #fecaca; border-color: rgba(248, 113, 113, 0.3); }
     </style>
 </head>
 
 <body>
     <div class="settings-overlay" id="settings-overlay"></div>
+    <div class="confirm-overlay" id="logout-confirm-overlay" aria-hidden="true">
+        <div class="confirm-dialog" role="dialog" aria-modal="true" aria-labelledby="logout-confirm-title">
+            <div class="confirm-icon">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4"></path>
+                    <path d="M10 17l5-5-5-5"></path>
+                    <path d="M15 12H3"></path>
+                </svg>
+            </div>
+            <div class="confirm-title" id="logout-confirm-title">退出当前账号？</div>
+            <div class="confirm-desc">退出后会清空当前登录 token，并立即返回登录页面。已保存的账号密码不会被删除。</div>
+            <div class="confirm-actions">
+                <button class="confirm-btn confirm-btn-cancel" id="logout-confirm-cancel" type="button">取消</button>
+                <button class="confirm-btn confirm-btn-danger" id="logout-confirm-ok" type="button">退出登录</button>
+            </div>
+        </div>
+    </div>
 
     <div class="settings-panel" id="settings-panel">
         <div class="settings-header">
@@ -741,6 +832,19 @@
             <div class="settings-close" id="settings-close">关闭</div>
         </div>
         <div class="settings-content">
+            <div class="settings-section">
+                <div class="settings-section-title">用户信息</div>
+                <div class="settings-user-card">
+                    <div>
+                        <div class="settings-user-name">当前登录账号</div>
+                        <div class="settings-user-account" id="settings-user-account">读取中...</div>
+                    </div>
+                    <div class="settings-item-action">
+                        <button class="settings-btn-small settings-btn-danger" id="settings-logout-btn" type="button">退出</button>
+                    </div>
+                </div>
+            </div>
+
             <div class="settings-section">
                 <div class="settings-section-title">进程控制</div>
                 <div class="settings-item" onclick="restartAllServices()">

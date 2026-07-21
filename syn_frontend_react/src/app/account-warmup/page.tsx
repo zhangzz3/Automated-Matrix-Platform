@@ -613,6 +613,7 @@ function AccountWarmupPageContent() {
   const [startBindingDialogOpen, setStartBindingDialogOpen] = useState(false)
   const [editingPersona, setEditingPersona] = useState<Persona | null>(null)
   const [detailPersona, setDetailPersona] = useState<Persona | null>(null)
+  const [detailRecord, setDetailRecord] = useState<WarmupRecord | null>(null)
 
   const loadAll = useCallback(async () => {
     setLoading(true)
@@ -1051,6 +1052,47 @@ function AccountWarmupPageContent() {
 
   return (
     <div className="space-y-6 px-4 py-4 md:px-6 md:py-6">
+      <Dialog open={Boolean(detailRecord)} onOpenChange={(open) => !open && setDetailRecord(null)}>
+        <DialogContent className="max-h-[82vh] max-w-2xl overflow-y-auto">
+          <DialogHeader>
+            <DialogTitle>执行结果详情</DialogTitle>
+            <DialogDescription>
+              {detailRecord
+                ? `${platformLabel(detailRecord.platform)} / ${detailRecord.account_name || "-"} / ${detailRecord.persona_name || "-"}`
+                : "查看本次养号任务的完整执行结果。"}
+            </DialogDescription>
+          </DialogHeader>
+          {detailRecord && (
+            <div className="space-y-4">
+              <div className="grid gap-2 text-sm text-white/60 sm:grid-cols-2">
+                <div>开始时间：{formatDateTime(detailRecord.started_at)}</div>
+                <div>结束时间：{detailRecord.finished_at ? formatDateTime(detailRecord.finished_at) : "-"}</div>
+                <div className="flex items-center gap-2">
+                  状态：
+                  <Badge className={getRecordStatusClass(detailRecord)}>
+                    {getRecordStatusLabel(detailRecord)}
+                  </Badge>
+                </div>
+                <div>计划时长：{detailRecord.planned_minutes} 分钟</div>
+              </div>
+              <div className="rounded-lg border border-white/10 bg-white/[0.03] p-3 text-xs text-white/45">
+                浏览 {detailRecord.action_counts?.view ?? 0} / 赞 {detailRecord.action_counts?.like ?? 0} / 藏{" "}
+                {detailRecord.action_counts?.favorite ?? 0} / 评 {detailRecord.action_counts?.comment ?? 0} / 关{" "}
+                {detailRecord.action_counts?.follow ?? 0}
+              </div>
+              <pre className="whitespace-pre-wrap break-words rounded-lg border border-white/10 bg-black/40 p-4 text-sm leading-6 text-white/80">
+                {getRecordDisplayNote(detailRecord)}
+              </pre>
+            </div>
+          )}
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setDetailRecord(null)}>
+              关闭
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
       <PageHeader
         title={pageCopy.title}
         description={pageCopy.description}
@@ -1832,7 +1874,18 @@ function AccountWarmupPageContent() {
                       <TableCell>{record.planned_minutes} 分钟</TableCell>
                       <TableCell>{formatDateTime(record.started_at)}</TableCell>
                       <TableCell className="max-w-[340px] text-white/65">
-                        <div className="truncate">{getRecordDisplayNote(record)}</div>
+                        <div className="flex min-w-0 items-center gap-2">
+                          <div className="min-w-0 flex-1 truncate">{getRecordDisplayNote(record)}</div>
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="sm"
+                            className="h-7 shrink-0 px-2 text-xs text-white/60 hover:text-white"
+                            onClick={() => setDetailRecord(record)}
+                          >
+                            查看详情
+                          </Button>
+                        </div>
                         <div className="mt-1 text-xs text-white/45">
                           浏览 {record.action_counts?.view ?? 0} / 赞 {record.action_counts?.like ?? 0} / 藏{" "}
                           {record.action_counts?.favorite ?? 0} / 评 {record.action_counts?.comment ?? 0} / 关{" "}
