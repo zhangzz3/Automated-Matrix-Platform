@@ -1,4 +1,5 @@
 @echo off
+setlocal EnableDelayedExpansion
 chcp 65001 >nul
 echo ============================================
 echo   SynapseAutomation Supervisor Build Prep
@@ -39,16 +40,37 @@ if not exist "desktop-electron\resources\redis" (
     mkdir "desktop-electron\resources\redis"
 )
 
-REM Download Redis for Windows (if missing)
+REM Stage a minimal local Redis runtime (server, cli, config and required DLL).
 if not exist "desktop-electron\resources\redis\redis-server.exe" (
-    echo Download Redis for Windows manually.
-    echo Place it at: desktop-electron\resources\redis\
-    echo URL: https://github.com/tporadowski/redis/releases
-    echo.
-    pause
+    set "REDIS_SOURCE_DIR="
+    if defined SYNAPSE_REDIS_PATH (
+        for %%I in ("%SYNAPSE_REDIS_PATH%") do set "REDIS_SOURCE_DIR=%%~dpI"
+    )
+    if not defined REDIS_SOURCE_DIR (
+        for /f "delims=" %%I in ('where redis-server.exe 2^>nul') do (
+            if not defined REDIS_SOURCE_DIR set "REDIS_SOURCE_DIR=%%~dpI"
+        )
+    )
+
+    if defined REDIS_SOURCE_DIR (
+        echo Staging local Redis from !REDIS_SOURCE_DIR!
+        copy /Y "!REDIS_SOURCE_DIR!redis-server.exe" "desktop-electron\resources\redis\" >nul
+        if exist "!REDIS_SOURCE_DIR!redis-cli.exe" copy /Y "!REDIS_SOURCE_DIR!redis-cli.exe" "desktop-electron\resources\redis\" >nul
+        if exist "!REDIS_SOURCE_DIR!EventLog.dll" copy /Y "!REDIS_SOURCE_DIR!EventLog.dll" "desktop-electron\resources\redis\" >nul
+        if exist "!REDIS_SOURCE_DIR!redis.windows.conf" copy /Y "!REDIS_SOURCE_DIR!redis.windows.conf" "desktop-electron\resources\redis\" >nul
+    ) else (
+        echo [ERROR] redis-server.exe was not found. Install Redis or set SYNAPSE_REDIS_PATH.
+        exit /b 1
+    )
 ) else (
     echo OK Redis ready.
 )
+
+if not exist "desktop-electron\resources\redis\redis-server.exe" (
+    echo [ERROR] Failed to stage local Redis.
+    exit /b 1
+)
+echo OK Local Redis runtime ready.
 
 echo.
 echo [3/6] Installing desktop-electron dependencies...
@@ -78,17 +100,16 @@ if errorlevel 1 (
 )
 
 REM Build supervisor
+set "SUPERVISOR_SRC=desktop-electron\resources\supervisor\supervisor.py"
+if not exist "%SUPERVISOR_SRC%" set "SUPERVISOR_SRC=desktop-electron\dist-build\win-unpacked\resources\supervisor\supervisor.py"
+if not exist "%SUPERVISOR_SRC%" (
+    echo [ERROR] supervisor.py not found in resources or dist.
+    call deactivate
+    pause
+    exit /b 1
+)
+
 if not exist "desktop-electron\resources\supervisor\supervisor.exe" (
-    set "SUPERVISOR_SRC=desktop-electron\resources\supervisor\supervisor.py"
-    if not exist "%SUPERVISOR_SRC%" (
-        set "SUPERVISOR_SRC=desktop-electron\dist-build\win-unpacked\resources\supervisor\supervisor.py"
-    )
-    if not exist "%SUPERVISOR_SRC%" (
-        echo [ERROR] supervisor.py not found in resources or dist.
-        deactivate
-        pause
-        exit /b 1
-    )
     if not exist "desktop-electron\resources\supervisor" (
         mkdir "desktop-electron\resources\supervisor"
     )
@@ -111,7 +132,7 @@ if not exist "desktop-electron\resources\supervisor\supervisor.exe" (
     echo OK supervisor.exe exists.
 )
 
-deactivate
+call deactivate
 
 echo.
 echo [5/6] Cleaning Python cache...

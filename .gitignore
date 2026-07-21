@@ -143,6 +143,9 @@ scripts/packaging/*
 !scripts/packaging/build-version.json
 !scripts/packaging/build_exclude.txt
 !scripts/packaging/build_services.ps1
+!scripts/packaging/prepare_runtime.ps1
+!scripts/packaging/read_build_version.ps1
+!scripts/packaging/prepare_redis.ps1
 !scripts/packaging/install_hibbiki_chromium.ps1
 !scripts/packaging/backend_service.py
 !scripts/packaging/celery_worker_service.py

@@ -552,6 +552,7 @@ class Supervisor:
 
         env["PYTHONUTF8"] = "1"
         env["PYTHONIOENCODING"] = "utf-8"
+        env["PYTHONNOUSERSITE"] = "1"
         env["PYTHONPATH"] = self._build_pythonpath(
             self.backend_dir,
             self.synenv_site_packages,
@@ -780,6 +781,8 @@ class Supervisor:
     def get_service_status(self, name: str) -> Dict[str, object]:
         proc = self.manager.processes.get(name)
         managed_running = self.manager.is_running(name)
+        health_checked = name in {"backend", "playwright-worker"}
+        managed_healthy = self._is_service_ready(name) if managed_running and health_checked else managed_running
         external_running = self.is_external_running(name)
         service_port = self.service_ports.get(name)
 
@@ -794,12 +797,18 @@ class Supervisor:
 
         pid = proc.pid if managed_running and proc else None
 
-        source = "managed" if managed_running else "external" if external_running else "stopped"
+        source = (
+            "managed" if managed_healthy else
+            "unhealthy" if managed_running else
+            "external" if external_running else
+            "stopped"
+        )
         payload = {
-            "running": bool(managed_running or external_running),
+            "running": bool(managed_healthy or external_running),
             "pid": pid,
             "external": external_running,
             "managed": managed_running,
+            "healthy": managed_healthy,
             "source": source,
         }
         if name == "backend":
@@ -895,12 +904,38 @@ class Supervisor:
 
     def monitor_loop(self) -> None:
         logger.info("Starting supervisor monitor loop...")
+        health_failures: Dict[str, int] = {"backend": 0, "playwright-worker": 0}
         try:
             while not self.manager.should_stop:
                 time.sleep(5)
                 for name, proc in list(self.manager.processes.items()):
                     if proc.poll() is not None:
                         logger.warning("%s exited with code %s", name, proc.returncode)
+                        self.manager.stop_process(name)
+                        if name in {"backend", "playwright-worker", "celery-worker"}:
+                            logger.info("Restarting exited service: %s", name)
+                            self.start_named_service(name)
+                        continue
+
+                    if name not in health_failures:
+                        continue
+                    if self._is_service_ready(name):
+                        health_failures[name] = 0
+                        continue
+
+                    health_failures[name] += 1
+                    logger.warning(
+                        "%s health check failed (%s/3)",
+                        name,
+                        health_failures[name],
+                    )
+                    if health_failures[name] < 3:
+                        continue
+
+                    logger.warning("Restarting unhealthy service: %s", name)
+                    self.manager.stop_process(name)
+                    self.start_named_service(name)
+                    health_failures[name] = 0
         except KeyboardInterrupt:
             logger.info("Supervisor interrupted.")
         finally:

@@ -27,9 +27,11 @@ export function PublishOtpDialog() {
 
   useEffect(() => {
     let alive = true
+    let polling = false
 
     const poll = async () => {
-      if (open || submitting) return
+      if (open || submitting || polling) return
+      polling = true
       try {
         const res = await fetch("/api/v1/verification/otp-events", { cache: "no-store" })
         const payload = await res.json().catch(() => ({}))
@@ -41,13 +43,15 @@ export function PublishOtpDialog() {
         }
       } catch (error) {
         console.error("Failed to poll otp events", error)
+      } finally {
+        polling = false
       }
     }
 
     poll()
     const timer = setInterval(async () => {
       await poll()
-    }, 2000)
+    }, 5000)
     return () => {
       alive = false
       clearInterval(timer)

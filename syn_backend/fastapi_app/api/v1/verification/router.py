@@ -1,6 +1,8 @@
 """
 OTP验证码路由（FastAPI版）
 """
+import asyncio
+
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 from typing import Optional
@@ -28,7 +30,10 @@ async def get_otp_events():
     获取待输入验证码事件
     前端定时轮询该接口，拿到事件后弹出验证码输入框
     """
-    events = verification_manager.get_pending_events()
+    # VerificationManager currently uses the synchronous redis client. Keep
+    # that I/O off FastAPI's event loop so a Redis reconnect cannot stall all
+    # unrelated endpoints (for example, account-warmup/personas).
+    events = await asyncio.to_thread(verification_manager.get_pending_events)
     return {
         "success": True,
         "events": events
@@ -43,9 +48,10 @@ async def submit_verification_code(request: SubmitCodeRequest):
     提交验证码
     前端用户输入验证码后调用此接口
     """
-    success = verification_manager.submit_code(
+    success = await asyncio.to_thread(
+        verification_manager.submit_code,
         account_id=request.account_id,
-        code=request.code
+        code=request.code,
     )
 
     if success:

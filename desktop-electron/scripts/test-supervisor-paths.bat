@@ -19,19 +19,19 @@ echo ✅ 打包目录存在
 echo.
 
 echo [2/5] 检查关键路径...
-echo 检查 synenv...
-if exist "%RESOURCES%\synenv\Scripts\python.exe" (
-    echo ✅ synenv\Scripts\python.exe 存在
+echo 检查内置 Python...
+if exist "%RESOURCES%\synenv\_python\python.exe" (
+    echo ✅ synenv\_python\python.exe 存在
 ) else (
-    echo ❌ synenv\Scripts\python.exe 不存在
+    echo ❌ synenv\_python\python.exe 不存在
 )
 
-echo 检查 backend...
-if exist "%RESOURCES%\backend" (
-    echo ✅ backend 目录存在
-    dir /B "%RESOURCES%\backend" | findstr "fastapi_app playwright_worker" && echo ✅ 后端模块存在 || echo ⚠️ 后端模块不完整
+echo 检查 syn_backend...
+if exist "%RESOURCES%\syn_backend" (
+    echo ✅ syn_backend 目录存在
+    dir /B "%RESOURCES%\syn_backend" | findstr "fastapi_app playwright_worker" && echo ✅ 后端模块存在 || echo ⚠️ 后端模块不完整
 ) else (
-    echo ❌ backend 目录不存在
+    echo ❌ syn_backend 目录不存在
 )
 
 echo 检查 browsers...
@@ -45,7 +45,7 @@ echo 检查 redis...
 if exist "%RESOURCES%\redis\redis-server.exe" (
     echo ✅ redis\redis-server.exe 存在
 ) else (
-    echo ❌ redis\redis-server.exe 不存在
+    echo ℹ️ 未携带本地 Redis，请确认已配置远程 Redis
 )
 
 echo 检查 supervisor...
@@ -59,8 +59,10 @@ echo.
 
 echo [3/5] 测试 Python 环境...
 cd /d "%RESOURCES%"
-if exist "synenv\Scripts\python.exe" (
-    synenv\Scripts\python.exe --version
+if exist "synenv\_python\python.exe" (
+    set "PYTHONPATH=%RESOURCES%\synenv\Lib\site-packages"
+    synenv\_python\python.exe --version
+    synenv\_python\python.exe -c "import fastapi, celery, patchright, redis"
     echo ✅ Python 可执行
 ) else (
     echo ❌ Python 不可执行
@@ -71,11 +73,11 @@ echo [4/5] 查看目录结构...
 echo.
 echo synenv 大小:
 du -sh synenv 2>nul || echo "(未安装 du 命令)"
-echo backend 大小:
-du -sh backend 2>nul || echo "(未安装 du 命令)"
+echo syn_backend 大小:
+du -sh syn_backend 2>nul || echo "(未安装 du 命令)"
 echo.
 echo Backend 子目录:
-dir /B backend
+dir /B syn_backend
 echo.
 
 echo [5/5] 测试 Supervisor (5秒测试)...

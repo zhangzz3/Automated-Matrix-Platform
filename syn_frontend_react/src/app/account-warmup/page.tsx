@@ -629,13 +629,13 @@ function AccountWarmupPageContent() {
       setAccounts(accountRes.data || [])
       setBindings(bindingRes.data || [])
       setRecords(recordRes.data || [])
-      if (!bindingPersona && personaRes.data?.[0]?.id) setBindingPersona(personaRes.data[0].id)
+      setBindingPersona((current) => current || personaRes.data?.[0]?.id || "")
       setBindingAccountIds((current) => {
         const boundAccountIds = new Set((bindingRes.data || []).map((item) => item.account_id))
         const validAccountIds = new Set((accountRes.data || []).map((item) => item.account_id))
         return current.filter((id) => validAccountIds.has(id) && !boundAccountIds.has(id))
       })
-      if (!startBinding && bindingRes.data?.[0]?.id) setStartBinding(bindingRes.data[0].id)
+      setStartBinding((current) => current || bindingRes.data?.[0]?.id || "")
       setSelectedStartBindingIds((current) => {
         const validIds = new Set((bindingRes.data || []).map((item) => item.id))
         const kept = current.filter((id) => validIds.has(id))
@@ -651,7 +651,7 @@ function AccountWarmupPageContent() {
     } finally {
       setLoading(false)
     }
-  }, [bindingPersona, startBinding, toast])
+  }, [toast])
 
   useEffect(() => {
     loadAll()

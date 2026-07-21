@@ -44,6 +44,7 @@ echo.
 :: ============================================
 echo [0.25/7] Prepare packaged synenv runtime...
 echo.
+set "RUNTIME_ENV=%PROJECT_ROOT%dist\runtime\synenv"
 if not exist "%PROJECT_ROOT%synenv\Scripts\python.exe" (
     python -m venv "%PROJECT_ROOT%synenv"
     if errorlevel 1 (
@@ -53,48 +54,9 @@ if not exist "%PROJECT_ROOT%synenv\Scripts\python.exe" (
     )
 )
 
-"%PROJECT_ROOT%synenv\Scripts\python.exe" -m pip install --upgrade pip
+powershell -NoProfile -ExecutionPolicy Bypass -File "%PROJECT_ROOT%scripts\packaging\prepare_runtime.ps1" -ProjectRoot "%PROJECT_ROOT_ARG%"
 if errorlevel 1 (
-    echo ERROR: failed to upgrade pip in synenv
-    pause
-    exit /b 1
-)
-
-"%PROJECT_ROOT%synenv\Scripts\python.exe" -m pip install -r "%PROJECT_ROOT%requirements.txt"
-if errorlevel 1 (
-    echo ERROR: failed to install packaging requirements into synenv
-    pause
-    exit /b 1
-)
-
-"%PROJECT_ROOT%synenv\Scripts\python.exe" -m pip uninstall -y playwright
-if errorlevel 1 (
-    echo ERROR: failed to remove conflicting playwright package from synenv
-    pause
-    exit /b 1
-)
-
-"%PROJECT_ROOT%synenv\Scripts\python.exe" -m pip install pyinstaller psutil patchright==1.59.1
-if errorlevel 1 (
-    echo ERROR: failed to install packaged runtime dependencies into synenv
-    pause
-    exit /b 1
-)
-
-"%PROJECT_ROOT%synenv\Scripts\python.exe" -c "import importlib.metadata; version = importlib.metadata.version('patchright'); assert version == '1.59.1', version"
-if errorlevel 1 (
-    echo ERROR: packaged synenv resolved an unexpected patchright version
-    pause
-    exit /b 1
-)
-
-if not exist "%PROJECT_ROOT%synenv\Scripts\python.exe" (
-    echo ERROR: embedded runtime missing python: %PROJECT_ROOT%synenv\Scripts\python.exe
-    pause
-    exit /b 1
-)
-if not exist "%PROJECT_ROOT%synenv\_python\python.exe" (
-    echo ERROR: embedded runtime missing base python home: %PROJECT_ROOT%synenv\_python\python.exe
+    echo ERROR: failed to prepare isolated packaged runtime
     pause
     exit /b 1
 )
@@ -102,21 +64,16 @@ echo OK: packaged synenv runtime ready
 echo.
 
 :: ============================================
-:: 0.5 Build packaged backend services
+:: 0.5 Prepare local Redis runtime
 :: ============================================
-echo [0.5/7] Build packaged backend services...
+echo [0.5/7] Prepare local Redis runtime...
 echo.
-if exist "%PROJECT_ROOT%synenv\Scripts\python.exe" (
-    set "PACKAGING_PYTHON=%PROJECT_ROOT%synenv\Scripts\python.exe"
-)
-if not defined PACKAGING_TARGETS set "PACKAGING_TARGETS=backend,celery-worker,playwright-worker"
-powershell -NoProfile -ExecutionPolicy Bypass -File "%PROJECT_ROOT%scripts\packaging\build_services.ps1"
+powershell -NoProfile -ExecutionPolicy Bypass -File "%PROJECT_ROOT%scripts\packaging\prepare_redis.ps1" -ProjectRoot "%PROJECT_ROOT_ARG%"
 if errorlevel 1 (
-    echo ERROR: packaged backend service build failed
-    pause
+    echo ERROR: failed to prepare local Redis runtime
     exit /b 1
 )
-echo OK: packaged backend services built
+echo OK: local Redis runtime ready
 echo.
 
 :: ============================================
@@ -177,6 +134,14 @@ if "%SUPERVISOR_FOUND%"=="0" (
     )
 )
 
+:: Location 3: desktop resource output used by electron-builder
+if "%SUPERVISOR_FOUND%"=="0" (
+    if exist "%PROJECT_ROOT%desktop-electron\resources\supervisor\supervisor.exe" (
+        set "SUPERVISOR_PATH=%PROJECT_ROOT%desktop-electron\resources\supervisor\supervisor.exe"
+        set "SUPERVISOR_FOUND=1"
+    )
+)
+
 if "%SUPERVISOR_FOUND%"=="0" (
     echo WARNING: Supervisor not found
     echo.
@@ -221,11 +186,20 @@ if not exist "%VERSION_FILE%" (
     echo {"version": "2.2.0", "buildNumber": 2, "lastBuildDate": ""} > "%VERSION_FILE%"
 )
 
-for /f "tokens=2 delims=:, " %%a in ('findstr "version" "%VERSION_FILE%"') do (
+for /f "delims=" %%a in ('powershell -NoProfile -ExecutionPolicy Bypass -File "%PROJECT_ROOT%scripts\packaging\read_build_version.ps1" -Path "%VERSION_FILE%" -Field version') do (
     set "CURRENT_VERSION=%%~a"
 )
-for /f "tokens=2 delims=:, " %%a in ('findstr "buildNumber" "%VERSION_FILE%"') do (
+for /f "delims=" %%a in ('powershell -NoProfile -ExecutionPolicy Bypass -File "%PROJECT_ROOT%scripts\packaging\read_build_version.ps1" -Path "%VERSION_FILE%" -Field buildNumber') do (
     set "BUILD_NUM=%%~a"
+)
+
+if not defined CURRENT_VERSION (
+    echo ERROR: failed to read version from %VERSION_FILE%
+    exit /b 1
+)
+if not defined BUILD_NUM (
+    echo ERROR: failed to read build number from %VERSION_FILE%
+    exit /b 1
 )
 
 echo Current version: %CURRENT_VERSION%
@@ -348,20 +322,12 @@ if not "%BUILD_DIR_RC%"=="0" (
 
 set "UNPACKED_RES=%ELECTRON_DIST%\win-unpacked\resources"
 if exist "%UNPACKED_RES%" (
-    if not exist "%UNPACKED_RES%\synenv\Scripts\python.exe" (
-        if exist "%PROJECT_ROOT%synenv\Scripts\python.exe" (
-            echo Copying synenv into win-unpacked resources...
-            xcopy /E /I /Y "%PROJECT_ROOT%synenv" "%UNPACKED_RES%\synenv\" >nul
-        ) else (
-            echo WARNING: synenv source missing: %PROJECT_ROOT%synenv
-        )
-    )
     if not exist "%UNPACKED_RES%\synenv\_python\python.exe" (
-        if exist "%PROJECT_ROOT%synenv\_python\python.exe" (
-            echo Copying synenv base python home into win-unpacked resources...
-            xcopy /E /I /Y "%PROJECT_ROOT%synenv\_python" "%UNPACKED_RES%\synenv\_python\" >nul
+        if exist "%RUNTIME_ENV%\_python\python.exe" (
+            echo Copying isolated runtime into win-unpacked resources...
+            xcopy /E /I /Y "%RUNTIME_ENV%" "%UNPACKED_RES%\synenv\" >nul
         ) else (
-            echo ERROR: synenv base python home missing: %PROJECT_ROOT%synenv\_python\python.exe
+            echo ERROR: isolated runtime missing: %RUNTIME_ENV%
             pause
             exit /b 1
         )
@@ -374,13 +340,9 @@ if exist "%UNPACKED_RES%" (
             echo WARNING: browsers source missing: %PROJECT_ROOT%browsers
         )
     )
-    if not exist "%UNPACKED_RES%\services" (
-        if exist "%PROJECT_ROOT%dist\services" (
-            echo Copying packaged services into win-unpacked resources...
-            xcopy /E /I /Y "%PROJECT_ROOT%dist\services" "%UNPACKED_RES%\services\" >nul
-        ) else (
-            echo WARNING: packaged services missing: %PROJECT_ROOT%dist\services
-        )
+    if exist "%UNPACKED_RES%\services" (
+        echo Removing duplicate PyInstaller service runtimes...
+        rd /s /q "%UNPACKED_RES%\services" 2>nul
     )
 
     if exist "%PROJECT_ROOT%syn_backend" (
@@ -390,7 +352,7 @@ if exist "%UNPACKED_RES%" (
             rd /s /q "%UNPACKED_RES%\syn_backend" 2>nul
         )
         echo   - Copying latest syn_backend ^(excluding user data^)...
-        robocopy "%PROJECT_ROOT%syn_backend" "%UNPACKED_RES%\syn_backend" /E /NFL /NDL /NJH /NJS /XD "__pycache__" ".pytest_cache" "tests" "logs" "backups" "browser_profiles" "videoFile" "cookiesFile" "fingerprints" "debug_screenshots" "data" "chrome-cookie-sniffer" /XF "*.pyc" "*.pyo" "test_*" "*.db" "*.db-*" "*.sqlite" "*.sqlite-*" "frontend_accounts_snapshot.json" "account_warmup.json" "cookies.json" "dump.rdb" "appendonly.aof" "appendonly.*" >nul
+        robocopy "%PROJECT_ROOT%syn_backend" "%UNPACKED_RES%\syn_backend" /E /NFL /NDL /NJH /NJS /XD "__pycache__" ".pytest_cache" "tests" "logs" "backups" "browser_profiles" "videoFile" "cookiesFile" "fingerprints" "debug_screenshots" "data" "chrome-cookie-sniffer" /XF ".env" "*.pyc" "*.pyo" "test_*" "*.db" "*.db-*" "*.sqlite" "*.sqlite-*" "frontend_accounts_snapshot.json" "account_warmup.json" "cookies.json" "dump.rdb" "appendonly.aof" "appendonly.*" >nul
         if errorlevel 8 (
             echo ERROR: failed to copy syn_backend
             pause
@@ -406,11 +368,6 @@ if exist "%UNPACKED_RES%" (
 )
 
 if exist "%UNPACKED_RES%" (
-    if not exist "%UNPACKED_RES%\synenv\Scripts\python.exe" (
-        echo ERROR: win-unpacked missing synenv python: %UNPACKED_RES%\synenv\Scripts\python.exe
-        pause
-        exit /b 1
-    )
     if not exist "%UNPACKED_RES%\synenv\_python\python.exe" (
         echo ERROR: win-unpacked missing synenv base python home: %UNPACKED_RES%\synenv\_python\python.exe
         pause
@@ -518,7 +475,7 @@ if "!PACKAGE_TYPE!"=="2" (
     if not exist "!SOURCE_DIR!\resources\syn_backend" (
         if exist "!PROJECT_ROOT!syn_backend" (
             echo INFO: syn_backend missing in output; copying...
-            robocopy "!PROJECT_ROOT!syn_backend" "!SOURCE_DIR!\resources\syn_backend" /E /NFL /NDL /NJH /NJS /XD "__pycache__" ".pytest_cache" "tests" "logs" "backups" "browser_profiles" "videoFile" "cookiesFile" "fingerprints" "debug_screenshots" "data" "chrome-cookie-sniffer" /XF "*.pyc" "*.pyo" "test_*" "*.db" "*.db-*" "*.sqlite" "*.sqlite-*" "frontend_accounts_snapshot.json" "account_warmup.json" "cookies.json" "dump.rdb" "appendonly.aof" "appendonly.*" >nul
+            robocopy "!PROJECT_ROOT!syn_backend" "!SOURCE_DIR!\resources\syn_backend" /E /NFL /NDL /NJH /NJS /XD "__pycache__" ".pytest_cache" "tests" "logs" "backups" "browser_profiles" "videoFile" "cookiesFile" "fingerprints" "debug_screenshots" "data" "chrome-cookie-sniffer" /XF ".env" "*.pyc" "*.pyo" "test_*" "*.db" "*.db-*" "*.sqlite" "*.sqlite-*" "frontend_accounts_snapshot.json" "account_warmup.json" "cookies.json" "dump.rdb" "appendonly.aof" "appendonly.*" >nul
             if errorlevel 8 (
                 echo ERROR: failed to copy syn_backend
                 pause

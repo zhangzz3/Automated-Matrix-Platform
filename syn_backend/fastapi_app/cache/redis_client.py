@@ -31,7 +31,17 @@ def get_redis() -> Optional[Any]:
         return None
 
     try:
-        return redis.Redis.from_url(url, decode_responses=True)
+        # The packaged Windows Redis is 5.x and only supports RESP2. Newer
+        # redis-py releases may negotiate RESP3 with `HELLO 3`, which Redis 5
+        # rejects and can make synchronous API handlers repeatedly time out.
+        return redis.Redis.from_url(
+            url,
+            decode_responses=True,
+            protocol=2,
+            socket_connect_timeout=1,
+            socket_timeout=1,
+            health_check_interval=30,
+        )
     except Exception as e:
         # 如果连接失败，记录错误但不抛出异常
         import logging

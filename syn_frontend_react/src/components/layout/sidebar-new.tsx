@@ -220,7 +220,14 @@ export function SidebarNew({
                 <div className="space-y-1">
                   {section.items.map((item) => {
                     const Icon = item.icon
-                    const isActive = item.href ? currentHref === item.href || pathname === item.href : false
+                    const hasQueryVariants = item.href
+                      ? section.items.some((candidate) => candidate.href?.startsWith(`${item.href}?`))
+                      : false
+                    const isActive = item.href
+                      ? item.href.includes("?")
+                        ? currentHref === item.href
+                        : pathname === item.href && (!hasQueryVariants || !query)
+                      : false
                     const hasChildren = (item.children?.length ?? 0) > 0
 
                     if (hasChildren) {

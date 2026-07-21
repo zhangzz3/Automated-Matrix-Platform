@@ -3,7 +3,7 @@
   "version": "1.1.0",
   "description": "数智自动化平台",
   "main": "src/main/index.js",
-  "author": "Laihiujin",
+  "author": "数智AI",
   "license": "Apache-2.0",
   "scripts": {
     "start": "electron .",
@@ -41,6 +41,16 @@
     ],
     "extraResources": [
       {
+        "from": "resources/redis",
+        "to": "redis",
+        "filter": [
+          "redis-server.exe",
+          "redis-cli.exe",
+          "EventLog.dll",
+          "redis.windows.conf"
+        ]
+      },
+      {
         "from": "resources/supervisor",
         "to": "supervisor",
         "filter": [
@@ -48,7 +58,7 @@
         ]
       },
       {
-        "from": "../synenv",
+        "from": "../dist/runtime/synenv",
         "to": "synenv",
         "filter": [
           "**/*",
@@ -97,6 +107,7 @@
           "!**/browser_profiles/**",
           "!**/videoFile/**",
           "!**/logs/**",
+          "!**/.env",
           "!**/debug_screenshots/**",
           "!**/db/*.db",
           "!**/db/*.db-*",
@@ -145,8 +156,8 @@
     ],
     "win": {
       "icon": "build/icon.ico",
-      "publisherName": "Laihiujin",
-      "legalTrademarks": "Laihiujin",
+      "publisherName": "数智AI",
+      "legalTrademarks": "数智AI",
       "target": [
         {
           "target": "nsis",

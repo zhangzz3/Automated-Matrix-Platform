@@ -64,7 +64,44 @@ $archive = Join-Path $tmpDir "chrome.7z"
 New-Item -ItemType Directory -Force -Path $tmpDir, $browsersRoot, $targetRoot | Out-Null
 
 Write-Host "Downloading Hibbiki Chromium $($release.tag_name) from $($asset.browser_download_url)"
-Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $archive -Headers $headers
+$curl = Get-Command curl.exe -ErrorAction SilentlyContinue
+if ($curl) {
+  & $curl.Source `
+    --fail `
+    --location `
+    --retry 5 `
+    --retry-delay 3 `
+    --retry-all-errors `
+    --connect-timeout 30 `
+    --continue-at - `
+    --output $archive `
+    $asset.browser_download_url
+  if ($LASTEXITCODE -ne 0) {
+    throw "Failed to download Hibbiki Chromium after retries (curl exit code $LASTEXITCODE)"
+  }
+} else {
+  $downloaded = $false
+  for ($attempt = 1; $attempt -le 3; $attempt++) {
+    try {
+      Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $archive -Headers $headers
+      $downloaded = $true
+      break
+    } catch {
+      if ($attempt -eq 3) {
+        throw
+      }
+      Write-Warning "Chromium download attempt $attempt failed; retrying in 3 seconds."
+      Start-Sleep -Seconds 3
+    }
+  }
+  if (-not $downloaded) {
+    throw "Failed to download Hibbiki Chromium"
+  }
+}
+
+if (-not (Test-Path $archive) -or (Get-Item $archive).Length -lt 10MB) {
+  throw "Downloaded Chromium archive is unexpectedly small: $archive"
+}
 
 if ($Clean) {
   Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {

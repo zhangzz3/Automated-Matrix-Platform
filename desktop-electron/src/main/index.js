@@ -499,6 +499,7 @@ class SynapseApp {
       .filter((entry) => entry && entry !== sitePackagesPath);
     return {
       ...baseEnv,
+      PYTHONNOUSERSITE: '1',
       PYTHONPATH: [sitePackagesPath, ...existing].join(path.delimiter)
     };
   }
