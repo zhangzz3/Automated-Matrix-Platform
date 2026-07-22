@@ -5,7 +5,9 @@ import MSWComponent from "@/components/msw-component";
 import QueryProvider from "@/components/query-provider";
 import { AppShell } from "@/components/layout/app-shell";
 import { ThemeProvider } from "@/components/theme-provider";
+import { AppConfirmProvider } from "@/components/app-confirm-provider";
 import { Toaster } from "@/components/ui/toaster";
+import { NextDevIndicatorLocalizer } from "@/components/next-dev-indicator-localizer";
 
 export const metadata: Metadata = {
   title: "数智自动化平台",
@@ -45,9 +47,12 @@ export default function RootLayout({
       </head>
       <body className="antialiased">
         <ThemeProvider attribute="class" defaultTheme="dark">
+          <NextDevIndicatorLocalizer />
           <MSWComponent />
           <QueryProvider>
-            <AppShell>{children}</AppShell>
+            <AppConfirmProvider>
+              <AppShell>{children}</AppShell>
+            </AppConfirmProvider>
             <Toaster />
           </QueryProvider>
         </ThemeProvider>

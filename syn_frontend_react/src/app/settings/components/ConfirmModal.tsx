@@ -13,6 +13,7 @@ import {
 } from "@/components/ui/alert-dialog"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
+import { Loader2 } from "lucide-react"
 
 interface ConfirmModalProps {
   open: boolean
@@ -23,6 +24,7 @@ interface ConfirmModalProps {
   variant?: "default" | "danger"
   onConfirm: () => void
   onCancel: () => void
+  loading?: boolean
 }
 
 export function ConfirmModal({
@@ -34,18 +36,22 @@ export function ConfirmModal({
   variant = "default",
   onConfirm,
   onCancel,
+  loading = false,
 }: ConfirmModalProps) {
   const [inputValue, setInputValue] = useState("")
   const canConfirm = !requireInput || inputValue === confirmText
 
   const handleConfirm = () => {
-    if (canConfirm) {
+    if (canConfirm && !loading) {
       onConfirm()
       setInputValue("")
     }
   }
 
   const handleCancel = () => {
+    if (loading) {
+      return
+    }
     onCancel()
     setInputValue("")
   }
@@ -80,14 +86,21 @@ export function ConfirmModal({
           </AlertDialogCancel>
           <AlertDialogAction
             onClick={handleConfirm}
-            disabled={!canConfirm}
+            disabled={!canConfirm || loading}
             className={
               variant === "danger"
                 ? "bg-destructive text-white hover:bg-destructive/90"
                 : "bg-primary text-black hover:bg-primary/90"
             }
           >
-            确认
+            {loading ? (
+              <>
+                <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                处理中...
+              </>
+            ) : (
+              "确认"
+            )}
           </AlertDialogAction>
         </AlertDialogFooter>
       </AlertDialogContent>

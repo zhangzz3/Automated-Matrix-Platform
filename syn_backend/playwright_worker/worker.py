@@ -457,6 +457,10 @@ async def open_creator_center(req: OpenCreatorCenterRequest):
 
     说明：该接口会在运行本服务的机器上打开浏览器窗口（headless=false 时）。
     """
+    pw = None
+    browser = None
+    context = None
+    page = None
     try:
         platform_code = (req.platform or "").strip().lower()
         profile_url = (req.url or "").strip() or _PLATFORM_PROFILE_URL.get(platform_code)
@@ -473,8 +477,6 @@ async def open_creator_center(req: OpenCreatorCenterRequest):
         # Creator center is more stable in a clean ephemeral context.
         # Reuse storage_state for login, but avoid the per-account persistent profile.
         pw = await async_playwright().start()
-        browser = None
-        context = None
 
         # Close stale creator-center sessions for the same account/platform first.
         existing_session_id = None
@@ -629,8 +631,20 @@ async def open_creator_center(req: OpenCreatorCenterRequest):
         return {"success": True, "data": {"session_id": session_id, "url": profile_url}}
 
     except Exception as e:
-        err = str(e) or type(e).__name__
+        err = str(e) or repr(e) or type(e).__name__
         logger.error(f"[Worker] Open creator center failed: {err}", exc_info=True)
+        with contextlib.suppress(Exception):
+            if page:
+                await page.close()
+        with contextlib.suppress(Exception):
+            if context:
+                await context.close()
+        with contextlib.suppress(Exception):
+            if browser:
+                await browser.close()
+        with contextlib.suppress(Exception):
+            if pw:
+                await pw.stop()
         return JSONResponse(status_code=500, content={"success": False, "error": err})
 
 
@@ -1213,7 +1227,7 @@ async def generate_qrcode(platform: str, account_id: str, headless: bool | None 
 
         if headless is None:
             headless = _env_bool("PLAYWRIGHT_HEADLESS", True)
-        if platform.lower() in {"douyin", "tiktok", "tk"} and headless:
+        if platform.lower() in {"douyin", "tiktok", "tk", "tencent", "channels"} and headless:
             logger.info(f"[Worker] Forcing visible browser for {platform} QR login")
             headless = False
 

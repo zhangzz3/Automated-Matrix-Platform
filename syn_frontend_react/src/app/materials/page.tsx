@@ -43,6 +43,7 @@ import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { ScrollArea } from "@/components/ui/scroll-area"
 import { DataTable } from "@/components/ui/data-table"
+import { useAppConfirm } from "@/components/app-confirm-provider"
 import { fetcher } from "@/lib/api"
 import { useSearchParams } from "next/navigation"
 import { backendBaseUrl } from "@/lib/env"
@@ -57,6 +58,7 @@ import { PageHeader } from "@/components/layout/page-scaffold"
 function MaterialsPageContent() {
   const searchParams = useSearchParams()
   const { toast } = useToast()
+  const confirm = useAppConfirm()
 
   // State - Must be declared BEFORE useQuery to avoid TDZ errors
   const [materials, setMaterials] = useState<Material[]>([])
@@ -731,7 +733,16 @@ function MaterialsPageContent() {
                                               className="h-7 w-7 text-white/40 hover:text-red-400 hover:bg-red-500/10"
                                               disabled={groupActionBusy}
                                               onClick={async () => {
-                                                if (!confirm(`确认删除分组：${g} ？`)) return
+                                                if (
+                                                  !(await confirm({
+                                                    title: "确认删除分组",
+                                                    description: `确认删除分组：${g}？`,
+                                                    confirmText: "删除",
+                                                    destructive: true,
+                                                  }))
+                                                ) {
+                                                  return
+                                                }
                                                 setGroupActionBusy(true)
                                                 try {
                                                   if (backendGroup) {

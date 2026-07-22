@@ -44,6 +44,46 @@ def _summarize_tasks(tasks: List[Dict[str, Any]]) -> Dict[str, int]:
     return summary
 
 
+def _clear_redis_tasks_by_status(statuses: List[str], limit: int = 1000) -> int:
+    """清理 Redis TaskStateManager 中指定状态的任务。"""
+    from fastapi_app.tasks.task_state_manager import task_state_manager
+
+    deleted_count = 0
+    for status in statuses:
+        tasks = task_state_manager.list_tasks(limit=limit, status=status)
+        for task in tasks:
+            task_id = task.get("task_id")
+            if not task_id:
+                continue
+            try:
+                if task_state_manager.delete_task(task_id):
+                    deleted_count += 1
+            except Exception as exc:
+                logger.warning(f"[Tasks] Delete Redis task failed: {task_id}, {exc}")
+    return deleted_count
+
+
+def _clear_sqlite_tasks_by_status(request: Request, statuses: List[str]) -> int:
+    """清理旧 SQLite task_queue 中指定状态的任务。"""
+    try:
+        tm = _get_task_manager(request)
+        deleted_count = 0
+        for status in statuses:
+            tasks = tm.list_tasks(limit=1000, status=status)
+            for task in tasks:
+                task_id = task.get("task_id")
+                if task_id and hasattr(tm, 'delete_task'):
+                    try:
+                        tm.delete_task(task_id)
+                        deleted_count += 1
+                    except Exception as exc:
+                        logger.warning(f"[Tasks] Delete SQLite task failed: {task_id}, {exc}")
+        return deleted_count
+    except Exception as exc:
+        logger.warning(f"[Tasks] SQLite clear skipped: {exc}")
+        return 0
+
+
 def _retry_task_from_redis(task_id: str) -> Optional[Dict[str, Any]]:
     """
     从 Redis 恢复并重试任务（完整数据）
@@ -58,7 +98,7 @@ def _retry_task_from_redis(task_id: str) -> Optional[Dict[str, Any]]:
     if current_status not in ["failed", "pending", "retry"]:
         raise HTTPException(
             status_code=400,
-            detail=f"Task status not retryable: {current_status}"
+            detail=f"当前任务状态不可重试：{current_status}"
         )
 
     task_type = (redis_task_status.get("task_type") or "").lower()
@@ -97,14 +137,14 @@ def _retry_task_from_redis(task_id: str) -> Optional[Dict[str, Any]]:
             parent_task_id=parent_task_id
         )
     else:
-        raise HTTPException(status_code=400, detail=f"Unsupported task type: {task_type}")
+        raise HTTPException(status_code=400, detail=f"不支持的任务类型：{task_type}")
 
     if current_status in ["pending", "retry"]:
         task_state_manager.delete_task(task_id)
 
     return {
         "success": True,
-        "message": "Task resubmitted to Celery from Redis",
+        "message": "任务已重新提交到后台队列",
         "new_task_id": result.id,
         "original_task_id": task_id,
         "source": "redis"
@@ -201,7 +241,7 @@ def _retry_task_from_sqlite(celery_task_id: str) -> Optional[Dict[str, Any]]:
 
             response = {
                 "success": True,
-                "message": "Task resubmitted to Celery from SQLite history",
+                "message": "任务已从历史记录重新提交到后台队列",
                 "new_task_id": result.id,
                 "original_task_id": celery_task_id,
                 "source": "sqlite"
@@ -209,7 +249,7 @@ def _retry_task_from_sqlite(celery_task_id: str) -> Optional[Dict[str, Any]]:
 
             # 如果是从字段重建的，添加警告
             if not task_data_json:
-                response["warning"] = "Task data rebuilt from individual fields (may be incomplete)"
+                response["warning"] = "任务数据由历史字段重建，可能不完整"
 
             return response
 
@@ -520,28 +560,18 @@ async def clear_pending_tasks(request: Request):
     """
     清理所有待处理（pending/retry）的任务
     """
-    tm = _get_task_manager(request)
-
     try:
-        # 获取所有待处理的任务
-        pending_tasks = tm.list_tasks(limit=1000, status="pending")
-        retry_tasks = tm.list_tasks(limit=1000, status="retry")
-        all_pending = pending_tasks + retry_tasks
-        deleted_count = 0
-
-        for task in all_pending:
-            task_id = task.get("task_id")
-            if task_id and hasattr(tm, 'delete_task'):
-                try:
-                    tm.delete_task(task_id)
-                    deleted_count += 1
-                except Exception as e:
-                    print(f"删除任务 {task_id} 失败: {e}")
+        statuses = ["pending", "retry"]
+        redis_deleted = _clear_redis_tasks_by_status(statuses)
+        sqlite_deleted = _clear_sqlite_tasks_by_status(request, statuses)
+        deleted_count = redis_deleted + sqlite_deleted
 
         return {
             "success": True,
             "message": f"已清理 {deleted_count} 个待处理任务",
-            "deleted_count": deleted_count
+            "deleted_count": deleted_count,
+            "redis_deleted": redis_deleted,
+            "sqlite_deleted": sqlite_deleted
         }
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"清理待处理任务失败: {str(e)}")
@@ -552,13 +582,23 @@ async def clear_all_tasks(request: Request):
     """
     清理所有任务（包括成功、失败、待处理等所有状态）- 强制删除
     """
+    from fastapi_app.tasks.task_state_manager import task_state_manager
+
+    redis_pending = task_state_manager.list_tasks(limit=1, status="pending")
+    redis_retry = task_state_manager.list_tasks(limit=1, status="retry")
+    redis_running = task_state_manager.list_tasks(limit=1, status="running")
     tm = _get_task_manager(request)
-    if tm.list_tasks(limit=1, status="pending") or tm.list_tasks(limit=1, status="retry"):
-        raise HTTPException(status_code=400, detail="存在等待中的任务，不允许清理")
+    if (
+        redis_pending or redis_retry or redis_running or
+        tm.list_tasks(limit=1, status="pending") or
+        tm.list_tasks(limit=1, status="retry")
+    ):
+        raise HTTPException(status_code=400, detail="存在等待中或运行中的任务，不允许清理")
 
     try:
         import sqlite3
 
+        redis_deleted = _clear_redis_tasks_by_status(["success", "failed", "cancelled"], limit=5000)
         db_path = tm.db_path
         print(f"[DEBUG] 强制清理所有任务，数据库: {db_path}")
 
@@ -584,8 +624,10 @@ async def clear_all_tasks(request: Request):
 
         return {
             "success": True,
-            "message": f"已强制清理 {deleted_count} 个任务",
-            "deleted_count": deleted_count
+            "message": f"已强制清理 {deleted_count + redis_deleted} 个任务",
+            "deleted_count": deleted_count + redis_deleted,
+            "redis_deleted": redis_deleted,
+            "sqlite_deleted": deleted_count
         }
     except Exception as e:
         print(f"[DEBUG] 清理所有任务异常: {e}")
@@ -599,26 +641,18 @@ async def clear_failed_tasks(request: Request):
     """
     清理所有失败的任务
     """
-    tm = _get_task_manager(request)
-
     try:
-        # 获取所有失败的任务
-        failed_tasks = tm.list_tasks(limit=1000, status="failed")
-        deleted_count = 0
-
-        for task in failed_tasks:
-            task_id = task.get("task_id")
-            if task_id and hasattr(tm, 'delete_task'):
-                try:
-                    tm.delete_task(task_id)
-                    deleted_count += 1
-                except Exception as e:
-                    print(f"删除任务 {task_id} 失败: {e}")
+        statuses = ["failed"]
+        redis_deleted = _clear_redis_tasks_by_status(statuses)
+        sqlite_deleted = _clear_sqlite_tasks_by_status(request, statuses)
+        deleted_count = redis_deleted + sqlite_deleted
 
         return {
             "success": True,
             "message": f"已清理 {deleted_count} 个失败任务",
-            "deleted_count": deleted_count
+            "deleted_count": deleted_count,
+            "redis_deleted": redis_deleted,
+            "sqlite_deleted": sqlite_deleted
         }
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"清理失败任务失败: {str(e)}")
@@ -629,26 +663,18 @@ async def clear_success_tasks(request: Request):
     """
     清理所有成功的任务
     """
-    tm = _get_task_manager(request)
-
     try:
-        # 获取所有成功的任务
-        success_tasks = tm.list_tasks(limit=1000, status="success")
-        deleted_count = 0
-
-        for task in success_tasks:
-            task_id = task.get("task_id")
-            if task_id and hasattr(tm, 'delete_task'):
-                try:
-                    tm.delete_task(task_id)
-                    deleted_count += 1
-                except Exception as e:
-                    print(f"删除任务 {task_id} 失败: {e}")
+        statuses = ["success"]
+        redis_deleted = _clear_redis_tasks_by_status(statuses)
+        sqlite_deleted = _clear_sqlite_tasks_by_status(request, statuses)
+        deleted_count = redis_deleted + sqlite_deleted
 
         return {
             "success": True,
             "message": f"已清理 {deleted_count} 个成功任务",
-            "deleted_count": deleted_count
+            "deleted_count": deleted_count,
+            "redis_deleted": redis_deleted,
+            "sqlite_deleted": sqlite_deleted
         }
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"清理成功任务失败: {str(e)}")

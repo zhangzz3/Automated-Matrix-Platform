@@ -17,6 +17,7 @@ import { tasksResponseSchema, type TasksResponse } from "@/lib/schemas"
 import { formatBeijingDateTime } from "@/lib/time"
 import { useToast } from "@/components/ui/use-toast"
 import { PageHeader } from "@/components/layout/page-scaffold"
+import { useAppConfirm } from "@/components/app-confirm-provider"
 
 const statusTabs = [
   { label: "全部", value: "all" },
@@ -34,6 +35,7 @@ const ITEMS_PER_PAGE = 10
 
 export default function TasksPage() {
   const { toast } = useToast()
+  const confirm = useAppConfirm()
   const queryClient = useQueryClient()
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("all")
   const [activeTab, setActiveTab] = useState("auto")
@@ -59,7 +61,7 @@ export default function TasksPage() {
     queryKey: ["manual-tasks"],
     queryFn: async () => {
       const res = await fetch(`${backendBaseUrl}/api/v1/manual-tasks/list`)
-      if (!res.ok) throw new Error("Failed to fetch manual tasks")
+      if (!res.ok) throw new Error("获取人工处理任务失败")
       return res.json()
     },
     enabled: activeTab === "manual"
@@ -70,7 +72,7 @@ export default function TasksPage() {
     queryKey: ["manual-tasks-stats"],
     queryFn: async () => {
       const res = await fetch(`${backendBaseUrl}/api/v1/manual-tasks/stats`)
-      if (!res.ok) throw new Error("Failed to fetch stats")
+      if (!res.ok) throw new Error("获取统计数据失败")
       return res.json()
     },
   })
@@ -81,7 +83,7 @@ export default function TasksPage() {
       const res = await fetch(`${backendBaseUrl}/api/v1/manual-tasks/${taskId}/retry`, {
         method: "POST"
       })
-      if (!res.ok) throw new Error("Failed to retry task")
+      if (!res.ok) throw new Error("重试任务失败")
       return res.json()
     },
     onSuccess: () => {
@@ -100,7 +102,7 @@ export default function TasksPage() {
       const res = await fetch(`${backendBaseUrl}/api/v1/manual-tasks/${taskId}`, {
         method: "DELETE"
       })
-      if (!res.ok) throw new Error("Failed to delete task")
+      if (!res.ok) throw new Error("删除任务失败")
       return res.json()
     },
     onSuccess: () => {
@@ -756,9 +758,9 @@ export default function TasksPage() {
                                 <Button
                                   variant="ghost"
                                   size="sm"
-                                  onClick={() => {
+                                  onClick={async () => {
                                     console.log("[Tasks] Single cancel clicked", task.id, task)
-                                    if (confirm("确定取消此任务吗？")) {
+                                    if (await confirm({ title: "确认取消任务", description: "确定取消此任务吗？", confirmText: "取消任务" })) {
                                       cancelTaskMutation.mutate({ taskId: task.id, force: false })
                                     }
                                   }}

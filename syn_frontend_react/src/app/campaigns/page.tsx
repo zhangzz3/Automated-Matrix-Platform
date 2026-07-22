@@ -22,10 +22,12 @@ import {
     DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu"
 import { PageHeader } from "@/components/layout/page-scaffold"
+import { useAppConfirm } from "@/components/app-confirm-provider"
 
 function CampaignsPageContent() {
     const router = useRouter()
     const { toast } = useToast()
+    const confirm = useAppConfirm()
     const queryClient = useQueryClient()
     const [createDialogOpen, setCreateDialogOpen] = useState(false)
     const [searchKeyword, setSearchKeyword] = useState("")
@@ -254,8 +256,10 @@ function CampaignsPageContent() {
                                         <DropdownMenuSeparator />
                                         <DropdownMenuItem
                                             className="text-red-500 focus:text-red-500"
-                                            onClick={() => {
-                                                if (confirm('确定删除此计划吗？')) deleteMutation.mutate(campaign.id)
+                                            onClick={async () => {
+                                                if (await confirm({ title: "确认删除计划", description: "确定删除此计划吗？", confirmText: "删除", destructive: true })) {
+                                                    deleteMutation.mutate(campaign.id)
+                                                }
                                             }}
                                         >
                                             <Trash2 className="mr-2 h-4 w-4" /> 删除计划

@@ -691,6 +691,11 @@
             transform: translateY(-1px);
         }
 
+        .settings-item.is-loading {
+            pointer-events: none;
+            opacity: 0.72;
+        }
+
         .settings-item-info {
             flex: 1;
         }
@@ -719,6 +724,30 @@
             cursor: pointer;
             transition: all 0.2s;
             font-weight: 700;
+            min-width: 54px;
+        }
+
+        .settings-btn-small:disabled {
+            cursor: wait;
+            opacity: 0.75;
+        }
+
+        .settings-btn-spinner {
+            display: inline-block;
+            width: 12px;
+            height: 12px;
+            margin-right: 6px;
+            border: 2px solid currentColor;
+            border-right-color: transparent;
+            border-radius: 999px;
+            vertical-align: -2px;
+            animation: settings-spin 0.8s linear infinite;
+        }
+
+        @keyframes settings-spin {
+            to {
+                transform: rotate(360deg);
+            }
         }
 
         .settings-btn-primary {
@@ -821,8 +850,8 @@
 
 <body>
     <div class="settings-overlay" id="settings-overlay"></div>
-    <div class="confirm-overlay" id="logout-confirm-overlay" aria-hidden="true">
-        <div class="confirm-dialog" role="dialog" aria-modal="true" aria-labelledby="logout-confirm-title">
+    <div class="confirm-overlay" id="shell-confirm-overlay" aria-hidden="true">
+        <div class="confirm-dialog" role="dialog" aria-modal="true" aria-labelledby="shell-confirm-title">
             <div class="confirm-icon">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
                     <path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4"></path>
@@ -830,11 +859,11 @@
                     <path d="M15 12H3"></path>
                 </svg>
             </div>
-            <div class="confirm-title" id="logout-confirm-title">退出当前账号？</div>
-            <div class="confirm-desc">退出后会清空当前登录 token，并立即返回登录页面。已保存的账号密码不会被删除。</div>
+            <div class="confirm-title" id="shell-confirm-title">请确认操作</div>
+            <div class="confirm-desc" id="shell-confirm-desc">该操作需要确认后继续。</div>
             <div class="confirm-actions">
-                <button class="confirm-btn confirm-btn-cancel" id="logout-confirm-cancel" type="button">取消</button>
-                <button class="confirm-btn confirm-btn-danger" id="logout-confirm-ok" type="button">退出登录</button>
+                <button class="confirm-btn confirm-btn-cancel" id="shell-confirm-cancel" type="button">取消</button>
+                <button class="confirm-btn confirm-btn-danger" id="shell-confirm-ok" type="button">确认</button>
             </div>
         </div>
     </div>
@@ -860,22 +889,22 @@
 
             <div class="settings-section">
                 <div class="settings-section-title">进程控制</div>
-                <div class="settings-item" onclick="restartAllServices()">
+                <div class="settings-item" id="settings-restart-all-item" onclick="restartAllServices()">
                     <div class="settings-item-info">
                         <div class="settings-item-label">重启所有服务</div>
                         <div class="settings-item-desc">Frontend + Supervisor + Backend + Worker + Celery</div>
                     </div>
                     <div class="settings-item-action">
-                        <button class="settings-btn-small settings-btn-primary">重启</button>
+                        <button class="settings-btn-small settings-btn-primary" id="settings-restart-all-btn">重启</button>
                     </div>
                 </div>
-                <div class="settings-item" onclick="restartBackendService()">
+                <div class="settings-item" id="settings-restart-backend-item" onclick="restartBackendService()">
                     <div class="settings-item-info">
                         <div class="settings-item-label">重启后端服务</div>
                         <div class="settings-item-desc">FastAPI Backend</div>
                     </div>
                     <div class="settings-item-action">
-                        <button class="settings-btn-small settings-btn-primary">重启</button>
+                        <button class="settings-btn-small settings-btn-primary" id="settings-restart-backend-btn">重启</button>
                     </div>
                 </div>
                 <div class="settings-item" onclick="stopAllServices()">
@@ -931,13 +960,13 @@
 
             <div class="settings-section">
                 <div class="settings-section-title">紧急操作</div>
-                <div class="settings-item" onclick="runSystemCheck()">
+                <div class="settings-item" id="settings-self-check-item" onclick="runSystemCheck()">
                     <div class="settings-item-info">
                         <div class="settings-item-label">运行系统自检</div>
                         <div class="settings-item-desc">检查系统健康状态</div>
                     </div>
                     <div class="settings-item-action">
-                        <button class="settings-btn-small settings-btn-primary">自检</button>
+                        <button class="settings-btn-small settings-btn-primary" id="settings-self-check-btn">自检</button>
                     </div>
                 </div>
                 <div class="settings-item" onclick="exportSystemLogs()">

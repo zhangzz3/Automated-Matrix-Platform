@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Dict, List, Optional, Any
 from loguru import logger
 
@@ -20,6 +20,7 @@ class TaskStateManager:
         self.redis = get_redis()
         self.key_prefix = "celery:task:"
         self.index_prefix = "celery:index:"
+        self.running_timeout_seconds = 60 * 60
 
     def _task_key(self, task_id: str) -> str:
         """获取任务的 Redis key"""
@@ -215,6 +216,63 @@ class TaskStateManager:
             logger.error(f"[TaskState] Failed to get task state: {e}")
             return None
 
+    def _parse_task_datetime(self, value: Any) -> Optional[datetime]:
+        if not value:
+            return None
+        try:
+            text = str(value).strip().replace("Z", "+00:00")
+            parsed = datetime.fromisoformat(text)
+            if parsed.tzinfo:
+                parsed = parsed.astimezone().replace(tzinfo=None)
+            return parsed
+        except Exception:
+            return None
+
+    def mark_stale_running_tasks(self, timeout_seconds: Optional[int] = None) -> int:
+        """把长时间未回写的 running 任务标记为失败，避免页面一直显示运行中。"""
+        if not self.redis:
+            return 0
+
+        timeout_seconds = timeout_seconds or self.running_timeout_seconds
+        deadline = now_beijing_naive() - timedelta(seconds=timeout_seconds)
+        marked = 0
+
+        try:
+            running_key = self._index_key("status:running")
+            task_ids = self.redis.zrange(running_key, 0, -1)
+
+            for task_id in task_ids:
+                task_state = self.get_task_state(task_id)
+                if not task_state or task_state.get("status") != "running":
+                    self.redis.zrem(running_key, task_id)
+                    continue
+
+                started_at = self._parse_task_datetime(task_state.get("started_at"))
+                created_at = self._parse_task_datetime(task_state.get("created_at"))
+                reference_time = started_at or created_at
+                if not reference_time or reference_time > deadline:
+                    continue
+
+                account_name = (task_state.get("data") or {}).get("account_name") or ""
+                platform = (task_state.get("data") or {}).get("platform") or ""
+                error_message = (
+                    f"任务运行超过 {timeout_seconds // 60} 分钟仍未回写结果，"
+                    f"已自动判定为失败。平台={platform}，账号={account_name}"
+                )
+                if self.update_task_state(
+                    task_id=task_id,
+                    status="failed",
+                    completed_at=now_beijing_naive(),
+                    error_message=error_message,
+                ):
+                    marked += 1
+                    logger.warning(f"[TaskState] Marked stale running task as failed: {task_id}")
+
+        except Exception as e:
+            logger.warning(f"[TaskState] Failed to mark stale running tasks: {e}")
+
+        return marked
+
     def list_tasks(
         self,
         status: Optional[str] = None,
@@ -238,6 +296,8 @@ class TaskStateManager:
             return []
 
         try:
+            self.mark_stale_running_tasks()
+
             # 确定查询的索引
             if status:
                 # 按指定状态筛选
@@ -302,6 +362,8 @@ class TaskStateManager:
             }
 
         try:
+            self.mark_stale_running_tasks()
+
             stats = {
                 "pending": self.redis.zcard(self._index_key("status:pending")) or 0,
                 "running": self.redis.zcard(self._index_key("status:running")) or 0,

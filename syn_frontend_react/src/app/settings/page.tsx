@@ -216,8 +216,13 @@ export default function SettingsPage() {
     description: "",
     onConfirm: () => {},
   })
+  const [confirmBusy, setConfirmBusy] = useState(false)
 
   const handleConfirm = async () => {
+    if (confirmBusy) {
+      return
+    }
+    setConfirmBusy(true)
     try {
       await confirmModal.onConfirm()
       setConfirmModal((prev) => ({ ...prev, open: false }))
@@ -227,6 +232,8 @@ export default function SettingsPage() {
         description: getErrorMessage(error) || "请求失败",
         variant: "destructive",
       })
+    } finally {
+      setConfirmBusy(false)
     }
   }
 
@@ -1194,7 +1201,12 @@ export default function SettingsPage() {
         requireInput={confirmModal.requireInput}
         variant={confirmModal.variant}
         onConfirm={handleConfirm}
-        onCancel={() => setConfirmModal((prev) => ({ ...prev, open: false }))}
+        onCancel={() => {
+          if (!confirmBusy) {
+            setConfirmModal((prev) => ({ ...prev, open: false }))
+          }
+        }}
+        loading={confirmBusy}
       />
     </div>
   )

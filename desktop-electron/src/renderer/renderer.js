@@ -696,7 +696,7 @@ class TabManager {
 // ========== 设置面板功能 ==========
 
 let API_BASE = 'http://127.0.0.1:7000/api/v1/system';
-let logoutConfirmResolver = null;
+let shellConfirmResolver = null;
 let logoutInProgress = false;
 
 async function hydrateSystemApiBase() {
@@ -742,40 +742,52 @@ function closeSettingsPanel() {
     overlay.classList.remove('open');
 }
 
-function setupLogoutConfirmDialog() {
-    const overlay = document.getElementById('logout-confirm-overlay');
-    const okButton = document.getElementById('logout-confirm-ok');
-    const cancelButton = document.getElementById('logout-confirm-cancel');
+function setupShellConfirmDialog() {
+    const overlay = document.getElementById('shell-confirm-overlay');
+    const okButton = document.getElementById('shell-confirm-ok');
+    const cancelButton = document.getElementById('shell-confirm-cancel');
     if (!overlay || !okButton || !cancelButton) return;
 
     const resolveDialog = (confirmed) => {
         overlay.classList.remove('open');
         overlay.setAttribute('aria-hidden', 'true');
-        if (logoutConfirmResolver) {
-            logoutConfirmResolver(confirmed);
-            logoutConfirmResolver = null;
+        if (shellConfirmResolver) {
+            shellConfirmResolver(confirmed);
+            shellConfirmResolver = null;
         }
     };
 
     okButton.onclick = () => resolveDialog(true);
     cancelButton.onclick = () => resolveDialog(false);
-    overlay.onclick = (event) => {
-        if (event.target === overlay) resolveDialog(false);
-    };
     document.addEventListener('keydown', (event) => {
         if (event.key === 'Escape' && overlay.classList.contains('open')) resolveDialog(false);
     });
 }
 
-function confirmLogout() {
-    const overlay = document.getElementById('logout-confirm-overlay');
-    const okButton = document.getElementById('logout-confirm-ok');
+function confirmShellAction(options) {
+    const overlay = document.getElementById('shell-confirm-overlay');
+    const title = document.getElementById('shell-confirm-title');
+    const desc = document.getElementById('shell-confirm-desc');
+    const okButton = document.getElementById('shell-confirm-ok');
+    const cancelButton = document.getElementById('shell-confirm-cancel');
     if (!overlay || !okButton) return Promise.resolve(true);
+    title.textContent = options?.title || '请确认操作';
+    desc.textContent = options?.description || '该操作需要确认后继续。';
+    okButton.textContent = options?.confirmText || '确认';
+    if (cancelButton) cancelButton.textContent = options?.cancelText || '取消';
     overlay.classList.add('open');
     overlay.setAttribute('aria-hidden', 'false');
     setTimeout(() => okButton.focus(), 0);
     return new Promise((resolve) => {
-        logoutConfirmResolver = resolve;
+        shellConfirmResolver = resolve;
+    });
+}
+
+function confirmLogout() {
+    return confirmShellAction({
+        title: '退出当前账号？',
+        description: '退出后会清空当前登录 token，并立即返回登录页面。已保存的账号密码不会被删除。',
+        confirmText: '退出登录'
     });
 }
 
@@ -942,36 +954,84 @@ function showToast(message, type = 'info') {
     setTimeout(() => toast.remove(), 3000);
 }
 
-async function restartAllServices() {
-    try {
-        const response = await fetch(`${API_BASE}/supervisor/restart`, { method: 'POST' });
-        if (response.ok) {
-            showToast('✅ 所有服务已重启');
-        } else {
-            const data = await response.json();
-            throw new Error(data.detail || '重启失败');
-        }
-    } catch (error) {
-        showToast('❌ ' + error.message, 'error');
+function normalizeShellSystemError(error, fallback = '操作失败') {
+    const message = String(error?.message || error || '').trim();
+    if (!message) return fallback;
+    if (/Cannot connect to host 127\.0\.0\.1:7002|ECONNREFUSED.*7002|Supervisor request timeout|无法连接到 Supervisor|127\.0\.0\.1:7002/i.test(message)) {
+        return '服务管理器暂时不可用，请先重启所有服务，或稍后再试。';
     }
+    if (/Playwright Worker|127\.0\.0\.1:7001|浏览器自动化服务/i.test(message)) {
+        return '浏览器自动化服务暂时不可用，请等待服务启动完成后再试。';
+    }
+    if (/fetch failed|Failed to fetch|NetworkError/i.test(message)) {
+        return '本地服务连接失败，请确认后端服务已启动。';
+    }
+    if (/Timed out waiting for supervisor services/i.test(message)) {
+        return '服务重启超时，请稍后刷新状态或重新打开软件。';
+    }
+    return message;
+}
+
+function setSettingsActionBusy(action, busy, text) {
+    const item = document.getElementById(`settings-${action}-item`);
+    const button = document.getElementById(`settings-${action}-btn`);
+    if (item) {
+        item.classList.toggle('is-loading', busy);
+    }
+    if (button) {
+        if (!button.dataset.defaultText) {
+            button.dataset.defaultText = button.textContent || '操作';
+        }
+        button.disabled = busy;
+        button.innerHTML = busy
+            ? `<span class="settings-btn-spinner"></span>${text || '处理中'}`
+            : button.dataset.defaultText;
+    }
+}
+
+async function runSettingsBusyAction(action, busyText, operation, successText, failurePrefix = '操作失败') {
+    setSettingsActionBusy(action, true, busyText);
+    try {
+        await operation();
+        showToast(successText);
+    } catch (error) {
+        showToast(`${failurePrefix}: ${normalizeShellSystemError(error, failurePrefix)}`, 'error');
+    } finally {
+        setSettingsActionBusy(action, false);
+    }
+}
+
+async function readJsonResponse(response, fallback) {
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok || data?.status === 'error' || data?.status === 'unavailable') {
+        throw new Error(data?.detail || data?.message || fallback);
+    }
+    return data;
+}
+
+async function restartAllServices() {
+    await runSettingsBusyAction('restart-all', '重启中', async () => {
+        const response = await fetch(`${API_BASE}/supervisor/restart`, { method: 'POST' });
+        await readJsonResponse(response, '服务重启失败');
+    }, '所有服务已重启', '重启失败');
 }
 
 async function restartBackendService() {
-    try {
-        const response = await fetch(`${API_BASE}/supervisor/restart/backend`, { method: 'POST' });
-        if (response.ok) {
-            showToast('✅ 后端服务已重启');
-        } else {
-            const data = await response.json();
-            throw new Error(data.detail || '重启失败');
+    await runSettingsBusyAction('restart-backend', '重启中', async () => {
+        if (window.electronAPI?.system?.restartBackend) {
+            const result = await window.electronAPI.system.restartBackend();
+            if (!result?.success) {
+                throw new Error(result?.error || '后端重启失败');
+            }
+            return;
         }
-    } catch (error) {
-        showToast('❌ ' + error.message, 'error');
-    }
+        const response = await fetch(`${API_BASE}/supervisor/restart/backend`, { method: 'POST' });
+        await readJsonResponse(response, '后端重启失败');
+    }, '后端服务已重启', '重启失败');
 }
 
 async function stopAllServices() {
-    if (!confirm('确认停止所有服务？')) return;
+    if (!(await confirmShellAction({ title: '确认停止服务', description: '确认停止所有服务？', confirmText: '停止服务' }))) return;
 
     try {
         const response = await fetch(`${API_BASE}/supervisor/stop`, { method: 'POST' });
@@ -987,7 +1047,7 @@ async function stopAllServices() {
 }
 
 async function clearMaterialsData() {
-    if (!confirm('确认清除所有素材数据？此操作不可恢复！')) return;
+    if (!(await confirmShellAction({ title: '确认清除素材数据', description: '确认清除所有素材数据？此操作不可恢复！', confirmText: '清除数据' }))) return;
 
     try {
         const response = await fetch(`${API_BASE}/clear-materials`, {
@@ -1008,7 +1068,7 @@ async function clearMaterialsData() {
 }
 
 async function clearAccountsData() {
-    if (!confirm('确认清除所有账号和 Cookies？此操作不可恢复！')) return;
+    if (!(await confirmShellAction({ title: '确认清除账号数据', description: '确认清除所有账号和 Cookies？此操作不可恢复！', confirmText: '清除数据' }))) return;
 
     try {
         const response = await fetch(`${API_BASE}/clear-accounts`, {
@@ -1029,7 +1089,7 @@ async function clearAccountsData() {
 }
 
 async function clearAllCache() {
-    if (!confirm('确认清除所有缓存？')) return;
+    if (!(await confirmShellAction({ title: '确认清除缓存', description: '确认清除所有缓存？', confirmText: '清除缓存' }))) return;
 
     try {
         const response = await fetch(`${API_BASE}/clear-cache`, {
@@ -1050,7 +1110,7 @@ async function clearAllCache() {
 }
 
 async function clearVideoData() {
-    if (!confirm('确认清除所有视频数据？此操作不可恢复。')) return;
+    if (!(await confirmShellAction({ title: '确认清除视频数据', description: '确认清除所有视频数据？此操作不可恢复。', confirmText: '清除数据' }))) return;
 
     try {
         const response = await fetch(`${API_BASE}/clear-video-data`, { method: 'POST' });
@@ -1066,18 +1126,16 @@ async function clearVideoData() {
 }
 
 async function runSystemCheck() {
-    try {
+    await runSettingsBusyAction('self-check', '自检中', async () => {
         const response = await fetch(`${API_BASE}/self-check`, { method: 'POST' });
         const data = await response.json();
 
         if (data.status === 'success') {
-            showToast('✅ 系统自检通过');
+            return;
         } else if (data.status === 'warning') {
-            showToast('⚠️ 发现问题: ' + data.issues.join(', '), 'error');
+            throw new Error('发现问题: ' + data.issues.join(', '));
         }
-    } catch (error) {
-        showToast('❌ 自检失败: ' + error.message, 'error');
-    }
+    }, '系统自检通过', '自检失败');
 }
 
 async function exportSystemLogs() {
@@ -1105,7 +1163,7 @@ async function exportSystemLogs() {
 }
 
 async function forceKillAllProcesses() {
-    if (!confirm('确认强制终止所有进程？')) return;
+    if (!(await confirmShellAction({ title: '确认强制终止', description: '确认强制终止所有进程？', confirmText: '终止进程' }))) return;
 
     try {
         const response = await fetch(`${API_BASE}/supervisor/stop`, { method: 'POST' });
@@ -1121,28 +1179,22 @@ async function forceKillAllProcesses() {
 }
 
 restartAllServices = async function () {
-    try {
+    await runSettingsBusyAction('restart-all', '重启中', async () => {
         if (window.electronAPI?.system?.restartAll) {
             const result = await window.electronAPI.system.restartAll();
             if (!result?.success) {
                 throw new Error(result?.error || '服务重启失败');
             }
+            return;
         } else {
             const response = await fetch(`${API_BASE}/supervisor/restart`, { method: 'POST' });
-            if (!response.ok) {
-                const data = await response.json();
-                throw new Error(data.detail || '服务重启失败');
-            }
+            await readJsonResponse(response, '服务重启失败');
         }
-
-        showToast('所有服务已重启');
-    } catch (error) {
-        showToast(`重启失败: ${error.message}`, 'error');
-    }
+    }, '所有服务已重启', '重启失败');
 };
 
 stopAllServices = async function () {
-    if (!confirm('确认停止所有服务？')) return;
+    if (!(await confirmShellAction({ title: '确认停止服务', description: '确认停止所有服务？', confirmText: '停止服务' }))) return;
 
     try {
         if (window.electronAPI?.system?.stopAll) {
@@ -1169,7 +1221,7 @@ function bootstrapShell() {
         return window.__tabManagerInstance;
     }
 
-    setupLogoutConfirmDialog();
+        setupShellConfirmDialog();
     const manager = new TabManager();
     window.__tabManagerInstance = manager;
     return manager;

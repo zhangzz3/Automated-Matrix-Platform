@@ -24,6 +24,7 @@ import {
 import type { LucideIcon } from "lucide-react"
 
 import { PageHeader } from "@/components/layout/page-scaffold"
+import { useAppConfirm } from "@/components/app-confirm-provider"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
@@ -577,6 +578,7 @@ function chipList(items?: string[]) {
 
 function AccountWarmupPageContent() {
   const { toast } = useToast()
+  const confirm = useAppConfirm()
   const searchParams = useSearchParams()
   const sectionParam = searchParams.get("section") as WarmupSection | null
   const activeSection: WarmupSection = sectionParam && sectionParam in warmupSectionLabels ? sectionParam : "overview"
@@ -909,7 +911,16 @@ function AccountWarmupPageContent() {
     const message = bound
       ? `“${persona.name}”已经关联账号，后端会阻止直接删除。请先确认是否继续尝试删除？`
       : `确定删除人设“${persona.name}”吗？`
-    if (!window.confirm(message)) return
+    if (
+      !(await confirm({
+        title: "确认删除人设",
+        description: message,
+        confirmText: "删除",
+        destructive: true,
+      }))
+    ) {
+      return
+    }
     try {
       await api(`personas/${persona.id}`, { method: "DELETE" })
       toast({ title: "人设已删除" })
@@ -1026,7 +1037,16 @@ function AccountWarmupPageContent() {
   }
 
   const deleteRecord = async (recordId: string) => {
-    if (!window.confirm("确定删除这条养号记录吗？")) return
+    if (
+      !(await confirm({
+        title: "确认删除养号记录",
+        description: "确定删除这条养号记录吗？删除后将无法在列表中继续查看该记录。",
+        confirmText: "删除",
+        destructive: true,
+      }))
+    ) {
+      return
+    }
     try {
       await api(`records/${recordId}`, { method: "DELETE" })
       toast({ title: "养号记录已删除" })
@@ -1053,7 +1073,7 @@ function AccountWarmupPageContent() {
   return (
     <div className="space-y-6 px-4 py-4 md:px-6 md:py-6">
       <Dialog open={Boolean(detailRecord)} onOpenChange={(open) => !open && setDetailRecord(null)}>
-        <DialogContent className="max-h-[82vh] max-w-2xl overflow-y-auto">
+        <DialogContent className="max-h-[82vh] max-w-2xl overflow-y-auto" onInteractOutside={(event) => event.preventDefault()}>
           <DialogHeader>
             <DialogTitle>执行结果详情</DialogTitle>
             <DialogDescription>
@@ -1227,7 +1247,6 @@ function AccountWarmupPageContent() {
                       <TableHead>人设名称</TableHead>
                       <TableHead>定位</TableHead>
                       <TableHead>状态</TableHead>
-                      <TableHead>事业部</TableHead>
                       <TableHead>当前策略</TableHead>
                       <TableHead>关联账号</TableHead>
                       <TableHead>更新时间</TableHead>
@@ -1240,7 +1259,6 @@ function AccountWarmupPageContent() {
                         <TableRow key={persona.id}>
                           <TableCell className="min-w-[180px]">
                             <div className="font-medium text-white">{persona.name}</div>
-                            <div className="mt-1 text-xs text-white/40">创建人 {persona.creator || "-"}</div>
                           </TableCell>
                           <TableCell className="max-w-[420px]">
                             <div className="truncate text-white/75">{persona.positioning || "-"}</div>
@@ -1251,7 +1269,6 @@ function AccountWarmupPageContent() {
                               {persona.status === "disabled" ? "停用" : "正常"}
                             </Badge>
                           </TableCell>
-                          <TableCell>{persona.business_unit || "未分组"}</TableCell>
                           <TableCell>
                             <Badge className="bg-blue-500/15 text-blue-200">全自动</Badge>
                             <div className="mt-1 text-xs text-white/40">按账号养号记录自动切换</div>
@@ -1280,7 +1297,7 @@ function AccountWarmupPageContent() {
                     })}
                     {filteredPersonas.length === 0 && (
                       <TableRow>
-                        <TableCell colSpan={8} className="py-10 text-center text-white/45">
+                        <TableCell colSpan={7} className="py-10 text-center text-white/45">
                           {personas.length === 0 ? "暂无人设，请点击右上角增加人设" : "没有匹配的人设"}
                         </TableCell>
                       </TableRow>
@@ -1321,7 +1338,7 @@ function AccountWarmupPageContent() {
             </Card>
 
             <Dialog open={personaDialogOpen} onOpenChange={setPersonaDialogOpen}>
-              <DialogContent className="max-h-[90vh] max-w-5xl overflow-y-auto">
+              <DialogContent className="max-h-[90vh] max-w-5xl overflow-y-auto" onInteractOutside={(event) => event.preventDefault()}>
                 <DialogHeader>
                   <DialogTitle>{editingPersona ? "编辑人设" : "增加人设"}</DialogTitle>
                   <DialogDescription>{editingPersona ? "修改后会覆盖当前人设配置，已关联账号会继续使用这套规则。" : "填写基础信息、文案库和抖音/小红书不同阶段规则。"}</DialogDescription>
@@ -1340,7 +1357,7 @@ function AccountWarmupPageContent() {
             </Dialog>
 
             <Dialog open={Boolean(detailPersona)} onOpenChange={(open) => !open && setDetailPersona(null)}>
-              <DialogContent className="max-h-[90vh] max-w-5xl overflow-y-auto">
+              <DialogContent className="max-h-[90vh] max-w-5xl overflow-y-auto" onInteractOutside={(event) => event.preventDefault()}>
                 <DialogHeader>
                   <DialogTitle>{detailPersona?.name || "人设详情"}</DialogTitle>
                   <DialogDescription>完整查看人设基础信息、话术库、关键词和全部平台阶段规则。</DialogDescription>
@@ -1577,7 +1594,7 @@ function AccountWarmupPageContent() {
             </Card>
 
             <Dialog open={startBindingDialogOpen} onOpenChange={setStartBindingDialogOpen}>
-              <DialogContent className="max-w-2xl">
+              <DialogContent className="max-w-2xl" onInteractOutside={(event) => event.preventDefault()}>
                 <DialogHeader>
                   <DialogTitle>选择账号</DialogTitle>
                   <DialogDescription>选择本次要执行自动辅助的账号，运行中的账号不可重复启动。</DialogDescription>
@@ -2039,7 +2056,7 @@ function PersonaFormFields({
           <Input value={form.positioning} onChange={(event) => setForm({ ...form, positioning: event.target.value })} />
         </Field>
       </div>
-      <div className="grid gap-4 md:grid-cols-4">
+      <div className="grid gap-4 md:grid-cols-2">
         <Field label="状态">
           <Select value={form.status} onValueChange={(value) => setForm({ ...form, status: value })}>
             <SelectTrigger>
@@ -2053,12 +2070,6 @@ function PersonaFormFields({
         </Field>
         <Field label="排序">
           <Input value={form.sort_order} onChange={(event) => setForm({ ...form, sort_order: event.target.value })} inputMode="numeric" />
-        </Field>
-        <Field label="事业部">
-          <Input value={form.business_unit} onChange={(event) => setForm({ ...form, business_unit: event.target.value })} />
-        </Field>
-        <Field label="创建人">
-          <Input value={form.creator} onChange={(event) => setForm({ ...form, creator: event.target.value })} />
         </Field>
       </div>
       <Field label="人设描述">
@@ -2097,8 +2108,7 @@ function PersonaDetail({ persona }: { persona: Persona }) {
   return (
     <div className="space-y-3 text-sm">
       <RuleRow label="基础信息">
-        排序 {persona.sort_order ?? 0} / 创建人 {persona.creator || "-"} / 事业部 {persona.business_unit || "-"} / 备注{" "}
-        {persona.remark || "-"}
+        排序 {persona.sort_order ?? 0} / 备注 {persona.remark || "-"}
       </RuleRow>
       <RuleRow label="人设定位">{persona.positioning || "-"}</RuleRow>
       <RuleRow label="人设描述">{persona.description || "-"}</RuleRow>

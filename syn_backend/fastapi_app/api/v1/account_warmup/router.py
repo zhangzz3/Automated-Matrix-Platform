@@ -272,12 +272,9 @@ def _deep_merge(base: Dict[str, Any], override: Optional[Dict[str, Any]]) -> Dic
 
 def _default_store() -> Dict[str, Any]:
     now = _now()
-    persona = deepcopy(DEFAULT_PERSONA)
-    persona["created_at"] = now
-    persona["updated_at"] = now
     return {
         "version": 1,
-        "personas": [persona],
+        "personas": [],
         "bindings": [],
         "records": [],
         "updated_at": now,
@@ -301,11 +298,6 @@ def _load_store() -> Dict[str, Any]:
         store.setdefault("personas", [])
         store.setdefault("bindings", [])
         store.setdefault("records", [])
-        if not store["personas"]:
-            seeded = _default_store()
-            store["personas"] = seeded["personas"]
-            store["updated_at"] = _now()
-            _save_store(store)
         return store
 
 

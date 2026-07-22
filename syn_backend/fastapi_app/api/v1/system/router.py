@@ -924,14 +924,27 @@ async def run_self_check():
         except Exception as e:
             issues.append(f"数据库连接失败: {str(e)}")
 
-        # 检查 Playwright Worker
+        # 检查 Playwright Worker。服务刚重启时 Worker 可能还在启动，
+        # 这里短轮询几次，避免把启动中的状态误报成不可用。
         try:
             import httpx
-            resp = httpx.get("http://127.0.0.1:7001/health", timeout=3.0)
-            if resp.status_code != 200:
-                issues.append("Playwright Worker 不可用")
+            worker_ok = False
+            last_worker_error = ""
+            for attempt in range(4):
+                try:
+                    resp = httpx.get("http://127.0.0.1:7001/health", timeout=3.0, trust_env=False)
+                    if resp.status_code == 200:
+                        worker_ok = True
+                        break
+                    last_worker_error = f"HTTP {resp.status_code}"
+                except Exception as worker_error:
+                    last_worker_error = str(worker_error)
+                if attempt < 3:
+                    await asyncio.sleep(1.5)
+            if not worker_ok:
+                issues.append(f"浏览器自动化服务不可用: {last_worker_error or '未响应'}")
         except Exception:
-            issues.append("Playwright Worker 未运行")
+            issues.append("浏览器自动化服务未运行")
 
         # 检查必要目录
         from fastapi_app.core.config import settings

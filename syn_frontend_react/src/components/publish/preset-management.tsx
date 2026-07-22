@@ -21,6 +21,7 @@ import { Textarea } from "@/components/ui/textarea"
 import { Badge } from "@/components/ui/badge"
 import { useToast } from "@/components/ui/use-toast"
 import { fetcher } from "@/lib/api"
+import { useAppConfirm } from "@/components/app-confirm-provider"
 
 interface PresetManagementProps {
     onSelect?: (preset: any) => void
@@ -28,6 +29,7 @@ interface PresetManagementProps {
 
 export function PresetManagement({ onSelect }: PresetManagementProps) {
     const { toast } = useToast()
+    const confirm = useAppConfirm()
     const queryClient = useQueryClient()
     const [createDialogOpen, setCreateDialogOpen] = useState(false)
     const [formData, setFormData] = useState({
@@ -277,8 +279,8 @@ export function PresetManagement({ onSelect }: PresetManagementProps) {
                                             variant="ghost"
                                             size="sm"
                                             className="rounded-xl text-red-400 hover:text-red-300 hover:bg-red-500/10"
-                                            onClick={() => {
-                                                if (confirm("确定要删除这个预设吗？")) {
+                                            onClick={async () => {
+                                                if (await confirm({ title: "确认删除预设", description: "确定要删除这个预设吗？", confirmText: "删除", destructive: true })) {
                                                     deleteMutation.mutate(preset.id)
                                                 }
                                             }}

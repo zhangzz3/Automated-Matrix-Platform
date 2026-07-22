@@ -143,14 +143,18 @@ function installAuthFetchInterceptor() {
         cache: "no-store",
       })
       const payload = (await response.json().catch(() => null)) as AuthResponse | null
-      if (!response.ok || payload?.code !== 0 || !payload.data?.token) {
+      if (response.status >= 500) {
+        console.warn("[Auth] 登录校验服务暂时不可用，保留当前本地登录态", payload)
+        return { valid: true }
+      }
+      if (response.status === 401 || response.status === 403 || payload?.code !== 0 || !payload.data?.token) {
         return { valid: false, reason: getResponseMessage(payload, "登录已失效，请重新登录") }
       }
       saveStoredAuth({ ...storedAuth, ...payload.data, account: payload.data.account || storedAuth.account })
       return { valid: true }
     } catch (error) {
-      const message = error instanceof Error ? error.message : "登录状态校验失败"
-      return { valid: false, reason: `登录状态校验失败：${message}` }
+      console.warn("[Auth] 登录状态校验请求失败，保留当前本地登录态", error)
+      return { valid: true }
     }
   }
 

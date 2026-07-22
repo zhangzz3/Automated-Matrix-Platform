@@ -44,7 +44,7 @@ if (-not $sourceDirectory) {
     throw "redis-server.exe was not found. Install Redis or set SYNAPSE_REDIS_PATH."
 }
 
-$requiredFiles = @("redis-server.exe", "redis.windows.conf")
+$requiredFiles = @("redis-server.exe")
 $optionalFiles = @("redis-cli.exe", "EventLog.dll")
 
 foreach ($name in $requiredFiles) {
@@ -54,6 +54,16 @@ foreach ($name in $requiredFiles) {
     }
     Copy-Item -LiteralPath $source -Destination $destination -Force
 }
+
+$redisConfig = Join-Path $sourceDirectory "redis.windows.conf"
+if (-not (Test-Path -LiteralPath $redisConfig)) {
+    $redisConfig = Join-Path $sourceDirectory "redis.conf"
+}
+if (-not (Test-Path -LiteralPath $redisConfig)) {
+    throw "Required Redis runtime config not found: $sourceDirectory\redis.windows.conf or $sourceDirectory\redis.conf"
+}
+Copy-Item -LiteralPath $redisConfig -Destination (Join-Path $destination "redis.windows.conf") -Force
+
 foreach ($name in $optionalFiles) {
     $source = Join-Path $sourceDirectory $name
     if (Test-Path -LiteralPath $source) {

@@ -1,7 +1,6 @@
 "use client"
 
 import { Suspense, startTransition, useCallback, useEffect, useMemo, useRef, useState } from "react"
-import NextImage from "next/image"
 import { useSearchParams } from "next/navigation"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { ExternalLink, Loader2, Plus, QrCode, RefreshCcw } from "lucide-react"
@@ -343,7 +342,7 @@ function AccountPageContent() {
       const sessionId = qrData.qr_id
       stopPolling()
       activeSessionRef.current = sessionId
-      pollIntervalRef.current = setInterval(async () => {
+      const pollLoginStatus = async () => {
         try {
           if (activeSessionRef.current !== sessionId) return
           const statusRes = await fetch(`/api/v1/auth/qrcode/poll?session_id=${sessionId}`)
@@ -385,7 +384,7 @@ function AccountPageContent() {
           } else if (statusData.status === 'scanned') {
             toast({
               title: "Scanned",
-              description: "Confirm login on your phone.",
+              description: "请在手机端确认登录。",
             })
           } else if (statusData.status === 'waiting' && statusData.message?.includes("小红书主站")) {
             setLoginMessage(statusData.message)
@@ -409,7 +408,10 @@ function AccountPageContent() {
         } catch (error) {
           console.error('Poll error:', error)
         }
-      }, 2000) // Poll every 2 seconds.
+      }
+
+      void pollLoginStatus()
+      pollIntervalRef.current = setInterval(pollLoginStatus, 2000) // Poll every 2 seconds.
 
       // 5 minute timeout
       pollTimeoutRef.current = setTimeout(() => {
@@ -822,15 +824,22 @@ function AccountPageContent() {
                             <Progress value={33} className="w-full h-1 mt-2" />
                           </div>
                         )}
-                        {bindingStatus === "code" && qrImage && (
+                        {bindingStatus === "code" && (
                           <div className="flex flex-col items-center gap-3">
-                            <NextImage
-                              src={qrImage}
-                              alt="登录二维码"
-                              width={200}
-                              height={200}
-                              className="h-40 w-40 rounded-2xl border border-white/10 bg-black p-3"
-                            />
+                            {qrImage ? (
+                              <img
+                                src={qrImage}
+                                alt="登录二维码"
+                                className="h-40 w-40 rounded-2xl border border-white/10 bg-black p-3 object-contain"
+                                onError={() => {
+                                  setLoginMessage(`${platformLabelMap[formState.platform]} 登录浏览器已打开，请在弹出的浏览器窗口完成扫码确认`)
+                                }}
+                              />
+                            ) : (
+                              <div className="flex h-40 w-40 items-center justify-center rounded-2xl border border-white/10 bg-black p-3 text-center text-xs text-white/60">
+                                登录浏览器已打开，请在弹出的窗口完成扫码确认
+                              </div>
+                            )}
                             <p className="text-xs text-white/60">请使用 {platformLabelMap[formState.platform]} App 扫码</p>
                             {loginMessage && (
                               <p className="max-w-xs text-center text-xs text-amber-200">{loginMessage}</p>

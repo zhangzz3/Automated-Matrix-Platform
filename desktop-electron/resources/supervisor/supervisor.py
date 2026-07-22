@@ -665,6 +665,10 @@ class Supervisor:
 
     def get_service_env(self, name: str, base_env: Optional[Dict[str, str]] = None) -> Dict[str, str]:
         env = dict(base_env or self.build_env())
+        if name == "backend":
+            env["PORT"] = str(self.service_ports["backend"])
+        elif name in {"playwright-worker", "celery-worker"}:
+            env.pop("PORT", None)
         return env
 
     def _http_ok(self, url: str, timeout: float = 2.0) -> bool:

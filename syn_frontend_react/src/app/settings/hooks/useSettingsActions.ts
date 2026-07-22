@@ -105,6 +105,32 @@ const DEFAULT_PLATFORM_BROWSER_PREFERENCES: Record<PlatformBrowserKey, PlatformB
 
 const isElectron = typeof window !== "undefined" && Boolean((window as any).electronAPI)
 
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
+
+const normalizeSystemError = (error: unknown, fallback = "操作失败") => {
+  const raw = error instanceof Error ? error.message : String(error || "")
+  const message = raw.trim()
+
+  if (!message) return fallback
+  if (/Cannot connect to host 127\.0\.0\.1:7002|ECONNREFUSED.*7002|Supervisor.*timeout|无法连接到 Supervisor/i.test(message)) {
+    return "服务管理器暂时不可用，请先重启所有服务，或稍后再试。"
+  }
+  if (/Playwright Worker.*不可用|Playwright Worker.*未运行|127\.0\.0\.1:7001|playwright worker/i.test(message)) {
+    return "浏览器自动化服务暂时不可用，请等待服务启动完成后再试。"
+  }
+  if (/fetch failed|Failed to fetch|NetworkError/i.test(message)) {
+    return "本地服务连接失败，请确认后端服务已启动。"
+  }
+  if (/Timed out waiting for supervisor services/i.test(message)) {
+    return "服务重启超时，请稍后刷新状态或重新打开软件。"
+  }
+  if (/Supervisor request failed/i.test(message)) {
+    return "服务管理器请求失败，请稍后重试。"
+  }
+
+  return message
+}
+
 export function useSettingsActions() {
   const { toast } = useToast()
   const apiBase = API_ENDPOINTS.base || "http://localhost:7000"
@@ -287,12 +313,13 @@ export function useSettingsActions() {
         description: successMessage,
       })
     } catch (error: any) {
+      const description = normalizeSystemError(error, "\u8bf7\u6c42\u5931\u8d25")
       toast({
         title: "\u64cd\u4f5c\u5931\u8d25",
-        description: error.message || "\u8bf7\u6c42\u5931\u8d25",
+        description,
         variant: "destructive",
       })
-      throw error
+      throw new Error(description)
     } finally {
       setLoadingState(key, false)
     }
@@ -340,7 +367,7 @@ export function useSettingsActions() {
       if (!silent) {
         toast({
           title: "\u5237\u65b0\u5931\u8d25",
-          description: error.message || "\u65e0\u6cd5\u52a0\u8f7d\u8fd0\u884c\u65f6\u72b6\u6001",
+          description: normalizeSystemError(error, "\u65e0\u6cd5\u52a0\u8f7d\u8fd0\u884c\u65f6\u72b6\u6001"),
           variant: "destructive",
         })
       }
@@ -365,11 +392,15 @@ export function useSettingsActions() {
         const response = await fetch(`${apiBase}/api/v1/system/supervisor/restart`, {
           method: "POST",
         })
+        const data = await response.json().catch(() => ({}))
         if (!response.ok) {
-          const data = await response.json()
-          throw new Error(data.detail || "服务重启失败")
+          throw new Error(data.detail || data.message || "服务重启失败")
+        }
+        if (data?.status === "unavailable" || data?.status === "error") {
+          throw new Error(data.message || data.detail || "服务重启失败")
         }
       }
+      await sleep(1500)
       await refreshStatus({ silent: true })
     }, "所有服务已重启")
   }
@@ -385,11 +416,15 @@ export function useSettingsActions() {
         const response = await fetch(`${apiBase}/api/v1/system/supervisor/restart/backend`, {
           method: "POST",
         })
+        const data = await response.json().catch(() => ({}))
         if (!response.ok) {
-          const data = await response.json()
-          throw new Error(data.detail || "后端重启失败")
+          throw new Error(data.detail || data.message || "后端重启失败")
+        }
+        if (data?.status === "unavailable" || data?.status === "error") {
+          throw new Error(data.message || data.detail || "后端重启失败")
         }
       }
+      await sleep(1500)
       await refreshStatus({ silent: true })
     }, "后端已重启")
   }
@@ -739,14 +774,27 @@ export function useSettingsActions() {
 
   const runSelfCheck = async () => {
     await handleAction("runSelfCheck", async () => {
-      const response = await fetch(`${apiBase}/api/v1/system/self-check`, { method: "POST" })
-      if (!response.ok) {
-        const data = await response.json()
-        throw new Error(data.detail || "自检失败")
+      let lastData: any = null
+      for (let attempt = 0; attempt < 4; attempt += 1) {
+        const response = await fetch(`${apiBase}/api/v1/system/self-check`, { method: "POST" })
+        const data = await response.json().catch(() => ({}))
+        if (!response.ok) {
+          throw new Error(data.detail || data.message || "自检失败")
+        }
+        lastData = data
+        const issues = Array.isArray(data.issues) ? data.issues : []
+        const onlyWorkerStarting =
+          data.status === "warning" &&
+          issues.length > 0 &&
+          issues.every((issue: string) => /Playwright Worker|浏览器自动化服务/.test(issue))
+
+        if (!onlyWorkerStarting || attempt === 3) {
+          break
+        }
+        await sleep(1500)
       }
-      const data = await response.json()
-      if (data.status === "warning" && data.issues?.length) {
-        throw new Error(`发现问题:\n${data.issues.join("\n")}`)
+      if (lastData?.status === "warning" && lastData.issues?.length) {
+        throw new Error(`发现问题:\n${lastData.issues.join("\n")}`)
       }
     }, "自检已完成")
   }

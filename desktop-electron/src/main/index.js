@@ -6,6 +6,8 @@ const net = require('net');
 const log = require('electron-log');
 const fs = require('fs');
 
+app.setName('数智自动化平台');
+
 // 閰嶇疆鏃ュ織
 log.transports.file.level = 'info';
 log.transports.console.level = 'debug';
@@ -1222,22 +1224,22 @@ class SynapseApp {
 
     this.tray.setContextMenu(Menu.buildFromTemplate([
       {
-        label: 'Open main window',
+        label: '打开主窗口',
         click: () => this.showMainWindow()
       },
       {
-        label: 'Open settings',
+        label: '打开系统设置',
         click: () => this.createSettingsWindow()
       },
       {
-        label: 'Restart application and all processes',
+        label: '重启应用和全部服务',
         click: () => {
           void this.restartApplication();
         }
       },
       { type: 'separator' },
       {
-        label: 'Quit and stop all processes',
+        label: '退出并停止全部服务',
         click: () => {
           void this.quitApplication();
         }
@@ -1291,6 +1293,78 @@ class SynapseApp {
       });
       req.end();
     });
+  }
+
+  isSupervisorUnavailableError(error) {
+    const message = String(error?.message || error || '');
+    const code = String(error?.code || '');
+    return (
+      code === 'ECONNREFUSED' ||
+      code === 'ECONNRESET' ||
+      message.includes('ECONNREFUSED') ||
+      message.includes('Cannot connect') ||
+      message.includes('connect ECONNREFUSED') ||
+      message.includes('Supervisor request timeout') ||
+      message.includes('127.0.0.1:7002')
+    );
+  }
+
+  toUserFacingSystemError(error, fallback = '操作失败') {
+    const message = String(error?.message || error || '').trim();
+    if (!message) {
+      return fallback;
+    }
+    if (this.isSupervisorUnavailableError(error)) {
+      return '服务管理器暂时不可用，系统已尝试恢复。请稍后刷新状态，或重新打开软件后再试。';
+    }
+    if (/Timed out waiting for supervisor services/i.test(message)) {
+      return '服务重启超时，请稍后刷新状态或重新打开软件。';
+    }
+    if (/Playwright Worker|127\.0\.0\.1:7001/i.test(message)) {
+      return '浏览器自动化服务暂时不可用，请等待服务启动完成后再试。';
+    }
+    return message;
+  }
+
+  async waitForSupervisorApi(timeoutMs = 20000, pollIntervalMs = 500) {
+    const deadline = Date.now() + timeoutMs;
+    let lastError = null;
+
+    while (Date.now() < deadline) {
+      try {
+        await this.requestSupervisor('/api/health', 'GET', 3000);
+        return true;
+      } catch (error) {
+        lastError = error;
+        await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
+      }
+    }
+
+    throw lastError || new Error('Supervisor API 启动超时');
+  }
+
+  async recoverSupervisorApi(timeoutMs = 20000) {
+    try {
+      await this.waitForSupervisorApi(3000, 300);
+      return true;
+    } catch (error) {
+      log.warn('Supervisor API is unavailable; restarting supervisor process...', error);
+    }
+
+    if (this.supervisorProcess && !this.supervisorProcess.killed) {
+      try {
+        this.supervisorProcess.kill();
+      } catch (error) {
+        log.warn('Failed to terminate stale supervisor process before recovery:', error);
+      }
+      this.supervisorProcess = null;
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+    }
+
+    this.cleanupStaleSupervisorOnPort(7002);
+    this.startSupervisor({ cleanupStale: false });
+    await this.waitForSupervisorApi(timeoutMs, 500);
+    return true;
   }
 
   syncManagedServicePortsFromStatus(statusPayload) {
@@ -2840,20 +2914,38 @@ class SynapseApp {
     ipcMain.handle('system:restart-backend', async () => {
       log.info('Restarting backend service...');
       try {
-        if (this.supervisorProcess && !this.supervisorProcess.killed) {
-          await this.requestSupervisor('/api/restart/backend', 'POST', 30000);
-        } else {
-          if (this.backendProcess) {
-            this.backendProcess.kill();
-            this.backendProcess = null;
+        if (this.useExternalStack()) {
+          if (!this.backendPort) {
+            await this.prepareManagedServicePorts();
           }
+          const backendPort = this.getBackendPort();
+          for (const pid of this.listListeningPidsByPort(backendPort)) {
+            const details = this.getProcessDetails(pid);
+            const commandLine = String(details?.commandLine || '').toLowerCase();
+            const executablePath = String(details?.executablePath || '').toLowerCase();
+            const looksLikeBackend = (
+              commandLine.includes('fastapi_app/run.py') ||
+              commandLine.includes('fastapi_app\\run.py') ||
+              commandLine.includes('fastapi_app.main:app') ||
+              executablePath.includes('backend.exe')
+            );
+            if (looksLikeBackend) {
+              this.terminateProcessByPid(pid);
+            }
+          }
+          this.backendProcess = null;
+          await new Promise((resolve) => setTimeout(resolve, 1000));
           await this.startBackend(this.buildServiceEnv());
+        } else {
+          await this.recoverSupervisorApi(20000);
+          await this.requestSupervisor('/api/restart/backend', 'POST', 30000);
+          await this.waitForSupervisorServices(90000, 750);
         }
         log.info('Backend service restarted successfully');
         return { success: true };
       } catch (error) {
         log.error('Failed to restart backend service:', error);
-        return { success: false, error: error.message };
+        return { success: false, error: this.toUserFacingSystemError(error, '后端重启失败') };
       }
     });
 
@@ -2866,7 +2958,7 @@ class SynapseApp {
         return { success: true };
       } catch (error) {
         log.error('Failed to restart all services:', error);
-        return { success: false, error: error.message };
+        return { success: false, error: this.toUserFacingSystemError(error, '所有服务重启失败') };
       }
     });
 
@@ -2879,7 +2971,7 @@ class SynapseApp {
         return { success: true };
       } catch (error) {
         log.error('Failed to stop services:', error);
-        return { success: false, error: error.message };
+        return { success: false, error: this.toUserFacingSystemError(error, '停止服务失败') };
       }
     });
 

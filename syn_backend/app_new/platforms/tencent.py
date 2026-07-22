@@ -5,6 +5,7 @@ Playwright扫码实现
 复制自: syn_backend/fastapi_app/api/v1/auth/services.py::TencentLoginService
 """
 import asyncio
+import base64
 import uuid
 from typing import Dict, Any
 
@@ -24,6 +25,108 @@ class TencentAdapter(PlatformAdapter):
         self.platform_name = "tencent"  # channels
         self.headless = config.get("headless", True) if config else True
         self.account_id = config.get("account_id") if config else None
+
+    async def _element_to_data_url(self, element) -> str:
+        png = await element.screenshot(type="png")
+        return f"data:image/png;base64,{base64.b64encode(png).decode('utf-8')}"
+
+    async def _is_qr_candidate(self, candidate) -> bool:
+        try:
+            box = await candidate.bounding_box()
+            if not box:
+                return False
+
+            width = float(box.get("width") or 0)
+            height = float(box.get("height") or 0)
+            if width < 140 or height < 140:
+                return False
+
+            ratio = width / height if height else 0
+            if ratio < 0.65 or ratio > 1.45:
+                return False
+
+            attrs = []
+            for name in ("src", "class", "alt", "aria-label"):
+                try:
+                    value = await candidate.get_attribute(name)
+                    if value:
+                        attrs.append(value.lower())
+                except Exception:
+                    continue
+
+            text = " ".join(attrs)
+            if "logo" in text or "avatar" in text:
+                return False
+
+            return True
+        except Exception:
+            return False
+
+    async def _find_qr_element(self, page: Page):
+        selectors = (
+            "img.qrcode",
+            "img[class*='qrcode']",
+            "img[src*='qrcode']",
+            "img[src*='qr']",
+            "img[alt*='二维码']",
+            "canvas",
+            "[class*='qrcode'] canvas",
+            "[class*='qr'] canvas",
+        )
+        frames = [page.main_frame] + [frame for frame in page.frames if frame is not page.main_frame]
+
+        for frame in frames:
+            for selector in selectors:
+                try:
+                    locator = frame.locator(selector).first
+                    if await locator.count() == 0:
+                        continue
+                    try:
+                        await locator.wait_for(state="visible", timeout=500)
+                    except Exception:
+                        pass
+                    if await self._is_qr_candidate(locator):
+                        return locator
+                except Exception:
+                    continue
+
+        for frame in frames:
+            for selector in ("img", "canvas"):
+                try:
+                    candidates = frame.locator(selector)
+                    count = await candidates.count()
+                except Exception:
+                    continue
+
+                for index in range(count):
+                    candidate = candidates.nth(index)
+                    if await self._is_qr_candidate(candidate):
+                        return candidate
+
+        return None
+
+    async def _fallback_login_screenshot(self, page: Page) -> str:
+        frames = [page.main_frame] + [frame for frame in page.frames if frame is not page.main_frame]
+        for frame in frames:
+            try:
+                if "login-for-iframe" not in (frame.url or ""):
+                    continue
+                body = frame.locator("body").first
+                if await body.count() > 0:
+                    return await self._element_to_data_url(body)
+            except Exception:
+                continue
+
+        for selector in ("[class*='login']", "[class*='qr']", "body"):
+            try:
+                locator = page.locator(selector).first
+                if await locator.count() > 0:
+                    return await self._element_to_data_url(locator)
+            except Exception:
+                continue
+
+        png = await page.screenshot(type="png", full_page=False)
+        return f"data:image/png;base64,{base64.b64encode(png).decode('utf-8')}"
 
     async def get_qrcode(self) -> QRCodeData:
         """
@@ -58,48 +161,26 @@ class TencentAdapter(PlatformAdapter):
             # 访问视频号平台
             login_url = "https://channels.weixin.qq.com/login.html"
             await page.goto(login_url, timeout=60000, wait_until="domcontentloaded")
+            try:
+                await page.wait_for_load_state("networkidle", timeout=5000)
+            except Exception:
+                pass
             await asyncio.sleep(2)
 
-            # 二维码在iframe中
-            img = None
-            for frame in page.frames:
-                try:
-                    if "login-for-iframe" in (frame.url or ""):
-                        qr = frame.locator("img.qrcode").first
-                        await qr.wait_for(state="visible", timeout=10000)
-                        img = qr
-                        break
-                except Exception:
-                    continue
-
+            img = await self._find_qr_element(page)
             if img is None:
-                for frame in page.frames:
-                    candidates = frame.locator("img")
-                    count = await candidates.count()
-                    for index in range(count):
-                        candidate = candidates.nth(index)
-                        try:
-                            box = await candidate.bounding_box()
-                            src = await candidate.get_attribute("src")
-                            cls = await candidate.get_attribute("class")
-                            if not box or not src:
-                                continue
-                            is_large_square = box["width"] >= 180 and box["height"] >= 180
-                            is_logo = "logo" in (cls or "").lower() or "logo.png" in src
-                            if is_large_square and not is_logo:
-                                img = candidate
-                                break
-                        except Exception:
-                            continue
-                    if img is not None:
-                        break
-
-            if img is None:
-                raise RuntimeError("No WeChat Channels QR code image found")
+                qr_image = await self._fallback_login_screenshot(page)
+                logger.warning(f"[Tencent] QR element not matched, returning visible-browser login session with screenshot fallback: session={session_id[:8]}")
+                return QRCodeData(
+                    session_id=session_id,
+                    qr_url=login_url,
+                    qr_image=qr_image,
+                    expires_in=300
+                )
 
             src = await img.get_attribute("src")
 
-            if src and "logo.png" not in src:
+            if src and src.startswith(("data:image", "http://", "https://")) and "logo.png" not in src.lower():
                 logger.info(f"[Tencent] QR code extracted: session={session_id[:8]}")
                 return QRCodeData(
                     session_id=session_id,
@@ -108,16 +189,12 @@ class TencentAdapter(PlatformAdapter):
                     expires_in=300
                 )
 
-            # 降级: 截图
-            png = await img.screenshot(type="png")
-            import base64
-            b64 = base64.b64encode(png).decode("utf-8")
-
-            logger.warning(f"[Tencent] QR not found, using screenshot: session={session_id[:8]}")
+            qr_image = await self._element_to_data_url(img)
+            logger.info(f"[Tencent] QR code captured from element screenshot: session={session_id[:8]}")
             return QRCodeData(
                 session_id=session_id,
                 qr_url=login_url,
-                qr_image=f"data:image/png;base64,{b64}",
+                qr_image=qr_image,
                 expires_in=300
             )
 
@@ -143,13 +220,19 @@ class TencentAdapter(PlatformAdapter):
 
         try:
             cookies_list = await context.cookies()
+            page_url = (page.url or "").lower()
+            is_platform_page = (
+                "channels.weixin.qq.com/platform" in page_url
+                and "login" not in page_url
+            )
 
             # 检查关键Cookie
-            if any(c["name"] in ["session_key", "ticket", "ticket_id", "wxuin", "uin", "finder_username"] for c in cookies_list):
+            if is_platform_page or any(c["name"] in ["session_key", "ticket", "ticket_id", "wxuin", "uin", "finder_username"] for c in cookies_list):
                 # ⚠️ 关键修复：登录成功后主动导航到 /platform 页面，确保能看到 finder-uid-copy 元素
-                logger.info(f"[Tencent] Login detected, navigating to platform page")
+                logger.info(f"[Tencent] Login detected, current_url={page.url}")
                 try:
-                    await page.goto("https://channels.weixin.qq.com/platform", timeout=10000, wait_until="domcontentloaded")
+                    if not is_platform_page:
+                        await page.goto("https://channels.weixin.qq.com/platform", timeout=10000, wait_until="domcontentloaded")
                     await asyncio.sleep(2)  # 等待页面加载
                 except Exception as e:
                     logger.warning(f"[Tencent] Navigate to platform failed: {e}")

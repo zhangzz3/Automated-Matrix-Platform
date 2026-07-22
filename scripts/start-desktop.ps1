@@ -28,18 +28,14 @@ function Stop-SynapseRuntimeProcesses {
   $targets = Get-CimInstance Win32_Process | Where-Object {
     $cmd = ([string]$_.CommandLine).ToLowerInvariant()
     $exe = ([string]$_.ExecutablePath).ToLowerInvariant()
-    if (-not ($cmd.Contains($rootLower) -or $exe.Contains($rootLower))) {
-      $false
-    } else {
-      $matched = $false
-      foreach ($keyword in $keywords) {
-        if ($cmd.Contains($keyword.ToLowerInvariant())) {
-          $matched = $true
-          break
-        }
+    $matched = $false
+    foreach ($keyword in $keywords) {
+      if ($cmd.Contains($keyword.ToLowerInvariant())) {
+        $matched = $true
+        break
       }
-      $matched
     }
+    $matched -and ($cmd.Contains($rootLower) -or $exe.Contains($rootLower) -or $cmd.Contains("fastapi_app.main:app") -or $cmd.Contains("fastapi_app.tasks.celery_app") -or $cmd.Contains("playwright_worker"))
   } | Select-Object -ExpandProperty ProcessId -Unique
 
   foreach ($targetPid in $targets) {
@@ -57,6 +53,21 @@ function Stop-SynapsePortOwner([int]$Port) {
     if ($ownerPid -and $ownerPid -ne $PID) {
       Write-Host "[INFO] Stopping stale Synapse port $Port owner PID $ownerPid..."
       Stop-Process -Id $ownerPid -Force -ErrorAction SilentlyContinue
+    }
+  }
+}
+
+function Stop-SynapseElectron {
+  $desktopLower = $desktop.ToLowerInvariant()
+  $targets = Get-CimInstance Win32_Process | Where-Object {
+    $_.Name -eq "electron.exe" -and
+    ([string]$_.CommandLine).ToLowerInvariant().Contains($desktopLower)
+  } | Select-Object -ExpandProperty ProcessId -Unique
+
+  foreach ($targetPid in $targets) {
+    if ($targetPid -and $targetPid -ne $PID) {
+      Write-Host "[INFO] Stopping stale Synapse Electron PID $targetPid..."
+      Stop-Process -Id $targetPid -Force -ErrorAction SilentlyContinue
     }
   }
 }
@@ -129,6 +140,8 @@ $env:NEXT_PUBLIC_API_BASE_URL = "http://127.0.0.1:7000"
 $env:PYTHONPATH = "$backend;$env:PYTHONPATH"
 
 Stop-SynapseRuntimeProcesses
+Stop-SynapseElectron
+Stop-SynapsePortOwner 3000
 Stop-SynapsePortOwner 7000
 Stop-SynapsePortOwner 7001
 Start-Sleep -Seconds 1
@@ -148,7 +161,6 @@ Ensure-PlaywrightWorker
 
 $celeryRunning = Get-CimInstance Win32_Process | Where-Object {
   $_.Name -eq "python.exe" -and
-  $_.CommandLine -like "*D:\SynapseAutomation*" -and
   $_.CommandLine -like "*celery*"
 }
 if (-not $celeryRunning) {
@@ -173,12 +185,4 @@ $env:SYNAPSE_START_FRONTEND = "0"
 $env:NEXT_PUBLIC_SYN_BACKEND_URL = "http://127.0.0.1:7000"
 $env:NEXT_PUBLIC_BACKEND_URL = "http://127.0.0.1:7000"
 
-$electronRunning = Get-CimInstance Win32_Process | Where-Object {
-  $_.Name -eq "electron.exe" -and $_.CommandLine -like "*desktop-electron*"
-}
-
-if ($electronRunning) {
-  Start-Process -FilePath (Join-Path $desktop "node_modules\electron\dist\electron.exe") -ArgumentList "." -WorkingDirectory $desktop
-} else {
-  Start-Process -FilePath "npm.cmd" -ArgumentList @("run", "start") -WorkingDirectory $desktop -WindowStyle Hidden -RedirectStandardOutput (Join-Path $logs "desktop-electron.out.log") -RedirectStandardError (Join-Path $logs "desktop-electron.err.log")
-}
+Start-Process -FilePath "npm.cmd" -ArgumentList @("run", "start") -WorkingDirectory $desktop -WindowStyle Hidden -RedirectStandardOutput (Join-Path $logs "desktop-electron.out.log") -RedirectStandardError (Join-Path $logs "desktop-electron.err.log")

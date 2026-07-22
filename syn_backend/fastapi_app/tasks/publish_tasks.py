@@ -259,6 +259,15 @@ def publish_single_task(self, task_data: Dict[str, Any]) -> Dict[str, Any]:
             asyncio.set_event_loop(loop)
             try:
                 result = loop.run_until_complete(service.handle_single_publish(task_data))
+                if isinstance(result, dict) and (result.get("success") or result.get("video_id")):
+                    task_state_manager.update_task_state(
+                        task_id=task_id,
+                        status="success",
+                        result=result,
+                        completed_at=now_beijing_naive(),
+                        error_message=None,
+                    )
+                    _update_publish_task_result(task_id, result, task_data)
                 try:
                     loop.run_until_complete(
                         asyncio.wait_for(_sync_tiktok_page_after_publish(task_data, result), timeout=90)
@@ -275,6 +284,14 @@ def publish_single_task(self, task_data: Dict[str, Any]) -> Dict[str, Any]:
                 _update_material_status(task_data)
             _update_publish_task_result(task_id, result, task_data)
             _sync_publish_result_to_analytics(task_data, result)
+            if isinstance(result, dict) and (result.get("success") or result.get("video_id")):
+                task_state_manager.update_task_state(
+                    task_id=task_id,
+                    status="success",
+                    result=result,
+                    completed_at=now_beijing_naive(),
+                    error_message=None,
+                )
 
             logger.info(f"[Celery] Task {task_id} completed successfully")
             return result

@@ -185,7 +185,7 @@ export function SidebarNew({
         transition={{ duration: 0.4, ease: [0.22, 1, 0.36, 1] }}
         className={cn("relative flex h-screen flex-col border-r border-white/10 bg-black text-white", className)}
       >
-        <div className="flex h-16 items-center justify-between border-b border-white/10 px-6">
+        <div className="flex h-16 items-center justify-between gap-3 border-b border-white/10 px-4">
           <AnimatePresence mode="wait">
             {!collapsed ? (
               <motion.div
@@ -194,10 +194,10 @@ export function SidebarNew({
                 animate={{ opacity: 1, x: 0 }}
                 exit={{ opacity: 0, x: -20 }}
                 transition={{ duration: 0.3 }}
-                className="flex items-center gap-3"
+                className="flex min-w-0 items-center gap-3"
               >
                 <img src="/app-logo.svg" alt="数智自动化平台" className="h-10 w-10 rounded-2xl object-cover" />
-                <span className="whitespace-nowrap text-base font-semibold tracking-tight">数智自动化平台</span>
+                <span className="min-w-0 truncate whitespace-nowrap text-base font-semibold tracking-tight">数智自动化平台</span>
               </motion.div>
             ) : (
               <motion.div
@@ -211,6 +211,17 @@ export function SidebarNew({
               </motion.div>
             )}
           </AnimatePresence>
+          {canOpenDesktopSettings && !collapsed && (
+            <button
+              type="button"
+              title="系统设置"
+              aria-label="系统设置"
+              onClick={openDesktopSettings}
+              className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-white/10 bg-[#0c0c0eef] text-white/70 shadow-[0_12px_26px_rgba(0,0,0,0.32)] transition hover:-translate-y-0.5 hover:border-cyan-300/30 hover:text-cyan-200"
+            >
+              <SlidersHorizontal className="h-[17px] w-[17px]" />
+            </button>
+          )}
         </div>
 
         <ScrollArea className="scrollbar-none flex-1 px-3 py-4">
@@ -379,17 +390,6 @@ export function SidebarNew({
         )}
       </motion.aside>
 
-      {canOpenDesktopSettings && (
-        <button
-          type="button"
-          title="系统设置"
-          aria-label="系统设置"
-          onClick={openDesktopSettings}
-          className="fixed bottom-[14px] left-[14px] z-[100] flex h-11 w-11 items-center justify-center rounded-[14px] border border-white/10 bg-[#0c0c0eef] text-white/70 shadow-[0_14px_32px_rgba(0,0,0,0.38)] transition hover:-translate-y-0.5 hover:border-cyan-300/30 hover:text-cyan-200"
-        >
-          <SlidersHorizontal className="h-[18px] w-[18px]" />
-        </button>
-      )}
     </div>
   )
 }

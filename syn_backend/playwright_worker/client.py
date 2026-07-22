@@ -12,7 +12,9 @@ class PlaywrightWorkerClient:
 
     def __init__(self, worker_url: str = "http://127.0.0.1:7001"):
         self.worker_url = worker_url.rstrip("/")
-        self.client = httpx.AsyncClient(timeout=30.0)
+        # Worker 是本机服务，必须直连 127.0.0.1。httpx 默认会读取系统代理环境，
+        # 在开启代理/VPN 时可能把本机请求转到代理并返回 502。
+        self.client = httpx.AsyncClient(timeout=30.0, trust_env=False)
 
     async def generate_qrcode(
         self,
@@ -41,7 +43,7 @@ class PlaywrightWorkerClient:
 
             logger.info(f"[WorkerClient] Requesting QR: {platform} {account_id}")
 
-            response = await self.client.post(url, params=params)
+            response = await self.client.post(url, params=params, timeout=90.0)
             try:
                 data = response.json()
             except Exception:
@@ -161,7 +163,14 @@ class PlaywrightWorkerClient:
             "expires_in": expires_in,
             "url": url,
         }
-        response = await self.client.post(endpoint_url, json=payload, timeout=30.0)
+        request_timeout = max((timeout_ms / 1000) + 15, 45)
+        response = await self.client.post(endpoint_url, json=payload, timeout=request_timeout)
+        if response.status_code >= 500:
+            logger.warning(
+                f"[WorkerClient] open creator center got {response.status_code}, retrying once: "
+                f"platform={platform} account={account_id}"
+            )
+            response = await self.client.post(endpoint_url, json=payload, timeout=request_timeout)
         try:
             data = response.json()
         except Exception:
