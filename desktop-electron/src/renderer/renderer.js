@@ -63,11 +63,6 @@ class TabManager {
             this.addTab('https://www.google.com', 'browser');
         };
 
-        // 设置按钮点击 - 打开/关闭设置面板
-        document.getElementById('settings-btn')?.addEventListener('click', () => {
-            toggleSettingsPanel();
-        });
-
         document.getElementById('settings-logout-btn')?.addEventListener('click', () => {
             logoutCurrentUser();
         });
@@ -573,6 +568,8 @@ class TabManager {
             } else if (e.channel === 'AUTH_STATE_CHANGED' && pinned) {
                 const payload = e.args?.[0] || {};
                 setSettingsVisibility(payload.authenticated === true);
+            } else if (e.channel === 'OPEN_SETTINGS_PANEL' && pinned) {
+                toggleSettingsPanel();
             }
         });
 
@@ -693,6 +690,7 @@ class TabManager {
     hidePopup() {
         this.popup.style.display = 'none';
     }
+
 }
 
 // ========== 设置面板功能 ==========
@@ -724,12 +722,12 @@ void hydrateSystemApiBase();
 function toggleSettingsPanel() {
     const panel = document.getElementById('settings-panel');
     const overlay = document.getElementById('settings-overlay');
-    const settingsButton = document.getElementById('settings-btn');
-    if (!panel || !overlay || settingsButton?.hidden) return;
+    if (!panel || !overlay) return;
 
     if (panel.classList.contains('open')) {
         closeSettingsPanel();
     } else {
+        document.body.classList.add('settings-open');
         panel.classList.add('open');
         overlay.classList.add('open');
         updateSettingsUserInfo();
@@ -739,6 +737,7 @@ function toggleSettingsPanel() {
 function closeSettingsPanel() {
     const panel = document.getElementById('settings-panel');
     const overlay = document.getElementById('settings-overlay');
+    document.body.classList.remove('settings-open');
     panel.classList.remove('open');
     overlay.classList.remove('open');
 }
@@ -790,10 +789,7 @@ function getHomeWebview() {
 }
 
 function setSettingsVisibility(authenticated) {
-    const button = document.getElementById('settings-btn');
-    if (!button) return;
-    button.hidden = authenticated !== true;
-    if (button.hidden) closeSettingsPanel();
+    if (authenticated !== true) closeSettingsPanel();
 }
 
 async function refreshSettingsVisibility() {

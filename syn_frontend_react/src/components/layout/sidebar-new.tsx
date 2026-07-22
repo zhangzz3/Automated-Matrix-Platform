@@ -20,6 +20,7 @@ import {
   ListChecks,
   Play,
   Settings,
+  SlidersHorizontal,
   TrendingUp,
   UsersRound,
   Video,
@@ -160,6 +161,21 @@ export function SidebarNew({
   const searchParams = useSearchParams()
   const query = searchParams.toString()
   const currentHref = query ? `${pathname}?${query}` : pathname
+  const [canOpenDesktopSettings, setCanOpenDesktopSettings] = React.useState(false)
+
+  React.useEffect(() => {
+    const electron = (window as Window & {
+      electronAPI?: { shell?: { openSettings?: () => void } }
+    }).electronAPI
+    setCanOpenDesktopSettings(typeof electron?.shell?.openSettings === "function")
+  }, [])
+
+  const openDesktopSettings = () => {
+    const electron = (window as Window & {
+      electronAPI?: { shell?: { openSettings?: () => void } }
+    }).electronAPI
+    electron?.shell?.openSettings?.()
+  }
 
   return (
     <div className="relative flex">
@@ -362,6 +378,18 @@ export function SidebarNew({
           </div>
         )}
       </motion.aside>
+
+      {canOpenDesktopSettings && (
+        <button
+          type="button"
+          title="系统设置"
+          aria-label="系统设置"
+          onClick={openDesktopSettings}
+          className="fixed bottom-[14px] left-[14px] z-[100] flex h-11 w-11 items-center justify-center rounded-[14px] border border-white/10 bg-[#0c0c0eef] text-white/70 shadow-[0_14px_32px_rgba(0,0,0,0.38)] transition hover:-translate-y-0.5 hover:border-cyan-300/30 hover:text-cyan-200"
+        >
+          <SlidersHorizontal className="h-[18px] w-[18px]" />
+        </button>
+      )}
     </div>
   )
 }

@@ -36,6 +36,9 @@ contextBridge.exposeInMainWorld('electronAPI', {
       authenticated: authenticated === true
     })
   },
+  shell: {
+    openSettings: () => ipcRenderer.sendToHost('OPEN_SETTINGS_PANEL')
+  },
   settings: {
     get: () => invoke('settings:get'),
     update: (settings) => invoke('settings:update', settings)
