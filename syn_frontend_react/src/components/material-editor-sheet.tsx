@@ -22,6 +22,9 @@ import { Loader2, Sparkles, Wand2, ImageIcon } from "lucide-react"
 import { backendBaseUrl } from "@/lib/env"
 import { cn } from "@/lib/utils"
 
+// 暂时隐藏素材编辑中的 AI 功能，保留实现以便后续重新开放。
+const SHOW_MATERIAL_AI_FEATURES = false
+
 interface Material {
     id: string
     filename: string
@@ -454,9 +457,11 @@ ${userInput}
                     <div className="space-y-4">
                         <div className="flex items-center justify-between">
                             <h3 className="text-sm font-medium text-white/50 uppercase tracking-wider">内容设置</h3>
-                            <Badge variant="secondary" className="bg-purple-500/10 text-purple-400 border-purple-500/20">
-                                <Sparkles className="w-3 h-3 mr-1" /> AI Ready
-                            </Badge>
+                            {SHOW_MATERIAL_AI_FEATURES && (
+                                <Badge variant="secondary" className="bg-purple-500/10 text-purple-400 border-purple-500/20">
+                                    <Sparkles className="w-3 h-3 mr-1" /> AI Ready
+                                </Badge>
+                            )}
                         </div>
 
                         <div className="grid gap-5">
@@ -492,16 +497,18 @@ ${userInput}
                             <div className="grid gap-2">
                                 <div className="flex justify-between items-center">
                                     <Label>标题</Label>
-                                    <Button
-                                        size="sm"
-                                        variant="ghost"
-                                        className="h-6 text-xs text-purple-400 hover:text-purple-300 hover:bg-purple-500/10"
-                                        onClick={() => handleAIGenerate('title')}
-                                        disabled={!!aiGenerating}
-                                    >
-                                        {aiGenerating === 'title' ? <Loader2 className="w-3 h-3 animate-spin mr-1" /> : <Wand2 className="w-3 h-3 mr-1" />}
-                                        AI 生成
-                                    </Button>
+                                    {SHOW_MATERIAL_AI_FEATURES && (
+                                        <Button
+                                            size="sm"
+                                            variant="ghost"
+                                            className="h-6 text-xs text-purple-400 hover:text-purple-300 hover:bg-purple-500/10"
+                                            onClick={() => handleAIGenerate('title')}
+                                            disabled={!!aiGenerating}
+                                        >
+                                            {aiGenerating === 'title' ? <Loader2 className="w-3 h-3 animate-spin mr-1" /> : <Wand2 className="w-3 h-3 mr-1" />}
+                                            AI 生成
+                                        </Button>
+                                    )}
                                 </div>
                                 <Input
                                     value={editForm.title}
@@ -536,16 +543,18 @@ ${userInput}
                             <div className="grid gap-2">
                                 <div className="flex justify-between items-center">
                                     <Label>标签</Label>
-                                    <Button
-                                        size="sm"
-                                        variant="ghost"
-                                        className="h-6 text-xs text-purple-400 hover:text-purple-300 hover:bg-purple-500/10"
-                                        onClick={() => handleAIGenerate('tags')}
-                                        disabled={!!aiGenerating}
-                                    >
-                                        {aiGenerating === 'tags' ? <Loader2 className="w-3 h-3 animate-spin mr-1" /> : <Wand2 className="w-3 h-3 mr-1" />}
-                                        AI 推荐
-                                    </Button>
+                                    {SHOW_MATERIAL_AI_FEATURES && (
+                                        <Button
+                                            size="sm"
+                                            variant="ghost"
+                                            className="h-6 text-xs text-purple-400 hover:text-purple-300 hover:bg-purple-500/10"
+                                            onClick={() => handleAIGenerate('tags')}
+                                            disabled={!!aiGenerating}
+                                        >
+                                            {aiGenerating === 'tags' ? <Loader2 className="w-3 h-3 animate-spin mr-1" /> : <Wand2 className="w-3 h-3 mr-1" />}
+                                            AI 推荐
+                                        </Button>
+                                    )}
                                 </div>
                                 <Input
                                     value={editForm.tags}
@@ -578,6 +587,7 @@ ${userInput}
                         </div>
                     </div>
 
+                    {SHOW_MATERIAL_AI_FEATURES && (<>
                     {/* Reference image uploader */}
                     <div className="space-y-2">
                         <div className="flex items-center justify-between">
@@ -716,6 +726,7 @@ ${userInput}
 
 
                     </div>
+                    </>)}
 
                 </div>
             </ScrollArea>

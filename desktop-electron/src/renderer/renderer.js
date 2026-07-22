@@ -58,14 +58,15 @@ class TabManager {
     }
 
     setupListeners() {
-        document.getElementById('add-tab').onclick = () => {
+        const addTabButton = document.getElementById('add-tab');
+        if (addTabButton) addTabButton.onclick = () => {
             this.addTab('https://www.google.com', 'browser');
         };
 
         // 设置按钮点击 - 打开/关闭设置面板
-        document.getElementById('settings-btn').onclick = () => {
+        document.getElementById('settings-btn')?.addEventListener('click', () => {
             toggleSettingsPanel();
-        };
+        });
 
         document.getElementById('settings-logout-btn')?.addEventListener('click', () => {
             logoutCurrentUser();
@@ -569,6 +570,9 @@ class TabManager {
             if (e.channel === 'OPEN_CREATOR_TAB') {
                 const payload = e.args?.[0] || {};
                 this.addTabWithCookies(payload.url, payload.cookies || [], payload.platform || 'browser', payload.storageState, payload.accountId);
+            } else if (e.channel === 'AUTH_STATE_CHANGED' && pinned) {
+                const payload = e.args?.[0] || {};
+                setSettingsVisibility(payload.authenticated === true);
             }
         });
 
@@ -587,6 +591,9 @@ class TabManager {
         webview.addEventListener('did-finish-load', updateInfo);
         webview.addEventListener('did-finish-load', () => {
             this.clearInternalRetry(id);
+            if (pinned) {
+                refreshSettingsVisibility();
+            }
         });
         webview.addEventListener('did-navigate', updateInfo);
         webview.addEventListener('did-navigate-in-page', updateInfo);
@@ -717,6 +724,8 @@ void hydrateSystemApiBase();
 function toggleSettingsPanel() {
     const panel = document.getElementById('settings-panel');
     const overlay = document.getElementById('settings-overlay');
+    const settingsButton = document.getElementById('settings-btn');
+    if (!panel || !overlay || settingsButton?.hidden) return;
 
     if (panel.classList.contains('open')) {
         closeSettingsPanel();
@@ -778,6 +787,38 @@ function getHomeWebview() {
     }
     const homeTab = manager.tabs?.find((tab) => tab.id === manager.homeTabId) || manager.tabs?.find((tab) => tab.pinned);
     return homeTab?.webview || document.querySelector('webview.active') || document.querySelector('webview');
+}
+
+function setSettingsVisibility(authenticated) {
+    const button = document.getElementById('settings-btn');
+    if (!button) return;
+    button.hidden = authenticated !== true;
+    if (button.hidden) closeSettingsPanel();
+}
+
+async function refreshSettingsVisibility() {
+    const webview = getHomeWebview();
+    if (!webview?.executeJavaScript) {
+        setSettingsVisibility(false);
+        return false;
+    }
+
+    try {
+        const authenticated = await webview.executeJavaScript(`
+            (() => {
+                const raw = window.localStorage.getItem('shuzhi:user-auth') || window.sessionStorage.getItem('shuzhi:user-auth');
+                if (!raw) return false;
+                try { return Boolean(JSON.parse(raw)?.token); }
+                catch (_) { return false; }
+            })();
+        `, true);
+        setSettingsVisibility(authenticated === true);
+        return authenticated === true;
+    } catch (error) {
+        console.warn('[Shell] Failed to read authentication state:', error);
+        setSettingsVisibility(false);
+        return false;
+    }
 }
 
 async function readCurrentUserFromHome() {
@@ -872,6 +913,7 @@ async function logoutCurrentUser() {
         const webview = homeTab?.webview || getHomeWebview();
         if (homeTab) homeTab.url = logoutUrl;
         await forceLogoutWebview(webview, logoutUrl, manager);
+        setSettingsVisibility(false);
         closeSettingsPanel();
         showToast('已退出当前账号，正在返回登录页');
     } catch (error) {

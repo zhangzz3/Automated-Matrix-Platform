@@ -60,6 +60,13 @@ function saveStoredAuth(user: AuthUser) {
   window.sessionStorage.removeItem(AUTH_STORAGE_KEY)
 }
 
+function notifyDesktopShellAuthState(authenticated: boolean) {
+  const electron = (window as Window & {
+    electronAPI?: { auth?: { notifyState?: (authenticated: boolean) => void } }
+  }).electronAPI
+  electron?.auth?.notifyState?.(authenticated)
+}
+
 function readSavedLogin(): SavedLogin | null {
   try {
     const raw = window.localStorage.getItem(SAVED_LOGIN_STORAGE_KEY)
@@ -79,6 +86,7 @@ function getResponseMessage(payload: AuthResponse | null | undefined, fallback: 
 function dispatchAuthExpired(reason: string) {
   window.localStorage.removeItem(AUTH_STORAGE_KEY)
   window.sessionStorage.removeItem(AUTH_STORAGE_KEY)
+  notifyDesktopShellAuthState(false)
   window.dispatchEvent(new CustomEvent(AUTH_EXPIRED_EVENT, { detail: { reason } }))
 }
 
@@ -195,6 +203,7 @@ export function AuthGate({ children }: { children: ReactNode }) {
       setUser(null)
       setSubmitting(false)
       setError(reason)
+      notifyDesktopShellAuthState(false)
     }
 
     window.addEventListener(AUTH_EXPIRED_EVENT, handleAuthExpired)
@@ -202,11 +211,14 @@ export function AuthGate({ children }: { children: ReactNode }) {
     if (currentUrl.searchParams.has("_logout")) {
       window.localStorage.removeItem(AUTH_STORAGE_KEY)
       window.sessionStorage.removeItem(AUTH_STORAGE_KEY)
+      notifyDesktopShellAuthState(false)
       setError("已退出当前账号，请重新登录")
       currentUrl.searchParams.delete("_logout")
       window.history.replaceState(null, "", `${currentUrl.pathname}${currentUrl.search}${currentUrl.hash}`)
     } else {
-      setUser(readStoredAuth())
+      const storedUser = readStoredAuth()
+      setUser(storedUser)
+      notifyDesktopShellAuthState(Boolean(storedUser?.token))
     }
 
     const savedLogin = readSavedLogin()
@@ -244,6 +256,7 @@ export function AuthGate({ children }: { children: ReactNode }) {
 
       const authenticatedUser = { ...payload.data, account: payload.data.account || nextAccount }
       saveStoredAuth(authenticatedUser)
+      notifyDesktopShellAuthState(true)
       if (rememberLogin) {
         window.localStorage.setItem(SAVED_LOGIN_STORAGE_KEY, JSON.stringify({ account: nextAccount, password }))
       } else {

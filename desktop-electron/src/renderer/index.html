@@ -50,6 +50,44 @@
             display: flex;
         }
 
+        [hidden] {
+            display: none !important;
+        }
+
+        .shell-internal-state {
+            display: none !important;
+        }
+
+        .settings-launcher {
+            position: fixed;
+            left: 14px;
+            bottom: 14px;
+            width: 44px;
+            height: 44px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            border-radius: 14px;
+            border: 1px solid rgba(255, 255, 255, 0.1);
+            background: rgba(12, 12, 14, 0.94);
+            color: var(--text-dim);
+            box-shadow: 0 14px 32px rgba(0, 0, 0, 0.38);
+            cursor: pointer;
+            z-index: 1001;
+            transition: var(--transition);
+        }
+
+        .settings-launcher:hover {
+            color: var(--accent);
+            border-color: var(--border-strong);
+            transform: translateY(-2px);
+        }
+
+        .settings-launcher svg {
+            width: 18px;
+            height: 18px;
+        }
+
         .sidebar {
             width: var(--sidebar-width);
             height: 100%;
@@ -550,7 +588,7 @@
 
         .settings-panel {
             position: fixed;
-            left: calc(var(--sidebar-width) + 10px);
+            left: 10px;
             top: 10px;
             bottom: 10px;
             width: 430px;
@@ -949,44 +987,22 @@
         </div>
     </div>
 
-    <div class="sidebar">
-        <div class="sidebar-rail">
-            <div class="sidebar-top" id="sidebar-tabs">
-                <!-- Tabs will be injected here -->
-            </div>
-        </div>
+    <div class="shell-internal-state" id="sidebar-tabs" aria-hidden="true"></div>
+    <input class="shell-internal-state" type="hidden" id="url-bar" aria-hidden="true" />
 
-        <div class="sidebar-utility">
-            <button class="sidebar-action add-btn" id="add-tab" type="button" title="新建会话" data-tooltip="新建会话">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"
-                    stroke-linejoin="round">
-                    <rect x="4" y="4" width="16" height="16" rx="4"></rect>
-                    <path d="M12 8.5v7"></path>
-                    <path d="M8.5 12h7"></path>
-                </svg>
-            </button>
-
-            <button class="sidebar-action settings-btn" id="settings-btn" type="button" title="系统设置"
-                data-tooltip="系统设置">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round"
-                    stroke-linejoin="round">
-                    <path d="M4 7h16"></path>
-                    <path d="M4 12h16"></path>
-                    <path d="M4 17h16"></path>
-                    <circle cx="15" cy="7" r="2"></circle>
-                    <circle cx="9" cy="12" r="2"></circle>
-                    <circle cx="13" cy="17" r="2"></circle>
-                </svg>
-            </button>
-        </div>
-    </div>
+    <button class="settings-launcher" id="settings-btn" type="button" title="系统设置" aria-label="系统设置" hidden>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round"
+            stroke-linejoin="round">
+            <path d="M4 7h16"></path>
+            <path d="M4 12h16"></path>
+            <path d="M4 17h16"></path>
+            <circle cx="15" cy="7" r="2"></circle>
+            <circle cx="9" cy="12" r="2"></circle>
+            <circle cx="13" cy="17" r="2"></circle>
+        </svg>
+    </button>
 
     <div class="main-area">
-        <div class="navbar">
-            <div class="address-bar">
-                <input type="text" id="url-bar" spellcheck="false" placeholder="输入网址或搜索内容..." />
-            </div>
-        </div>
         <div class="webview-container" id="webview-container">
             <!-- Webviews -->
         </div>

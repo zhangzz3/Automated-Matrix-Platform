@@ -31,6 +31,11 @@ contextBridge.exposeInMainWorld('electronAPI', {
   app: {
     getInfo: () => invoke('app:getInfo')
   },
+  auth: {
+    notifyState: (authenticated) => ipcRenderer.sendToHost('AUTH_STATE_CHANGED', {
+      authenticated: authenticated === true
+    })
+  },
   settings: {
     get: () => invoke('settings:get'),
     update: (settings) => invoke('settings:update', settings)
