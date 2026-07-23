@@ -141,7 +141,7 @@ export function MaterialMetadataEditor({
         const run = async () => {
             if (!material?.id) return
             try {
-                const resp = await fetch(`/api/v1/files/${material.id}/first-frame`)
+                const resp = await fetch(`${backendBaseUrl}/api/v1/files/${encodeURIComponent(String(material.id))}/first-frame`)
                 if (!resp.ok) return
                 const result = await resp.json()
                 const firstFramePath = result?.data?.first_frame_path
@@ -205,7 +205,7 @@ export function MaterialMetadataEditor({
         if (!material?.id) return
         setIsGeneratingCover(true)
         try {
-            const response = await fetch(`/api/v1/files/${material.id}/ai-cover`, {
+            const response = await fetch(`${backendBaseUrl}/api/v1/files/${encodeURIComponent(String(material.id))}/ai-cover`, {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({

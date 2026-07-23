@@ -16,6 +16,7 @@ import { format, addDays } from "date-fns"
 import { Calendar as CalendarIcon, Loader2, Check, ChevronRight, ChevronLeft, Video, User } from "lucide-react"
 import { cn } from "@/lib/utils"
 import { useToast } from "@/components/ui/use-toast"
+import { backendBaseUrl } from "@/lib/env"
 
 // Types
 interface Account {
@@ -79,7 +80,7 @@ export function CreateCampaignDialog({ open, onOpenChange, onSuccess }: CreateCa
 
     const fetchAccounts = useCallback(async () => {
         try {
-            const res = await fetch("/api/v1/accounts/?limit=1000")
+            const res = await fetch(`${backendBaseUrl}/api/v1/accounts/?limit=1000`)
             const data = await res.json()
             const items = data.items || data.data || []
             console.log('Fetched accounts:', items.length, items)
@@ -92,7 +93,7 @@ export function CreateCampaignDialog({ open, onOpenChange, onSuccess }: CreateCa
 
     const fetchMaterials = useCallback(async () => {
         try {
-            const res = await fetch("/api/v1/files/?limit=100")
+            const res = await fetch(`${backendBaseUrl}/api/v1/files/?limit=100`)
             const data = await res.json()
             const items = data.items || []
             // Map backend format to frontend format

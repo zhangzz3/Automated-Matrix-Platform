@@ -352,7 +352,7 @@ if exist "%UNPACKED_RES%" (
             rd /s /q "%UNPACKED_RES%\syn_backend" 2>nul
         )
         echo   - Copying latest syn_backend ^(excluding user data^)...
-        robocopy "%PROJECT_ROOT%syn_backend" "%UNPACKED_RES%\syn_backend" /E /NFL /NDL /NJH /NJS /XD "__pycache__" ".pytest_cache" "tests" "logs" "backups" "browser_profiles" "videoFile" "cookiesFile" "fingerprints" "debug_screenshots" "data" "chrome-cookie-sniffer" /XF ".env" "*.pyc" "*.pyo" "test_*" "*.db" "*.db-*" "*.sqlite" "*.sqlite-*" "frontend_accounts_snapshot.json" "account_warmup.json" "cookies.json" "dump.rdb" "appendonly.aof" "appendonly.*" >nul
+        robocopy "%PROJECT_ROOT%syn_backend" "%UNPACKED_RES%\syn_backend" /E /NFL /NDL /NJH /NJS /XD "__pycache__" ".pytest_cache" "tests" "logs" "backups" "browser_profiles" "videoFile" "cookiesFile" "fingerprints" "debug_screenshots" "%PROJECT_ROOT%syn_backend\data" "chrome-cookie-sniffer" /XF ".env" "*.pyc" "*.pyo" "test_*" "*.db" "*.db-*" "*.sqlite" "*.sqlite-*" "frontend_accounts_snapshot.json" "account_warmup.json" "cookies.json" "dump.rdb" "appendonly.aof" "appendonly.*" >nul
         if errorlevel 8 (
             echo ERROR: failed to copy syn_backend
             pause
@@ -475,7 +475,7 @@ if "!PACKAGE_TYPE!"=="2" (
     if not exist "!SOURCE_DIR!\resources\syn_backend" (
         if exist "!PROJECT_ROOT!syn_backend" (
             echo INFO: syn_backend missing in output; copying...
-            robocopy "!PROJECT_ROOT!syn_backend" "!SOURCE_DIR!\resources\syn_backend" /E /NFL /NDL /NJH /NJS /XD "__pycache__" ".pytest_cache" "tests" "logs" "backups" "browser_profiles" "videoFile" "cookiesFile" "fingerprints" "debug_screenshots" "data" "chrome-cookie-sniffer" /XF ".env" "*.pyc" "*.pyo" "test_*" "*.db" "*.db-*" "*.sqlite" "*.sqlite-*" "frontend_accounts_snapshot.json" "account_warmup.json" "cookies.json" "dump.rdb" "appendonly.aof" "appendonly.*" >nul
+            robocopy "!PROJECT_ROOT!syn_backend" "!SOURCE_DIR!\resources\syn_backend" /E /NFL /NDL /NJH /NJS /XD "__pycache__" ".pytest_cache" "tests" "logs" "backups" "browser_profiles" "videoFile" "cookiesFile" "fingerprints" "debug_screenshots" "!PROJECT_ROOT!syn_backend\data" "chrome-cookie-sniffer" /XF ".env" "*.pyc" "*.pyo" "test_*" "*.db" "*.db-*" "*.sqlite" "*.sqlite-*" "frontend_accounts_snapshot.json" "account_warmup.json" "cookies.json" "dump.rdb" "appendonly.aof" "appendonly.*" >nul
             if errorlevel 8 (
                 echo ERROR: failed to copy syn_backend
                 pause

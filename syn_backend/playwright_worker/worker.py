@@ -168,6 +168,53 @@ def _resolve_executable_path() -> str | None:
     return str(fallback) if fallback else None
 
 
+def _resolve_system_chrome_path() -> str | None:
+    """Prefer the user's installed Chrome when a visible/interactive creator page is needed."""
+    candidates: list[str] = []
+    for env_name in (
+        "SYNAPSE_SYSTEM_CHROME_PATH",
+        "ACCOUNT_WARMUP_CHROME_PATH",
+        "SYNAPSE_WARMUP_CHROME_PATH",
+        "LOCAL_SYSTEM_CHROME_PATH",
+    ):
+        value = os.getenv(env_name)
+        if value:
+            candidates.append(value)
+
+    candidates.extend([
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+    ])
+
+    local_app_data = os.getenv("LOCALAPPDATA")
+    if local_app_data:
+        candidates.append(str(Path(local_app_data) / "Google" / "Chrome" / "Application" / "chrome.exe"))
+
+    seen: set[str] = set()
+    for raw_path in candidates:
+        try:
+            candidate = Path(raw_path).expanduser()
+            key = str(candidate).lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            if candidate.is_file():
+                return str(candidate)
+        except Exception:
+            continue
+    return None
+
+
+def _creator_launch_kwargs(*, prefer_system_chrome: bool = True) -> Dict[str, Any]:
+    launch_kwargs: Dict[str, Any] = {"args": ["--no-sandbox"]}
+    if prefer_system_chrome:
+        chrome_path = _resolve_system_chrome_path()
+        if chrome_path:
+            launch_kwargs["executable_path"] = chrome_path
+            logger.info(f"[Worker] Using system Chrome for creator browser: {chrome_path}")
+    return launch_kwargs
+
+
 if sys.platform == "win32":
     asyncio.set_event_loop_policy(asyncio.WindowsProactorEventLoopPolicy())
     logger.info("[Worker] Set WindowsProactorEventLoopPolicy for Playwright")
@@ -524,8 +571,8 @@ async def open_creator_center(req: OpenCreatorCenterRequest):
             headless=headless,
             storage_state=req.storage_state,
             force_ephemeral=True,
-            disable_proxy=True,
-            launch_kwargs={"args": ["--no-sandbox"]},
+            ignore_policy_proxy=True,
+            launch_kwargs=_creator_launch_kwargs(prefer_system_chrome=True),
         )
 
         # 对于持久化上下文，复用已有的页面而不是创建新页面（避免 about:blank）
@@ -927,8 +974,8 @@ async def _check_single_account_login_worker(account_id: str, platform: str, coo
             headless=True,
             storage_state=storage_state,
             force_ephemeral=True,
-            disable_proxy=True,
-            launch_kwargs={"args": ["--no-sandbox"]},
+            ignore_policy_proxy=True,
+            launch_kwargs=_creator_launch_kwargs(prefer_system_chrome=True),
         )
 
         page = await context.new_page()

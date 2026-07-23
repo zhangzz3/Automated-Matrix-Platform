@@ -23,6 +23,7 @@ from pydantic import BaseModel, Field
 
 from ....core import logger, settings
 from myUtils.cookie_manager import cookie_manager
+from myUtils.playwright_context_factory import create_context_with_policy
 from platforms.path_utils import resolve_cookie_file
 from utils.playwright_provider import async_playwright
 
@@ -64,6 +65,59 @@ def _get_warmup_start_stagger_range_seconds() -> tuple[int, int]:
         return seconds, seconds
     except (TypeError, ValueError):
         return 10, 15
+
+
+def _find_warmup_system_chrome_path() -> Optional[str]:
+    """Prefer the user's installed Chrome for visible warmup browsing when available."""
+    candidates: List[str] = []
+    for env_name in (
+        "ACCOUNT_WARMUP_CHROME_PATH",
+        "SYNAPSE_WARMUP_CHROME_PATH",
+        "LOCAL_SYSTEM_CHROME_PATH",
+    ):
+        value = os.getenv(env_name)
+        if value:
+            candidates.append(value)
+
+    candidates.extend([
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+    ])
+    local_app_data = os.getenv("LOCALAPPDATA")
+    if local_app_data:
+        candidates.append(str(Path(local_app_data) / "Google" / "Chrome" / "Application" / "chrome.exe"))
+
+    seen: set[str] = set()
+    for raw_path in candidates:
+        try:
+            chrome_path = Path(raw_path).expanduser()
+            key = str(chrome_path).lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            if chrome_path.is_file():
+                return str(chrome_path)
+        except Exception:
+            continue
+    return None
+
+
+def _build_warmup_launch_kwargs() -> Dict[str, Any]:
+    launch_kwargs: Dict[str, Any] = {"args": ["--no-sandbox"]}
+    chrome_path = _find_warmup_system_chrome_path()
+    if chrome_path:
+        launch_kwargs["executable_path"] = chrome_path
+    return launch_kwargs
+
+
+def _warmup_disable_proxy() -> bool:
+    raw_value = str(os.getenv("ACCOUNT_WARMUP_DISABLE_PROXY", "0") or "").strip().lower()
+    return raw_value in {"1", "true", "yes", "on"}
+
+
+def _warmup_ignore_policy_proxy() -> bool:
+    raw_value = str(os.getenv("ACCOUNT_WARMUP_IGNORE_POLICY_PROXY", "1") or "").strip().lower()
+    return raw_value not in {"0", "false", "no", "off"}
 
 
 def _get_warmup_run_semaphore() -> asyncio.Semaphore:
@@ -1788,6 +1842,25 @@ async def _is_xiaohongshu_login_required(page: Any) -> bool:
         return False
 
 
+async def _confirm_xiaohongshu_login_ready(page: Any, keyword: str, record_id: str = "") -> bool:
+    """XHS may briefly show a login modal while search results hydrate."""
+    if not await _is_xiaohongshu_login_required(page):
+        return True
+    logger.warning(f"[AccountWarmup] xiaohongshu login modal detected, retrying page hydration record={record_id}")
+    for attempt in range(2):
+        try:
+            await page.wait_for_timeout(5000 + attempt * 3000)
+            if not await _is_xiaohongshu_login_required(page):
+                return True
+            await _search_xiaohongshu_keyword(page, keyword, record_id=record_id)
+            await page.wait_for_timeout(6000)
+            if not await _is_xiaohongshu_login_required(page):
+                return True
+        except Exception as exc:
+            logger.warning(f"[AccountWarmup] xiaohongshu login recheck failed record={record_id} attempt={attempt + 1}: {exc}")
+    return False
+
+
 async def _collect_xiaohongshu_note_links(page: Any) -> List[str]:
     try:
         links = await page.evaluate(
@@ -2420,7 +2493,7 @@ async def _execute_xiaohongshu_warmup(
     search_done = await _search_xiaohongshu_keyword(page, keyword, record_id=record_id)
     if not search_done:
         raise RuntimeError("未能打开小红书搜索页，请检查账号登录状态或页面是否正常加载")
-    if await _is_xiaohongshu_login_required(page):
+    if not await _confirm_xiaohongshu_login_ready(page, keyword, record_id=record_id):
         raise RuntimeError("小红书主站未登录，请重新添加账号并完成主站二次扫码")
     await _human_delay(page, 1200, 2600)
 
@@ -2572,11 +2645,21 @@ async def _execute_warmup_record(record_id: str) -> None:
         )
 
         playwright = await async_playwright().start()
-        browser = await playwright.chromium.launch(
+        warmup_launch_kwargs = _build_warmup_launch_kwargs()
+        warmup_browser_name = "系统 Chrome" if warmup_launch_kwargs.get("executable_path") else "内置 Chromium"
+        logger.info(f"[AccountWarmup] browser={warmup_browser_name} launch={warmup_launch_kwargs}")
+        _update_record_fields(record_id, content_note=f"正在使用{warmup_browser_name}打开创作者中心")
+        browser, context, _, _ = await create_context_with_policy(
+            playwright,
+            platform=platform,
+            account_id=None,
             headless=False,
-            executable_path=r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            storage_state=storage_state,
+            force_ephemeral=True,
+            launch_kwargs=warmup_launch_kwargs,
+            disable_proxy=_warmup_disable_proxy(),
+            ignore_policy_proxy=_warmup_ignore_policy_proxy(),
         )
-        context = await browser.new_context(storage_state=storage_state)
         page = await context.new_page()
 
         keyword_list = _copy_library_keywords(rules)

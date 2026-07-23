@@ -161,7 +161,7 @@ export function MaterialEditorContent({
 
         const tick = async () => {
             try {
-                const response = await fetch(`/api/v1/files/ai-cover-jobs/${encodeURIComponent(jobId)}`)
+                const response = await fetch(`${backendBaseUrl}/api/v1/files/ai-cover-jobs/${encodeURIComponent(jobId)}`)
                 const payload = await response.json().catch(() => ({}))
                 const status = payload?.data?.status as typeof coverJobStatus | undefined
                 const coverPath = payload?.data?.cover_path as string | undefined
@@ -402,7 +402,7 @@ ${userInput}
                 formData.append("ref_image", referenceImage)
             }
 
-            const response = await fetch(`/api/v1/files/${encodeURIComponent(material.id)}/ai-cover-job`, {
+            const response = await fetch(`${backendBaseUrl}/api/v1/files/${encodeURIComponent(material.id)}/ai-cover-job`, {
                 method: "POST",
                 body: formData
             })

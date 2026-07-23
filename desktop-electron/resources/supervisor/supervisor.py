@@ -596,6 +596,18 @@ class Supervisor:
         if chrome_path:
             env["LOCAL_CHROME_PATH"] = str(chrome_path)
 
+        ffmpeg_path = self._find_browser_executable(
+            (
+                "ffmpeg-*/ffmpeg.exe",
+                "ffmpeg-*/ffmpeg-win64.exe",
+            )
+        )
+        if ffmpeg_path:
+            ffmpeg_dir = str(ffmpeg_path.parent)
+            env["LOCAL_FFMPEG_PATH"] = str(ffmpeg_path)
+            env["IMAGEIO_FFMPEG_EXE"] = str(ffmpeg_path)
+            env["PATH"] = ffmpeg_dir + os.pathsep + env.get("PATH", "")
+
         headless_shell_path = self._find_browser_executable(
             ("chromium_headless_shell-*/chrome-headless-shell-win64/chrome-headless-shell.exe",)
         )

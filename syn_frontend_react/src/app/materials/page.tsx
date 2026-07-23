@@ -360,7 +360,11 @@ function MaterialsPageContent() {
         const formData = new FormData()
         formData.append('file', file)
         if (group) formData.append('group', group)
-        await fetch(`/api/files/upload-save`, { method: 'POST', body: formData })
+        const response = await fetch(`${backendBaseUrl}/api/v1/files/upload-save`, { method: 'POST', body: formData })
+        const payload = await response.json().catch(() => ({}))
+        if (!response.ok || payload?.success === false) {
+          throw new Error(payload?.message || payload?.detail || `${file.name} 上传失败`)
+        }
       }
       setFilesToUpload([])
       setUploadGroup("none")

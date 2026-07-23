@@ -4,6 +4,7 @@ import shutil
 import subprocess
 from pathlib import Path
 import glob
+import os
 import sys
 
 
@@ -13,15 +14,23 @@ def _repo_root() -> Path:
 
 def find_ffmpeg() -> str | None:
     """
-    Prefer bundled Playwright ffmpeg under repo-root `.playwright-browsers`,
-    then fall back to PATH.
+    Prefer explicit/package-bundled ffmpeg, then fall back to PATH.
     """
+    explicit = os.getenv("LOCAL_FFMPEG_PATH") or os.getenv("IMAGEIO_FFMPEG_EXE")
+    if explicit and Path(explicit).exists():
+        return explicit
+
     root = _repo_root()
-    bundled = root / ".playwright-browsers"
-    if bundled.exists():
+    candidate_roots = [
+        Path(os.getenv("PLAYWRIGHT_BROWSERS_PATH", "")),
+        root / ".playwright-browsers",
+        root.parent / "browsers",
+    ]
+    for bundled in [p for p in candidate_roots if str(p) and p.exists()]:
         if sys.platform == "win32":
             patterns = [
                 str(bundled / "ffmpeg-*" / "ffmpeg.exe"),
+                str(bundled / "ffmpeg-*" / "ffmpeg-win64.exe"),
                 str(bundled / "ffmpeg-*" / "ffmpeg-win64" / "ffmpeg.exe"),
             ]
         else:

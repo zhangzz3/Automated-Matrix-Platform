@@ -1359,8 +1359,14 @@ class CommentReplyService:
                         await context.storage_state(path=str(Path(settings.COOKIE_FILES_DIR) / account["cookie_file"]))
                 except Exception:
                     pass
-                await context.close()
-                await browser.close()
+                try:
+                    await context.close()
+                except Exception:
+                    pass
+                try:
+                    await browser.close()
+                except Exception:
+                    pass
 
     async def _send_douyin_creator_browser_api_delete(
         self,
@@ -1519,6 +1525,7 @@ class CommentReplyService:
         launch_kwargs = self._douyin_creator_launch_kwargs()
         response_events: List[Dict[str, Any]] = []
         page_text_after = ""
+        send_clicked = False
         async with async_playwright() as playwright:
             browser = await playwright.chromium.launch(**launch_kwargs)
             context = await browser.new_context(
@@ -1583,7 +1590,21 @@ class CommentReplyService:
                 if send_count <= 0:
                     raise ValueError("creator reply send button not found")
                 await send_buttons.nth(send_count - 1).click(timeout=10000)
-                await page.wait_for_timeout(8000)
+                send_clicked = True
+                try:
+                    await page.wait_for_timeout(8000)
+                except Exception as exc:
+                    if self._is_target_closed_error(exc):
+                        logger.warning("[CommentReply] creator page closed after reply send click; treat as submitted")
+                        return {
+                            "provider": "douyin_creator_ui",
+                            "http_status": 200,
+                            "status_code": 0,
+                            "reply_method": "creator_ui",
+                            "submitted_after_browser_closed": True,
+                            "message": "已点击发送，浏览器随后关闭，按已提交处理",
+                        }
+                    raise
                 try:
                     page_text_after = await page.locator("body").inner_text(timeout=5000)
                 except Exception:
@@ -1617,6 +1638,7 @@ class CommentReplyService:
             "provider": "douyin_creator_ui",
             "http_status": 0,
             "error": "未捕获到创作者后台回复成功响应，页面也未显示回复内容",
+            "send_clicked": send_clicked,
         }
 
     async def _send_douyin_creator_browser_api_reply(
@@ -1765,15 +1787,12 @@ class CommentReplyService:
                 return event
         return None
 
-    def _douyin_creator_launch_kwargs(self) -> Dict[str, Any]:
-        chrome_path = os.getenv("DOUYIN_CREATOR_CHROME_PATH") or os.getenv("LOCAL_CHROME_PATH")
-        if not chrome_path:
-            try:
-                from config.conf import LOCAL_CHROME_PATH
+    def _is_target_closed_error(self, exc: Exception) -> bool:
+        text = str(exc).lower()
+        return "target page, context or browser has been closed" in text or "target closed" in text
 
-                chrome_path = LOCAL_CHROME_PATH
-            except Exception:
-                chrome_path = ""
+    def _douyin_creator_launch_kwargs(self) -> Dict[str, Any]:
+        chrome_path = self._resolve_douyin_creator_chrome_path()
         kwargs: Dict[str, Any] = {
             "headless": False,
             "args": [
@@ -1784,7 +1803,59 @@ class CommentReplyService:
         }
         if chrome_path and Path(str(chrome_path)).is_file():
             kwargs["executable_path"] = str(chrome_path)
+            logger.info(f"[CommentReply] use creator browser: {chrome_path}")
+        else:
+            logger.warning("[CommentReply] packaged Chrome not found, fallback to runtime browser")
         return kwargs
+
+    def _resolve_douyin_creator_chrome_path(self) -> str:
+        candidates: List[Path] = []
+        for value in (os.getenv("DOUYIN_CREATOR_CHROME_PATH"),):
+            if value:
+                candidates.append(Path(value))
+
+        browser_roots = [
+            os.getenv("PLAYWRIGHT_BROWSERS_PATH"),
+            os.getenv("SYNAPSE_RESOURCES_PATH") and str(Path(os.getenv("SYNAPSE_RESOURCES_PATH", "")) / "browsers"),
+            os.getenv("SYNAPSE_APP_ROOT") and str(Path(os.getenv("SYNAPSE_APP_ROOT", "")) / "browsers"),
+        ]
+        for root_value in browser_roots:
+            if not root_value:
+                continue
+            root = Path(root_value)
+            candidates.extend(
+                [
+                    root / "chromium" / "hibbiki-149.0.7827.201" / "Chrome-bin" / "chrome.exe",
+                    root / "chromium" / "chrome-win" / "chrome.exe",
+                    root / "chromium" / "chrome-win64" / "chrome.exe",
+                ]
+            )
+            try:
+                candidates.extend(root.glob("chromium/*/Chrome-bin/chrome.exe"))
+                candidates.extend(root.glob("chromium/*/chrome-win*/chrome.exe"))
+            except Exception:
+                pass
+
+        for value in (os.getenv("LOCAL_CHROME_PATH"),):
+            if value:
+                candidates.append(Path(value))
+        try:
+            from config.conf import LOCAL_CHROME_PATH
+
+            if LOCAL_CHROME_PATH:
+                candidates.append(Path(LOCAL_CHROME_PATH))
+        except Exception:
+            pass
+
+        seen = set()
+        for candidate in candidates:
+            key = str(candidate)
+            if key in seen:
+                continue
+            seen.add(key)
+            if candidate.is_file():
+                return str(candidate)
+        return ""
 
     async def _send_douyin_openapi_reply(
         self,
@@ -2203,6 +2274,8 @@ class CommentReplyService:
                 return not response.get("error")
             return False
         if response.get("status_code") == 0 or response.get("error_code") == 0:
+            return True
+        if response.get("already_replied") or response.get("submitted_after_browser_closed"):
             return True
         if response.get("comment") or response.get("reply"):
             return True

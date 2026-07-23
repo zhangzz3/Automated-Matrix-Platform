@@ -26,7 +26,10 @@ async def check_login_status(request: LoginStatusCheckRequest):
     """
     try:
         # 调用 Playwright Worker API
-        async with httpx.AsyncClient(timeout=120.0) as client:
+        # Worker runs on local 127.0.0.1. Do not let httpx read system proxy
+        # variables here, otherwise local calls can be routed to a proxy and
+        # come back as HTTP 502 even while the Worker itself is healthy.
+        async with httpx.AsyncClient(timeout=120.0, trust_env=False) as client:
             response = await client.post(
                 "http://127.0.0.1:7001/creator/check-login-status",
                 json=request.dict()

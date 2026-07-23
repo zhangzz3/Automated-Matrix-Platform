@@ -5,6 +5,8 @@ import subprocess
 from pathlib import Path
 from typing import Any, Optional
 
+from utils.video_frames import find_ffmpeg
+
 
 def _safe_int(value: Any) -> Optional[int]:
     try:
@@ -69,7 +71,15 @@ def probe_video_metadata(file_path: str, *, timeout_sec: int = 10) -> dict:
             "cover_aspect_ratio": "1:1",
         }
 
-    if not shutil.which("ffprobe"):
+    ffprobe = shutil.which("ffprobe")
+    if not ffprobe:
+        ffmpeg = find_ffmpeg()
+        if ffmpeg:
+            sibling = Path(ffmpeg).with_name("ffprobe.exe" if Path(ffmpeg).suffix.lower() == ".exe" else "ffprobe")
+            if sibling.exists():
+                ffprobe = str(sibling)
+
+    if not ffprobe:
         return {
             "duration": None,
             "width": None,
@@ -83,7 +93,7 @@ def probe_video_metadata(file_path: str, *, timeout_sec: int = 10) -> dict:
     try:
         proc = subprocess.run(
             [
-                "ffprobe",
+                ffprobe,
                 "-v",
                 "error",
                 "-select_streams",

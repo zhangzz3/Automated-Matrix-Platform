@@ -199,7 +199,7 @@ class AccountService:
         platform: Optional[str] = None,
         account_ids: Optional[List[str]] = None,
         sample_size: Optional[int] = None,
-        fallback: bool = False,
+        fallback: bool = True,
     ) -> Dict[str, Any]:
         """Fast status check: only update status/last_checked (no info changes)."""
         try:

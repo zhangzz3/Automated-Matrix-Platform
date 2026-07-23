@@ -45,6 +45,7 @@ import { Tabs, TabsContent } from "@/components/ui/tabs"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { Textarea } from "@/components/ui/textarea"
 import { useToast } from "@/components/ui/use-toast"
+import { backendBaseUrl } from "@/lib/env"
 import { cn } from "@/lib/utils"
 
 type WarmupRules = {
@@ -447,7 +448,8 @@ function personaToStageRules(persona: Persona): Record<StageRuleKey, StageRuleFo
 }
 
 async function api<T>(path: string, options?: Parameters<typeof fetch>[1]): Promise<T> {
-  const response = await fetch(`/api/account-warmup/${path}`, {
+  const normalizedPath = path.replace(/^\/+/, "")
+  const response = await fetch(`${backendBaseUrl}/api/v1/account-warmup/${normalizedPath}`, {
     ...options,
     headers: {
       "Content-Type": "application/json",

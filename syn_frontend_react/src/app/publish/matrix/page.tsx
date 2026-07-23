@@ -148,6 +148,11 @@ export default function PublishPage() {
     return `${backendBaseUrl}/getFile?filename=${encodeURIComponent(raw)}`
   }, [])
 
+  const getMaterialVideoUrl = useCallback((material: Material) => {
+    const raw = String((material as any).fileUrl || (material as any).file_path || (material as any).storageKey || "").trim()
+    return toBackendFileUrl(raw)
+  }, [toBackendFileUrl])
+
   const handleStatusCheck = async () => {
     setIsStatusChecking(true)
     try {
@@ -257,6 +262,35 @@ export default function PublishPage() {
   const [accountDrawerOpen, setAccountDrawerOpen] = useState(false)
   const [accountSearchKeyword, setAccountSearchKeyword] = useState("")
 
+  const renderMaterialPreview = useCallback((material: Material, iconClassName = "w-6 h-6 text-white/20") => {
+    const id = String(material.id)
+    const firstFrame = firstFrameById[id]
+    const videoUrl = getMaterialVideoUrl(material)
+
+    if (firstFrame) {
+      return <Image src={toBackendFileUrl(firstFrame)} alt={material.title || material.filename || "素材封面"} fill className="object-cover" unoptimized />
+    }
+
+    if (videoUrl) {
+      return (
+        <video
+          src={videoUrl}
+          className="h-full w-full object-cover"
+          muted
+          preload="metadata"
+          playsInline
+          aria-label={material.title || material.filename || "素材预览"}
+        />
+      )
+    }
+
+    return (
+      <div className="w-full h-full flex items-center justify-center">
+        <Video className={iconClassName} />
+      </div>
+    )
+  }, [firstFrameById, getMaterialVideoUrl, toBackendFileUrl])
+
   // 分页状态
   const [currentPage, setCurrentPage] = useState(1)
   const itemsPerPage = 5
@@ -289,7 +323,7 @@ export default function PublishPage() {
         const batchResults = await Promise.all(
           batch.map(async (id) => {
             try {
-              const resp = await fetch(`/api/v1/files/${encodeURIComponent(id)}/first-frame`)
+              const resp = await fetch(`${backendBaseUrl}/api/v1/files/${encodeURIComponent(id)}/first-frame`)
               if (!resp.ok) return null
               const data = await resp.json()
               const p = data?.data?.first_frame_path
@@ -1067,17 +1101,7 @@ export default function PublishPage() {
 
                     {/* 首帧预览（不叠加 AI 封面） */}
                     <div className="relative w-24 h-32 rounded-lg overflow-hidden border border-white/10 shrink-0 bg-neutral-900">
-                      {(() => {
-                        const firstFrame = firstFrameById[String(m.id)]
-                        if (firstFrame) {
-                          return <Image src={toBackendFileUrl(firstFrame)} alt={m.title || m.filename} fill className="object-cover" unoptimized />
-                        }
-                        return (
-                          <div className="w-full h-full flex items-center justify-center">
-                            <Video className="w-6 h-6 text-white/20" />
-                          </div>
-                        )
-                      })()}
+                      {renderMaterialPreview(m)}
                       {/* 元数据指示器 */}
                       {hasMetadata && (
                         <div className="absolute top-1 right-1 bg-gradient-to-r from-purple-500 to-pink-500 rounded-full p-0.5">
@@ -1577,17 +1601,7 @@ export default function PublishPage() {
                         }))
                       }}
                     >
-                      {(() => {
-                        const firstFrame = firstFrameById[String(m.id)]
-                        if (firstFrame) {
-                          return <Image src={toBackendFileUrl(firstFrame)} alt={m.title || "Material"} fill className="object-cover" unoptimized />
-                        }
-                        return (
-                          <div className="w-full h-full bg-neutral-800 flex items-center justify-center">
-                            <Video className="w-8 h-8 text-white/20" />
-                          </div>
-                        )
-                      })()}
+                      {renderMaterialPreview(m, "w-8 h-8 text-white/20")}
                       <div className="absolute inset-x-0 bottom-0 p-2 bg-gradient-to-t from-black/80 to-transparent">
                         <p className="text-xs text-white truncate">{m.filename}</p>
                       </div>

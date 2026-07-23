@@ -43,8 +43,10 @@ class XiaohongshuAdapter(PlatformAdapter):
             browser, context, _, _ = await create_context_with_policy(
                 playwright,
                 platform=self.platform_name,
-                account_id=self.account_id,
+                account_id=None,
                 headless=self.headless,
+                force_ephemeral=True,
+                disable_proxy=True,
                 base_context_opts={"viewport": {"width": 1280, "height": 800}},
                 launch_kwargs={"args": ["--no-sandbox", "--disable-blink-features=AutomationControlled"]},
             )
@@ -61,18 +63,20 @@ class XiaohongshuAdapter(PlatformAdapter):
             })
 
             # 访问小红书创作者中心
-            await page.goto("https://creator.xiaohongshu.com/new/home", timeout=60000)
+            await page.goto("https://creator.xiaohongshu.com/new/home", timeout=60000, wait_until="domcontentloaded")
             await asyncio.sleep(2)
 
             # 尝试切换到扫码登录
             try:
+                for text in ("扫码登录", "二维码登录", "切换扫码登录"):
+                    try:
+                        await page.get_by_text(text).click(timeout=2000)
+                        break
+                    except Exception:
+                        pass
                 switch = await page.query_selector(".login-box-container img.css-wemwzq")
                 if switch:
                     await switch.click()
-                else:
-                    btn = await page.get_by_text("扫码登录").element_handle()
-                    if btn:
-                        await btn.click()
             except Exception:
                 pass
 
@@ -80,14 +84,19 @@ class XiaohongshuAdapter(PlatformAdapter):
             selectors = [
                 "div.css-dvxtzn img.css-1lhmg90",
                 "img.css-1lhmg90",
+                ".login-box-container img[src]",
+                "img[alt*='二维码']",
+                "img[alt*='qrcode' i]",
                 "img[src*='data:image']",
+                "img[src*='qrcode']",
+                "canvas",
                 ".css-dvxtzn img",
             ]
 
             for sel in selectors:
                 try:
                     img = await page.wait_for_selector(sel, timeout=12000)
-                    if img:
+                    if img and sel != "canvas":
                         src = await img.get_attribute("src")
                         if src:
                             logger.info(f"[XHS] QR code extracted: session={session_id[:8]}")
@@ -97,12 +106,27 @@ class XiaohongshuAdapter(PlatformAdapter):
                                 qr_image=src,
                                 expires_in=300
                             )
+                    if img and sel == "canvas":
+                        png = await img.screenshot(type="png")
+                        import base64
+                        b64 = base64.b64encode(png).decode("utf-8")
+                        logger.info(f"[XHS] QR canvas captured: session={session_id[:8]}")
+                        return QRCodeData(
+                            session_id=session_id,
+                            qr_url="https://creator.xiaohongshu.com/new/home",
+                            qr_image=f"data:image/png;base64,{b64}",
+                            expires_in=300
+                        )
                 except Exception:
                     continue
 
             # 兜底: 截图登录框
             try:
-                box = await page.query_selector(".login-box-container") or await page.query_selector("body")
+                box = (
+                    await page.query_selector(".login-box-container")
+                    or await page.query_selector("[class*='login']")
+                    or await page.query_selector("body")
+                )
                 if box:
                     png = await box.screenshot(type="png")
                     import base64
@@ -147,7 +171,7 @@ class XiaohongshuAdapter(PlatformAdapter):
             logger.debug(f"[XHS] poll cookies: {cookie_names}, url={page.url}")
 
             # 检查创作者中心关键 Cookie
-            if self._has_xhs_login_cookie(cookies) and "login" not in page.url.lower():
+            if self._has_xhs_creator_login_cookie(cookies) and "login" not in page.url.lower():
                 cookie_str = "; ".join([f"{c['name']}={c['value']}" for c in cookies])
 
                 # 提取一次创作者中心用户信息，随后转到主站二次确认登录态
@@ -221,13 +245,29 @@ class XiaohongshuAdapter(PlatformAdapter):
     # ========== Helper Methods ==========
 
     def _has_xhs_login_cookie(self, cookies: list) -> bool:
-        return any(c.get("name") in ["web_session", "xhsuid", "customer-sso-sid", "a1", "webId"] for c in cookies)
+        # a1/webId are visitor cookies and can appear before login.
+        return any(c.get("name") in ["web_session", "xhsuid", "customer-sso-sid"] for c in cookies)
+
+    def _has_xhs_creator_login_cookie(self, cookies: list) -> bool:
+        return any(
+            c.get("name") in [
+                "customer-sso-sid",
+                "access-token-creator.xiaohongshu.com",
+                "galaxy_creator_session_id",
+                "web_session",
+                "xhsuid",
+            ]
+            for c in cookies
+        )
+
+    def _has_xhs_main_login_cookie(self, cookies: list) -> bool:
+        return any(c.get("name") in ["web_session", "xhsuid"] for c in cookies)
 
     async def _ensure_main_site_login(self, session: Dict[str, Any], context: Any, page: Page) -> bool:
         if not session.get("main_site_checked") or "xiaohongshu.com" not in page.url:
             try:
                 await page.goto("https://www.xiaohongshu.com/search_result?keyword=%E8%82%B2%E5%84%BF%E7%A7%91%E6%99%AE&source=web_search_result_notes", wait_until="domcontentloaded", timeout=45000)
-                await page.wait_for_timeout(3000)
+                await page.wait_for_timeout(6500)
                 session["main_site_checked"] = True
             except Exception as exc:
                 logger.warning(f"[XHS] Open main site for dual login failed: {exc}")
@@ -238,15 +278,14 @@ class XiaohongshuAdapter(PlatformAdapter):
             return False
 
         cookies = await context.cookies("https://www.xiaohongshu.com")
-        if self._has_xhs_login_cookie(cookies):
+        if self._has_xhs_main_login_cookie(cookies):
             logger.info("[XHS] Main site login cookies confirmed")
             return True
 
-        # Some XHS pages keep shared cookies under the parent domain. If no login
-        # modal is visible, treat the main site as usable even when cookies are
-        # not scoped exactly to www.xiaohongshu.com.
+        # Some XHS pages keep shared cookies under the parent domain. Only
+        # strong account cookies count here; visitor cookies are not enough.
         all_cookies = await context.cookies()
-        return self._has_xhs_login_cookie(all_cookies)
+        return self._has_xhs_main_login_cookie(all_cookies)
 
     async def _is_main_site_login_required(self, page: Page) -> bool:
         try:

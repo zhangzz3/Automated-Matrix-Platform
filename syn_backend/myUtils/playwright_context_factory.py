@@ -254,6 +254,7 @@ async def create_context_with_policy(
     storage_state: Any = None,
     force_ephemeral: bool = False,
     disable_proxy: bool = False,
+    ignore_policy_proxy: bool = False,
     base_context_opts: Optional[Dict[str, Any]] = None,
     launch_kwargs: Optional[Dict[str, Any]] = None,
 ) -> Tuple[Optional[Any], Any, Optional[Dict[str, Any]], Dict[str, Any]]:
@@ -311,11 +312,7 @@ async def create_context_with_policy(
             else:
                 logger.debug(f"[playwright] No local chrome executable detected for {platform}, using runtime default")
 
-    if not disable_proxy:
-        proxy = resolve_proxy(policy)
-        if proxy:
-            launch_opts["proxy"] = proxy
-    else:
+    if disable_proxy:
         _clear_proxy_env()
         if browser_choice == "chromium":
             launch_opts.setdefault("args", [])
@@ -323,6 +320,10 @@ async def create_context_with_policy(
                 "--no-proxy-server",
                 "--proxy-bypass-list=*",
             ])
+    elif not ignore_policy_proxy:
+        proxy = resolve_proxy(policy)
+        if proxy:
+            launch_opts["proxy"] = proxy
 
     context_opts = build_context_options(**(base_context_opts or {}))
     if storage_state is not None:

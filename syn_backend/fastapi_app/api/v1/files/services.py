@@ -483,41 +483,45 @@ class FileService:
         for row in rows:
             # Convert Row to dict for easier access
             row_dict = dict(row)
+            stored_path = row_dict.get("file_path")
+            resolved_path = self._resolve_video_path(stored_path) if isinstance(stored_path, str) else None
+            if not resolved_path or not Path(resolved_path).exists():
+                logger.warning(
+                    f"[FileService] 跳过缺失的素材记录: id={row_dict.get('id')} file_path={stored_path}"
+                )
+                continue
 
             # Best-effort 修复缺失/异常的 filesize、duration（避免前端出现 NaN / 不显示时长）
             try:
-                stored_path = row_dict.get("file_path")
-                resolved_path = self._resolve_video_path(stored_path) if isinstance(stored_path, str) else None
-                if resolved_path and Path(resolved_path).exists():
-                    filesize = row_dict.get("filesize")
-                    if not isinstance(filesize, (int, float)) or (isinstance(filesize, float) and (math.isnan(filesize) or not math.isfinite(filesize))) or filesize <= 0:
-                        corrected = Path(resolved_path).stat().st_size / (1024 * 1024)
-                        row_dict["filesize"] = corrected
-                        cursor.execute("UPDATE file_records SET filesize = ? WHERE id = ?", (corrected, row_dict["id"]))
+                filesize = row_dict.get("filesize")
+                if not isinstance(filesize, (int, float)) or (isinstance(filesize, float) and (math.isnan(filesize) or not math.isfinite(filesize))) or filesize <= 0:
+                    corrected = Path(resolved_path).stat().st_size / (1024 * 1024)
+                    row_dict["filesize"] = corrected
+                    cursor.execute("UPDATE file_records SET filesize = ? WHERE id = ?", (corrected, row_dict["id"]))
+                    db.commit()
+
+                if row_dict.get("duration") is None:
+                    meta = self._probe_video_metadata(resolved_path)
+                    duration = meta.get("duration")
+                    if duration:
+                        row_dict["duration"] = duration
+                        cursor.execute("UPDATE file_records SET duration = ? WHERE id = ?", (duration, row_dict["id"]))
                         db.commit()
 
-                    if row_dict.get("duration") is None:
-                        meta = self._probe_video_metadata(resolved_path)
-                        duration = meta.get("duration")
-                        if duration:
-                            row_dict["duration"] = duration
-                            cursor.execute("UPDATE file_records SET duration = ? WHERE id = ?", (duration, row_dict["id"]))
-                            db.commit()
-
-                    if row_dict.get("video_width") is None or row_dict.get("video_height") is None:
-                        meta = self._probe_video_metadata(resolved_path)
-                        w, h = meta.get("width"), meta.get("height")
-                        ar, ori = meta.get("aspect_ratio"), meta.get("orientation")
-                        if w and h:
-                            row_dict["video_width"] = w
-                            row_dict["video_height"] = h
-                            row_dict["aspect_ratio"] = ar
-                            row_dict["orientation"] = ori
-                            cursor.execute(
-                                "UPDATE file_records SET video_width = ?, video_height = ?, aspect_ratio = ?, orientation = ? WHERE id = ?",
-                                (w, h, ar, ori, row_dict["id"]),
-                            )
-                            db.commit()
+                if row_dict.get("video_width") is None or row_dict.get("video_height") is None:
+                    meta = self._probe_video_metadata(resolved_path)
+                    w, h = meta.get("width"), meta.get("height")
+                    ar, ori = meta.get("aspect_ratio"), meta.get("orientation")
+                    if w and h:
+                        row_dict["video_width"] = w
+                        row_dict["video_height"] = h
+                        row_dict["aspect_ratio"] = ar
+                        row_dict["orientation"] = ori
+                        cursor.execute(
+                            "UPDATE file_records SET video_width = ?, video_height = ?, aspect_ratio = ?, orientation = ? WHERE id = ?",
+                            (w, h, ar, ori, row_dict["id"]),
+                        )
+                        db.commit()
             except Exception:
                 pass
 

@@ -655,7 +655,7 @@ class FastCookieValidator:
 
         start = time.monotonic()
         try:
-            async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
+            async with httpx.AsyncClient(timeout=timeout, follow_redirects=True, trust_env=False) as client:
                 resp = await _send(client, headers)
                 text_preview = _preview(resp)
 
@@ -685,6 +685,26 @@ class FastCookieValidator:
                             note = "douyin_signed"
                             source = "http_signed"
         except httpx.HTTPError as exc:
+            elapsed_ms = int((time.monotonic() - start) * 1000)
+            if use_fallback:
+                fallback_result = await self._fallback_playwright(
+                    platform_name, account_file, cookie_data, domain_filter
+                )
+                if fallback_result:
+                    status = fallback_result.get("status") or "error"
+                    return {
+                        "status": status,
+                        "ok": status == "valid",
+                        "platform": platform_name,
+                        "user_id": fallback_result.get("user_id") or None,
+                        "name": fallback_result.get("name") or None,
+                        "avatar": fallback_result.get("avatar") or None,
+                        "elapsed_ms": elapsed_ms,
+                        "http_status": None,
+                        "source": "playwright",
+                        "note": "fallback_after_network_error",
+                        **({"error": fallback_result.get("error")} if fallback_result.get("error") else {}),
+                    }
             return {"status": "network_error", "error": str(exc)}
 
         elapsed_ms = int((time.monotonic() - start) * 1000)

@@ -6,11 +6,28 @@
 """
 import subprocess
 import json
+import os
+import re
+import shutil
 from pathlib import Path
 from typing import Optional, Tuple
-from utils.log import get_logger
+from utils.log import logger
+from utils.video_frames import find_ffmpeg
 
-logger = get_logger("video_transcoder")
+logger = logger.bind(business_name="video_transcoder")
+
+
+def _find_ffprobe() -> Optional[str]:
+    ffprobe = shutil.which("ffprobe")
+    if ffprobe:
+        return ffprobe
+
+    ffmpeg = find_ffmpeg()
+    if ffmpeg:
+        sibling = Path(ffmpeg).with_name("ffprobe.exe" if os.name == "nt" else "ffprobe")
+        if sibling.exists():
+            return str(sibling)
+    return None
 
 
 def get_video_codec(file_path: str) -> Optional[str]:
@@ -23,9 +40,13 @@ def get_video_codec(file_path: str) -> Optional[str]:
     Returns:
         编码格式 (如 'h264', 'hevc', 'vp9') 或 None
     """
+    ffprobe = _find_ffprobe()
+    if not ffprobe:
+        return _get_video_codec_with_ffmpeg(file_path)
+
     try:
         result = subprocess.run(
-            ['ffprobe', '-v', 'error', '-select_streams', 'v:0',
+            [ffprobe, '-v', 'error', '-select_streams', 'v:0',
              '-show_entries', 'stream=codec_name', '-of', 'json', file_path],
             capture_output=True, text=True, timeout=10
         )
@@ -38,6 +59,26 @@ def get_video_codec(file_path: str) -> Optional[str]:
     except Exception as e:
         logger.error(f"获取视频编码失败: {e}")
 
+    return None
+
+
+def _get_video_codec_with_ffmpeg(file_path: str) -> Optional[str]:
+    ffmpeg = find_ffmpeg()
+    if not ffmpeg:
+        return None
+    try:
+        result = subprocess.run(
+            [ffmpeg, '-hide_banner', '-i', file_path],
+            capture_output=True,
+            text=True,
+            timeout=10
+        )
+        output = f"{result.stderr}\n{result.stdout}"
+        match = re.search(r"Video:\s*([a-zA-Z0-9_]+)", output)
+        if match:
+            return match.group(1)
+    except Exception as e:
+        logger.error(f"使用 ffmpeg 获取视频编码失败: {e}")
     return None
 
 
@@ -94,7 +135,7 @@ def transcode_to_h264(
     # -c:a copy: 音频直接复制（不重新编码）
     # -movflags +faststart: 优化流媒体播放
     cmd = [
-        'ffmpeg',
+        find_ffmpeg() or 'ffmpeg',
         '-i', str(input_file),
         '-c:v', 'libx264',
         '-preset', preset,
@@ -183,7 +224,7 @@ def check_ffmpeg_available() -> bool:
     """
     try:
         result = subprocess.run(
-            ['ffmpeg', '-version'],
+            [find_ffmpeg() or 'ffmpeg', '-version'],
             capture_output=True,
             text=True,
             timeout=5

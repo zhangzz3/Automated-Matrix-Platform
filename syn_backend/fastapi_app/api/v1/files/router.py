@@ -320,10 +320,21 @@ async def upload_file(
         ext = Path(file.filename).suffix
         unique_filename = f"{uuid.uuid4()}{ext}"
         file_path = Path(settings.VIDEO_FILES_DIR) / unique_filename
+        file_path.parent.mkdir(parents=True, exist_ok=True)
 
         # Save file
         with open(file_path, "wb") as f:
             f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+
+        if not file_path.exists():
+            raise RuntimeError(f"上传文件写入失败: {file_path}")
+
+        actual_size = file_path.stat().st_size
+        expected_size = len(content)
+        if actual_size != expected_size:
+            raise RuntimeError(f"上传文件写入不完整: expected={expected_size}, actual={actual_size}")
 
         logger.info(f"File uploaded: {file.filename} -> {file_path} ({filesize_mb:.2f}MB)")
 
@@ -397,10 +408,21 @@ async def upload_and_save(
         ext = Path(file.filename).suffix
         unique_filename = f"{uuid.uuid4()}{ext}"
         file_path = Path(settings.VIDEO_FILES_DIR) / unique_filename
+        file_path.parent.mkdir(parents=True, exist_ok=True)
 
         # Save file
         with open(file_path, "wb") as f:
             f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+
+        if not file_path.exists():
+            raise RuntimeError(f"上传文件写入失败: {file_path}")
+
+        actual_size = file_path.stat().st_size
+        expected_size = len(content)
+        if actual_size != expected_size:
+            raise RuntimeError(f"上传文件写入不完整: expected={expected_size}, actual={actual_size}")
 
         # Save database record - ⚠️ 只存储文件名（相对路径），便于跨机器迁移
         file_id = await service.save_file_record(

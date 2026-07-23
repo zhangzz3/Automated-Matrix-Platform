@@ -77,6 +77,14 @@
         ]
       },
       {
+        "from": "../browsers/ffmpeg-1011",
+        "to": "browsers/ffmpeg-1011",
+        "filter": [
+          "ffmpeg-win64.exe",
+          "COPYING.LGPLv2.1"
+        ]
+      },
+      {
         "from": "../scripts/packaging",
         "to": "scripts/packaging",
         "filter": [

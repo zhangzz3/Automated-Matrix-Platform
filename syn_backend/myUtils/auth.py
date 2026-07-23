@@ -17,6 +17,36 @@ if sys_path not in sys.path:
 # Define BASE_DIR locally
 BASE_DIR = Path(__file__).parent.parent
 
+
+def _resolve_system_chrome_path() -> str | None:
+    for raw_path in (
+        os.getenv("SYNAPSE_SYSTEM_CHROME_PATH"),
+        os.getenv("ACCOUNT_WARMUP_CHROME_PATH"),
+        os.getenv("SYNAPSE_WARMUP_CHROME_PATH"),
+        os.getenv("LOCAL_SYSTEM_CHROME_PATH"),
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+        str(Path(os.getenv("LOCALAPPDATA", "")) / "Google" / "Chrome" / "Application" / "chrome.exe") if os.getenv("LOCALAPPDATA") else None,
+    ):
+        if not raw_path:
+            continue
+        try:
+            path = Path(raw_path).expanduser()
+            if path.is_file():
+                return str(path)
+        except Exception:
+            continue
+    return None
+
+
+def _build_auth_launch_kwargs() -> dict:
+    launch_kwargs = {"args": ["--no-sandbox"]}
+    chrome_path = _resolve_system_chrome_path()
+    if chrome_path:
+        launch_kwargs["executable_path"] = chrome_path
+    return launch_kwargs
+
+
 try:
     from utils.base_social_media import set_init_script, HEADLESS_FLAG
 except ImportError:
@@ -34,7 +64,8 @@ async def _open_context_with_policy(playwright, platform: str, file_path: Path):
         account_id=account_id,
         headless=HEADLESS_FLAG,
         storage_state=str(file_path),
-        launch_kwargs={"args": ["--no-sandbox"]},
+        launch_kwargs=_build_auth_launch_kwargs(),
+        ignore_policy_proxy=True,
     )
 
 
