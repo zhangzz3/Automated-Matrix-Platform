@@ -18,7 +18,7 @@ class TikHubCollectRequest(BaseModel):
 def _require_client():
     client = get_tikhub_client()
     if not client:
-        raise HTTPException(status_code=400, detail="TikHub API key not configured")
+        raise HTTPException(status_code=400, detail="TikHub 接口密钥未配置")
     return client
 
 
@@ -92,7 +92,7 @@ async def wechat_channels_video_detail(id: Optional[str] = None, export_id: Opti
 async def collect_videos_via_tikhub(payload: TikHubCollectRequest):
     client = get_tikhub_client()
     if not client:
-        raise HTTPException(status_code=400, detail="TikHub API key not configured")
+        raise HTTPException(status_code=400, detail="TikHub 接口密钥未配置")
 
     from myUtils.video_collector import collector
 

@@ -37,7 +37,7 @@ function CampaignsPageContent() {
         queryKey: ["campaigns"],
         queryFn: async () => {
             const res = await fetch("/api/v1/campaigns/list")
-            if (!res.ok) throw new Error("Failed to fetch campaigns")
+            if (!res.ok) throw new Error("获取计划列表失败")
             return res.json()
         },
     })
@@ -48,7 +48,7 @@ function CampaignsPageContent() {
     const deleteMutation = useMutation({
         mutationFn: async (id: string) => {
             const res = await fetch(`/api/v1/campaigns/${id}`, { method: "DELETE" })
-            if (!res.ok) throw new Error("Failed to delete")
+            if (!res.ok) throw new Error("删除失败")
             return res.json()
         },
         onSuccess: () => {
@@ -61,7 +61,7 @@ function CampaignsPageContent() {
     const toggleStatusMutation = useMutation({
         mutationFn: async ({ id, action }: { id: string, action: 'pause' | 'resume' }) => {
             const res = await fetch(`/api/v1/campaigns/${id}/${action}`, { method: "POST" })
-            if (!res.ok) throw new Error(`Failed to ${action}`)
+            if (!res.ok) throw new Error(action === "pause" ? "暂停失败" : "恢复失败")
             return res.json()
         },
         onSuccess: () => {
@@ -73,12 +73,12 @@ function CampaignsPageContent() {
     const executeMutation = useMutation({
         mutationFn: async (id: string) => {
             const res = await fetch(`/api/v1/campaigns/${id}/execute`, { method: "POST" })
-            if (!res.ok) throw new Error("Failed to execute")
+            if (!res.ok) throw new Error("执行失败")
             return res.json()
         },
         onSuccess: () => {
             queryClient.invalidateQueries({ queryKey: ["campaigns"] })
-            toast({ title: "Campaign executed" })
+            toast({ title: "计划已执行" })
         }
     })
 

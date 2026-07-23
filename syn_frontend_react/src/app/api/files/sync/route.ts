@@ -11,7 +11,7 @@ export async function POST() {
   } catch (error) {
     console.error("Failed to sync files:", error)
     return NextResponse.json(
-      { success: false, message: "sync failed", error: String(error) },
+      { success: false, message: "同步文件失败", error: String(error) },
       { status: 502 }
     )
   }

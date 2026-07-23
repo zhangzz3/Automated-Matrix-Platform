@@ -156,11 +156,11 @@ async def douyin_oauth_callback_post(request: DouyinOAuthCallbackRequest):
 async def refresh_douyin_oauth_token(request: DouyinOAuthRefreshRequest):
     try:
         result = await comment_reply_service.refresh_douyin_oauth_token(request.account_id)
-        return Response(success=True, message="抖音开放平台 access_token 已刷新", data=result)
+        return Response(success=True, message="抖音开放平台访问令牌已刷新", data=result)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     except Exception as exc:  # noqa: BLE001
-        raise HTTPException(status_code=502, detail=f"抖音开放平台 token 刷新失败: {exc}")
+        raise HTTPException(status_code=502, detail=f"抖音开放平台令牌刷新失败：{exc}")
 
 
 @router.post("/douyin/sync", response_model=Response[Dict[str, Any]])

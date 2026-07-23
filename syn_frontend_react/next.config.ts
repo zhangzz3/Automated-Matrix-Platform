@@ -49,6 +49,7 @@ const localhostPatterns: Array<{ protocol: "http" | "https"; hostname: string; p
 
 const nextConfig: NextConfig = {
   output: "standalone",
+  devIndicators: false,
   typescript: {
     // Skip type-checking during desktop packaging builds.
     ignoreBuildErrors: true,

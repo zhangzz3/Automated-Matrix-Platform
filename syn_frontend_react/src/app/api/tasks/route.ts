@@ -350,10 +350,10 @@ export async function GET() {
     })
   } catch (error) {
     console.error("[/api/tasks] ========== ERROR ==========", error)
-    return NextResponse.json({ code: 500, msg: "failed to load tasks", data: [] }, { status: 500 })
+    return NextResponse.json({ code: 500, msg: "加载任务列表失败", data: [] }, { status: 500 })
   }
 }
 
 export async function POST() {
-  return NextResponse.json({ code: 405, msg: "Not supported" }, { status: 405 })
+  return NextResponse.json({ code: 405, msg: "不支持该操作" }, { status: 405 })
 }

@@ -6,7 +6,7 @@ export async function GET(request: Request) {
     const baseUrl = (searchParams.get("baseUrl") || "").replace(/\/$/, "")
     const apiKey = searchParams.get("apiKey") || ""
     if (!baseUrl || !apiKey) {
-      return NextResponse.json({ error: "missing baseUrl or apiKey" }, { status: 400 })
+      return NextResponse.json({ error: "缺少接口地址或密钥" }, { status: 400 })
     }
     const response = await fetch(`${baseUrl}/v1/models`, {
       headers: { Authorization: `Bearer ${apiKey}` },
@@ -14,7 +14,7 @@ export async function GET(request: Request) {
     })
     const payload = await response.json().catch(() => ({}))
     if (!response.ok) {
-      return NextResponse.json({ error: payload?.error ?? "models request failed" }, { status: response.status })
+      return NextResponse.json({ error: payload?.error ?? "模型列表请求失败" }, { status: response.status })
     }
     const list: Array<{ id?: string; name?: string }> = Array.isArray(payload?.data)
       ? payload.data
@@ -26,7 +26,7 @@ export async function GET(request: Request) {
       .filter((v): v is string => Boolean(v))
     return NextResponse.json({ data: models, total: models.length, timestamp: Date.now() })
   } catch (error) {
-    return NextResponse.json({ error: "failed to query models" }, { status: 502 })
+    return NextResponse.json({ error: "查询模型失败" }, { status: 502 })
   }
 }
 

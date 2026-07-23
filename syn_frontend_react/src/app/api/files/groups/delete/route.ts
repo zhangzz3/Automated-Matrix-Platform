@@ -16,7 +16,7 @@ export async function POST(request: Request) {
   } catch (error) {
     console.error("Failed to delete group:", error)
     return NextResponse.json(
-      { success: false, message: "delete group failed" },
+      { success: false, message: "删除分组失败" },
       { status: 502 }
     )
   }

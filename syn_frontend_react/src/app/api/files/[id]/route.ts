@@ -27,7 +27,7 @@ export async function DELETE(
   } catch (error) {
     console.error("[Next.js API] DELETE 失败:", error)
     return NextResponse.json(
-      { success: false, message: "delete failed" },
+      { success: false, message: "删除文件失败" },
       { status: 502 }
     )
   }
@@ -50,7 +50,7 @@ export async function PATCH(
   } catch (error) {
     console.error("Failed to update file:", error)
     return NextResponse.json(
-      { success: false, message: "update failed" },
+      { success: false, message: "更新文件失败" },
       { status: 502 }
     )
   }

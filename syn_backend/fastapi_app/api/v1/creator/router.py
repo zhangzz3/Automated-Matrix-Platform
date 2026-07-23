@@ -54,7 +54,7 @@ async def check_login_status(request: LoginStatusCheckRequest):
         logger.error(f"[CreatorAPI] 无法连接到 Playwright Worker: {e}")
         raise HTTPException(
             status_code=503,
-            detail="无法连接到 Playwright Worker,请确保 Worker 服务正在运行"
+            detail="无法连接到浏览器自动化服务，请确保服务正在运行"
         )
     except Exception as e:
         logger.error(f"[CreatorAPI] 登录状态检查失败: {e}")

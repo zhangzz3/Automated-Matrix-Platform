@@ -223,8 +223,8 @@ export function AIServiceProviderCard({
 
     if (!resolvedBaseUrl) {
       toast({
-        title: "Base URL 不能为空",
-        description: "当前提供商没有默认地址，请手动填写 Base URL。",
+        title: "接口地址不能为空",
+        description: "当前提供商没有默认地址，请手动填写接口地址。",
         variant: "destructive",
       })
       return

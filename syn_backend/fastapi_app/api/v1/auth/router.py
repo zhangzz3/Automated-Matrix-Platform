@@ -284,7 +284,7 @@ async def poll_login_status(session_id: str = Query(..., description="鐧诲綍�
     **NEW**: 閫氳繃 Playwright Worker 杞鐘舵€?
     """
     if session_id not in login_sessions:
-        raise HTTPException(status_code=404, detail="Session not found")
+        raise HTTPException(status_code=404, detail="登录会话不存在或已过期")
 
     session = login_sessions[session_id]
     platform = session["platform"]
@@ -892,9 +892,9 @@ async def delete_session(session_id: str):
     """Delete a login session."""
     if session_id in login_sessions:
         del login_sessions[session_id]
-        return {"success": True, "message": "Session deleted"}
+        return {"success": True, "message": "登录会话已删除"}
 
-    raise HTTPException(status_code=404, detail="Session not found")
+    raise HTTPException(status_code=404, detail="登录会话不存在或已过期")
 
 
 @router.get("/sessions/cleanup", summary="Cleanup expired sessions")
@@ -912,6 +912,6 @@ async def cleanup_sessions(max_age: int = Query(default=600, description="Maximu
 
     return {
         "success": True,
-        "message": f"Cleaned {len(expired_sessions)} expired sessions",
+        "message": f"已清理 {len(expired_sessions)} 个过期登录会话",
         "cleaned": len(expired_sessions)
     }

@@ -10,7 +10,7 @@ const list_scripts = tool(
   },
   {
     name: "list_scripts",
-    description: "List available automation scripts on the backend",
+    description: "列出后端可用的自动化脚本",
     schema: z.object({}),
   }
 );

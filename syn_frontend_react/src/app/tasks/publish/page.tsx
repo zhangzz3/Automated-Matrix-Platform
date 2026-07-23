@@ -58,7 +58,7 @@ export default function PublishTasksPage() {
         queryKey: ['task-stats'],
         queryFn: async () => {
             const res = await fetch('/api/tasks/stats')
-            if (!res.ok) throw new Error('Failed to fetch stats')
+            if (!res.ok) throw new Error("获取统计数据失败")
             const result = await res.json()
             return result.data as QueueStats
         },
@@ -70,7 +70,7 @@ export default function PublishTasksPage() {
         queryKey: ['publish-tasks'],
         queryFn: async () => {
             const res = await fetch('/api/tasks/list?limit=500')
-            if (!res.ok) throw new Error('Failed to fetch tasks')
+            if (!res.ok) throw new Error("获取任务列表失败")
             const result = await res.json()
             return result.data as TaskStatus[]
         },

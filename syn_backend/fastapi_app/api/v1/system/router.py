@@ -712,7 +712,7 @@ async def playwright_worker_health():
             resp.raise_for_status()
             return resp.json()
     except Exception as e:
-        raise HTTPException(status_code=502, detail=f"Worker health failed: {str(e) or type(e).__name__}")
+        raise HTTPException(status_code=502, detail=f"浏览器自动化服务健康检查失败：{str(e) or type(e).__name__}")
 
 
 @router.get("/playwright-worker/debug/playwright", summary="调试 Playwright 启动")
@@ -738,7 +738,7 @@ async def playwright_worker_debug_playwright(headless: bool = True):
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=502, detail=f"Worker debug failed: {str(e) or type(e).__name__}")
+        raise HTTPException(status_code=502, detail=f"浏览器自动化服务调试信息获取失败：{str(e) or type(e).__name__}")
 
 
 @router.get("/build", summary="构建/导入信息（调试）")
@@ -773,7 +773,7 @@ async def build_info():
             "playwright_worker_client": file_meta(getattr(worker_client, "__file__", "unknown")),
         }
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"build info failed: {str(e) or type(e).__name__}")
+        raise HTTPException(status_code=500, detail=f"构建信息获取失败：{str(e) or type(e).__name__}")
 
 
 # ========== Electron 设置页面专用端点 ==========
@@ -842,7 +842,7 @@ async def restart_frontend():
     try:
         script_path = SCRIPTS_DIR / "launchers" / "start_frontend.bat"
         if not script_path.exists():
-            raise HTTPException(status_code=404, detail=f"Launcher not found: {script_path}")
+            raise HTTPException(status_code=404, detail=f"启动器不存在：{script_path}")
 
         subprocess.Popen(
             ["cmd", "/c", "start", "", str(script_path)],
@@ -856,7 +856,7 @@ async def restart_frontend():
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"restart frontend failed: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"前端重启失败：{str(e)}")
 
 
 @router.post("/clear-browser", summary="清除浏览器数据")
@@ -1079,14 +1079,14 @@ async def call_supervisor_api(endpoint: str, method: str = "GET") -> Dict[str, A
                         return await resp.json()
                     else:
                         text = await resp.text()
-                        raise HTTPException(status_code=resp.status, detail=f"Supervisor API error: {text}")
+                        raise HTTPException(status_code=resp.status, detail=f"服务管理器接口异常：{text}")
             elif method == "POST":
                 async with session.post(url, timeout=aiohttp.ClientTimeout(total=30)) as resp:
                     if 200 <= resp.status < 300:
                         return await resp.json()
                     else:
                         text = await resp.text()
-                        raise HTTPException(status_code=resp.status, detail=f"Supervisor API error: {text}")
+                        raise HTTPException(status_code=resp.status, detail=f"服务管理器接口异常：{text}")
     except (aiohttp.ClientError, asyncio.TimeoutError) as e:
         # 检查是否在 Electron 环境中
         is_electron = os.path.exists(os.path.join(os.path.dirname(__file__), "../../../../../app.asar"))
@@ -1103,7 +1103,7 @@ async def call_supervisor_api(endpoint: str, method: str = "GET") -> Dict[str, A
             # 在非 Electron 环境中，返回真实错误
             raise HTTPException(
                 status_code=503,
-                detail=f"无法连接到 Supervisor (http://127.0.0.1:7002): {str(e)}"
+                detail=f"无法连接到服务管理器（http://127.0.0.1:7002）：{str(e)}"
             )
 
 

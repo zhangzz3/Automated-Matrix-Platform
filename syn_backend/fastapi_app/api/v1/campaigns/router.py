@@ -48,7 +48,7 @@ async def get_campaign_detail(
     """获取投放计划详情"""
     campaign = service.get_campaign(campaign_id)
     if not campaign:
-        raise HTTPException(status_code=404, detail=f"Campaign {campaign_id} not found")
+        raise HTTPException(status_code=404, detail=f"未找到投放计划 {campaign_id}")
     return {
         "status": "success",
         "result": {
@@ -98,7 +98,7 @@ async def execute_campaign(
 ):
     campaign = await service.execute_campaign(campaign_id)
     if not campaign:
-        raise HTTPException(status_code=404, detail=f"Campaign {campaign_id} not found")
+        raise HTTPException(status_code=404, detail=f"未找到投放计划 {campaign_id}")
     return {
         "status": "success",
         "result": {

@@ -463,7 +463,7 @@ class CommentReplyService:
     ) -> Dict[str, Any]:
         code = (code or "").strip()
         if not code:
-            raise ValueError("code is required")
+            raise ValueError("缺少授权码")
 
         state_row = self._consume_douyin_oauth_state(state) if state else None
         final_account_id = account_id or (state_row or {}).get("account_id")
@@ -474,9 +474,9 @@ class CommentReplyService:
         token_payload = await self._request_douyin_access_token(code)
         token_data = self._extract_douyin_token_data(token_payload)
         if token_data.get("error_code") not in (None, 0, "0"):
-            raise ValueError(self._format_douyin_oauth_error(token_data, "抖音授权换取 access_token 失败"))
+            raise ValueError(self._format_douyin_oauth_error(token_data, "抖音授权换取访问令牌失败"))
         if not token_data.get("access_token") or not token_data.get("open_id") or not token_data.get("refresh_token"):
-            raise ValueError(f"抖音授权响应缺少 token/open_id: {token_payload}")
+            raise ValueError(f"抖音授权响应缺少访问令牌、账号授权 ID 或刷新令牌: {token_payload}")
 
         saved = self._save_douyin_oauth_token(
             account_id=final_account_id,
@@ -1301,14 +1301,20 @@ class CommentReplyService:
 
         response = await self._send_douyin_web_reply(comment, reply_text, account)
         if response.get("http_status") != 200:
-            missing = "、".join(openapi_config["missing"])
+            missing = "、".join(
+                {
+                    "access_token": "访问令牌",
+                    "open_id": "账号授权 ID",
+                }.get(item, item)
+                for item in openapi_config["missing"]
+            )
+            creator_error = self._format_user_facing_browser_error(creator_response.get("error") or "")
             response["official_api_missing"] = openapi_config["missing"]
             response["creator_ui_response"] = creator_response
             response["error"] = (
-                f"抖音创作者后台浏览器态回复失败：{creator_response.get('error') or 'unknown'}；"
+                f"抖音创作者后台浏览器回复失败：{creator_error or '页面未完成回复'}；"
                 f"官方评论接口未配置 {missing}，已尝试旧网页接口但被抖音返回 "
-                f"HTTP {response.get('http_status')}。请给该账号配置抖音开放平台 item.comment "
-                "授权的 access_token/open_id 后再发送。"
+                f"HTTP {response.get('http_status')}。请给该账号配置抖音开放平台评论管理权限后再发送。"
             )
         return response
 
@@ -1790,6 +1796,27 @@ class CommentReplyService:
     def _is_target_closed_error(self, exc: Exception) -> bool:
         text = str(exc).lower()
         return "target page, context or browser has been closed" in text or "target closed" in text
+
+    def _format_user_facing_browser_error(self, message: str) -> str:
+        text = str(message or "").strip()
+        if not text:
+            return ""
+        replacements = (
+            ("Page.wait_for_timeout: Target page, context or browser has been closed", "页面等待时浏览器或页面已关闭"),
+            ("Target page, context or browser has been closed", "浏览器页面已关闭"),
+            ("Target closed", "浏览器页面已关闭"),
+            ("Page.goto: net::ERR_NAME_NOT_RESOLVED", "页面打开失败：域名解析失败"),
+            ("Page.goto: net::ERR_CONNECTION_CLOSED", "页面打开失败：连接被关闭"),
+            ("net::ERR_NAME_NOT_RESOLVED", "域名解析失败"),
+            ("net::ERR_CONNECTION_CLOSED", "连接被关闭"),
+            ("net::ERR_PROXY_CONNECTION_FAILED", "代理连接失败"),
+            ("net::ERR_TIMED_OUT", "连接超时"),
+        )
+        for source, target in replacements:
+            text = text.replace(source, target)
+        if "Call log:" in text:
+            text = text.split("Call log:", 1)[0].strip()
+        return text
 
     def _douyin_creator_launch_kwargs(self) -> Dict[str, Any]:
         chrome_path = self._resolve_douyin_creator_chrome_path()

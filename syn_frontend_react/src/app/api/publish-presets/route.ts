@@ -9,14 +9,14 @@ export async function GET() {
     return NextResponse.json(
       {
         code: response.ok ? 200 : response.status,
-        msg: response.ok ? null : (payload as any)?.detail || "failed to load publish presets",
+        msg: response.ok ? null : (payload as any)?.detail || "加载发布预设失败",
         data: payload,
       },
       { status: 200 }
     )
   } catch (error) {
     console.error("Failed to load publish presets", error)
-    return NextResponse.json({ code: 500, msg: "failed to load publish presets", data: {} }, { status: 200 })
+    return NextResponse.json({ code: 500, msg: "加载发布预设失败", data: {} }, { status: 200 })
   }
 }
 
@@ -33,13 +33,13 @@ export async function POST(request: Request) {
     return NextResponse.json(
       {
         code: response.ok ? 200 : response.status,
-        msg: response.ok ? null : (payload as any)?.detail || "failed to create publish preset",
+        msg: response.ok ? null : (payload as any)?.detail || "创建发布预设失败",
         data: payload,
       },
       { status: 200 }
     )
   } catch (error) {
     console.error("Failed to create publish preset", error)
-    return NextResponse.json({ code: 500, msg: "failed to create publish preset", data: {} }, { status: 200 })
+    return NextResponse.json({ code: 500, msg: "创建发布预设失败", data: {} }, { status: 200 })
   }
 }

@@ -9,7 +9,7 @@ export async function GET() {
     return NextResponse.json({ code: 200, msg: null, data: payload }, { status: 200 })
   } catch (error) {
     console.error("Failed to fetch plans", error)
-    return NextResponse.json({ code: 500, msg: "failed to fetch plans", data: [] }, { status: 500 })
+    return NextResponse.json({ code: 500, msg: "获取计划列表失败", data: [] }, { status: 500 })
   }
 }
 
@@ -29,6 +29,6 @@ export async function POST(request: Request) {
     return NextResponse.json({ code: 200, msg: null, data: payload }, { status: 200 })
   } catch (error) {
     console.error("Failed to create plan", error)
-    return NextResponse.json({ code: 500, msg: "failed to create plan" }, { status: 500 })
+    return NextResponse.json({ code: 500, msg: "创建计划失败" }, { status: 500 })
   }
 }

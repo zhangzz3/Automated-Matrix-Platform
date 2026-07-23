@@ -60,8 +60,8 @@ const statusLabels: Record<string, string> = {
   frontend: "前端",
   backend: "后端",
   supervisor: "调度器",
-  playwright_worker: "Playwright Worker",
-  celery_worker: "Celery Worker",
+  playwright_worker: "浏览器自动化服务",
+  celery_worker: "发布队列服务",
 }
 
 const sectionMeta: Array<{
@@ -86,7 +86,7 @@ const platformBrowserRows: Array<{
   { key: "douyin", label: "抖音", description: "创作中心、登录校验和发布链路" },
   { key: "kuaishou", label: "快手", description: "账号登录、Cookie 复用和上传链路" },
   { key: "xiaohongshu", label: "小红书", description: "创作者中心与内容发布流程" },
-  { key: "channels", label: "视频号", description: "Channels / Tencent 统一浏览器配置" },
+  { key: "channels", label: "视频号", description: "视频号统一浏览器配置" },
   { key: "bilibili", label: "B 站", description: "创作中心与稿件发布流程" },
 ]
 

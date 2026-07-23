@@ -329,8 +329,8 @@ function AccountPageContent() {
           qrData?.error ||
           qrData?.message ||
           rawText ||
-          `Status ${qrRes.status}`
-        throw new Error(msg || 'Failed to generate QR code')
+          `请求失败（状态码 ${qrRes.status}）`
+        throw new Error(msg || "生成二维码失败")
       }
 
       // Step 2: 显示二维码
@@ -351,7 +351,7 @@ function AccountPageContent() {
               stopPolling()
               return
             }
-            throw new Error(`Status ${statusRes.status}`)
+            throw new Error(`请求失败（状态码 ${statusRes.status}）`)
           }
           const statusData = await statusRes.json()
           if (statusData.message) {
@@ -363,8 +363,8 @@ function AccountPageContent() {
             setBindingStatus("success")
             toast({
               variant: "success",
-              title: "Scan confirmed",
-              description: "Account linked. Syncing data...",
+              title: "扫码已确认",
+              description: "账号已绑定，正在同步数据...",
             })
 
             // Refresh account list right away.
@@ -377,13 +377,13 @@ function AccountPageContent() {
               setBindingStatus("idle")
               toast({
                 variant: "success",
-                title: "Account added",
-                description: "Account info is synced.",
+                title: "账号已添加",
+                description: "账号信息已同步。",
               })
             }, 500)
           } else if (statusData.status === 'scanned') {
             toast({
-              title: "Scanned",
+              title: "已扫码",
               description: "请在手机端确认登录。",
             })
           } else if (statusData.status === 'waiting' && statusData.message?.includes("小红书主站")) {
@@ -393,16 +393,16 @@ function AccountPageContent() {
             setBindingStatus("error")
             toast({
               variant: "destructive",
-              title: "QR expired",
-              description: "Please get a new QR code.",
+              title: "二维码已过期",
+              description: "请重新获取二维码。",
             })
           } else if (statusData.status === 'failed') {
             stopPolling()
             setBindingStatus("error")
             toast({
               variant: "destructive",
-              title: "Login failed",
-              description: statusData.message || "Please retry.",
+              title: "登录失败",
+              description: statusData.message || "请重试。",
             })
           }
         } catch (error) {
@@ -420,8 +420,8 @@ function AccountPageContent() {
         setBindingStatus("error")
         toast({
           variant: "destructive",
-          title: "Login timeout",
-          description: "Please get a new QR code.",
+          title: "登录超时",
+          description: "请重新获取二维码。",
         })
       }, 300000)
 
@@ -451,7 +451,7 @@ function AccountPageContent() {
             name: formState.name
           }),
         })
-        if (!response.ok) throw new Error("update failed")
+        if (!response.ok) throw new Error("更新账号失败")
         toast({ variant: "success", title: "账号信息已更新", description: `${formState.name || '账号'} 已完成修改` })
         setDialogOpen(false)
         await refetch()
@@ -481,7 +481,7 @@ function AccountPageContent() {
       const response = await fetch(`${backendBaseUrl}/api/v1/accounts/${encodeURIComponent(id)}`, {
         method: "DELETE"
       })
-      if (!response.ok) throw new Error("delete failed")
+      if (!response.ok) throw new Error("删除账号失败")
       toast({ title: "账号已删除", description: "该账号将不再参与自动化任务" })
       await refetch()
     } catch (error) {
@@ -524,7 +524,7 @@ function AccountPageContent() {
 
       if (!response.ok) {
         const errorText = await response.text()
-        throw new Error(errorText || "check login status failed")
+        throw new Error(errorText || "检测登录状态失败")
       }
 
       const result = await response.json()

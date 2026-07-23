@@ -47,7 +47,7 @@ class MediaCrawlerLoginOpen(BaseModel):
 async def open_mediacrawler_login(payload: MediaCrawlerLoginOpen):
     platform = (payload.platform or "").strip().lower()
     if platform not in _LOGIN_URLS:
-        raise HTTPException(status_code=400, detail="Unsupported platform")
+        raise HTTPException(status_code=400, detail="不支持的平台")
 
     account_id = payload.account_id or _default_profile_id(platform)
     cookie_file = _ensure_cookie_file(platform)

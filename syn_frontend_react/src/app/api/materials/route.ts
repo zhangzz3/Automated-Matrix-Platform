@@ -78,7 +78,7 @@ export async function GET(request: Request) {
     })
 
     if (!response.ok) {
-      throw new Error(`Backend responded with ${response.status}`)
+      throw new Error(`后端服务返回异常（状态码 ${response.status}）`)
     }
 
     const payload = await response.json()
@@ -141,7 +141,7 @@ export async function GET(request: Request) {
 
     return NextResponse.json({
       code: 200,
-      msg: "success",
+      msg: "成功",
       data: {
         data: materials,
         total: materials.length,
@@ -152,7 +152,7 @@ export async function GET(request: Request) {
     console.error("Failed to load materials from backend:", error)
     return NextResponse.json({
       code: 500,
-      msg: "error",
+      msg: "加载素材失败",
       data: {
         data: [],
         total: 0,

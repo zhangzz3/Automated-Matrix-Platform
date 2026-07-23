@@ -15,7 +15,7 @@ export async function POST(request: Request) {
   } catch (error) {
     console.error("Failed to upload file:", error)
     return NextResponse.json(
-      { success: false, message: "upload failed" },
+      { success: false, message: "上传文件失败" },
       { status: 502 }
     )
   }

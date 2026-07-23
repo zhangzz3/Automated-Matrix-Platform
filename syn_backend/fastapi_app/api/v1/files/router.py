@@ -272,7 +272,7 @@ async def get_ai_cover_job(job_id: str):
     async with AI_COVER_JOBS_LOCK:
         job = AI_COVER_JOBS.get(job_id)
         if not job:
-            raise HTTPException(status_code=404, detail="job not found")
+            raise HTTPException(status_code=404, detail="任务不存在")
         data = dict(job)
 
     cover_path = data.get("cover_path") or ""

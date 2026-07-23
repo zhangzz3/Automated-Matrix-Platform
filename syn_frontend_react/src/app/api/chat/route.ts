@@ -7,7 +7,7 @@ export async function POST(req: NextRequest) {
     try {
         const { messages } = await req.json()
         if (!Array.isArray(messages) || messages.length === 0) {
-            return NextResponse.json({ error: "messages is required" }, { status: 400 })
+            return NextResponse.json({ error: "缺少消息内容" }, { status: 400 })
         }
 
         // 获取最后一条用户消息
@@ -29,7 +29,7 @@ export async function POST(req: NextRequest) {
         })
 
         if (!response.ok) {
-            throw new Error(`Backend API error: ${response.statusText}`)
+            throw new Error(`后端 AI 接口异常（状态码 ${response.status}）`)
         }
 
         const data = await response.json()

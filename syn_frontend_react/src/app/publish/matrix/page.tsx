@@ -161,15 +161,15 @@ export default function PublishPage() {
       if (data.success) {
         const stats = data.data
         toast({
-          title: "Status check done",
-          description: `Checked ${stats?.checked || 0} accounts - Valid ${stats?.valid || 0} - Expired ${stats?.expired || 0}`
+          title: "状态检测完成",
+          description: `已检测 ${stats?.checked || 0} 个账号，正常 ${stats?.valid || 0} 个，失效 ${stats?.expired || 0} 个`
         })
         queryClient.invalidateQueries({ queryKey: ["accounts"] })
       } else {
-        toast({ title: "Status check failed", description: data.error, variant: "destructive" })
+        toast({ title: "状态检测失败", description: data.error, variant: "destructive" })
       }
     } catch (e) {
-      toast({ title: "Status check error", description: String(e), variant: "destructive" })
+      toast({ title: "状态检测出错", description: String(e), variant: "destructive" })
     } finally {
       setIsStatusChecking(false)
     }

@@ -7,7 +7,7 @@ export async function DELETE(request: Request) {
   const taskId = searchParams.get("task_id")
 
   if (!taskId) {
-    return NextResponse.json({ code: 400, msg: "task_id is required" }, { status: 400 })
+    return NextResponse.json({ code: 400, msg: "缺少任务 ID" }, { status: 400 })
   }
 
   try {
@@ -19,6 +19,6 @@ export async function DELETE(request: Request) {
     return NextResponse.json(payload, { status: response.status })
   } catch (error) {
     console.error("Failed to delete distribution task", error)
-    return NextResponse.json({ code: 500, msg: "Proxy error" }, { status: 500 })
+    return NextResponse.json({ code: 500, msg: "删除任务代理请求失败" }, { status: 500 })
   }
 }

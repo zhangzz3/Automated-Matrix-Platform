@@ -75,7 +75,7 @@ async def get_plan_detail(plan_id: str):
     """获取计划详情"""
     plan = campaign_manager.get_plan(plan_id)
     if not plan:
-        raise HTTPException(status_code=404, detail=f"Plan {plan_id} not found")
+        raise HTTPException(status_code=404, detail=f"未找到计划 {plan_id}")
     return {"status": "success", "result": {"success": True, "plan": plan}}
 
 
@@ -85,7 +85,7 @@ async def update_plan(plan_id: str, request: PlanUpdateRequest):
     update_data = request.dict(exclude_unset=True)
     result = campaign_manager.update_plan(plan_id, update_data)
     if not result.get("success"):
-        raise HTTPException(status_code=404, detail=f"Plan {plan_id} not found")
+        raise HTTPException(status_code=404, detail=f"未找到计划 {plan_id}")
     return {"status": "success", "result": result}
 
 
@@ -94,7 +94,7 @@ async def delete_plan(plan_id: str):
     """删除计划"""
     result = campaign_manager.delete_plan(plan_id)
     if not result.get("success"):
-        raise HTTPException(status_code=404, detail=f"Plan {plan_id} not found")
+        raise HTTPException(status_code=404, detail=f"未找到计划 {plan_id}")
     return {"status": "success", "result": result}
 
 
@@ -103,7 +103,7 @@ async def publish_plan(plan_id: str):
     """发布计划"""
     # 这里需要实现发布逻辑
     # 暂时返回成功
-    return {"status": "success", "message": f"Plan {plan_id} published"}
+    return {"status": "success", "message": f"计划 {plan_id} 已发布"}
 
 
 @router.get("/{plan_id}/packages")

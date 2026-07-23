@@ -35,7 +35,7 @@ export default function TrendsPage() {
         queryKey: ["accounts"],
         queryFn: async () => {
             const res = await fetch("/api/accounts?limit=1000")
-            if (!res.ok) throw new Error("Failed to fetch accounts")
+            if (!res.ok) throw new Error("获取账号列表失败")
             return res.json()
         },
         refetchInterval: 10000,
@@ -62,7 +62,7 @@ export default function TrendsPage() {
             const params = new URLSearchParams()
             accountIds.forEach((id) => params.append("accounts", id))
             const res = await fetch(`/api/analytics?${params}`)
-            if (!res.ok) throw new Error("Failed to fetch analytics")
+            if (!res.ok) throw new Error("获取趋势数据失败")
             return res.json()
         },
     })

@@ -42,7 +42,7 @@ export async function fetcher<T = any>(
     if (!response.ok) {
       throw new ApiError(
         response.status,
-        `HTTP error! status: ${response.status}`
+        `请求失败（状态码 ${response.status}）`
       )
     }
 
@@ -51,7 +51,7 @@ export async function fetcher<T = any>(
     // 兼容两种响应格式: {code: 200, msg, data} 和 {success: true, data}
     const isSuccess = result.code === 200 || result.success === true
     if (!isSuccess) {
-      const errorMsg = result.msg || result.message || "API request failed"
+      const errorMsg = result.msg || result.message || "接口请求失败"
       const errorCode = result.code || (result.success === false ? 400 : 500)
       throw new ApiError(errorCode, errorMsg, result.data)
     }
@@ -63,7 +63,7 @@ export async function fetcher<T = any>(
         return validated as T  // 返回整个验证后的对象，而不是只返回data字段
       } catch (error) {
         console.error("Schema validation failed:", error)
-        throw new ApiError(400, "Data validation failed", error)
+        throw new ApiError(400, "数据校验失败", error)
       }
     }
 
@@ -72,7 +72,7 @@ export async function fetcher<T = any>(
     if (error instanceof ApiError) {
       throw error
     }
-    throw new ApiError(500, error instanceof Error ? error.message : "Unknown error")
+    throw new ApiError(500, error instanceof Error ? error.message : "未知错误")
   }
 }
 
@@ -122,7 +122,7 @@ export async function uploadFile(file: File, filename?: string): Promise<string>
   // 兼容两种响应格式
   const isSuccess = result.code === 200 || result.success === true
   if (!isSuccess) {
-    const errorMsg = result.msg || result.message || "Upload failed"
+    const errorMsg = result.msg || result.message || "上传失败"
     const errorCode = result.code || 400
     throw new ApiError(errorCode, errorMsg)
   }

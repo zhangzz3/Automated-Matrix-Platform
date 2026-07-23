@@ -309,7 +309,7 @@ async def fetch_ip_from_url(
     会自动尝试解析返回内容中的 IP:Port
     """
     if not request.url:
-        raise HTTPException(status_code=400, detail="Missing API URL")
+        raise HTTPException(status_code=400, detail="缺少接口地址")
         
     # 1. 调用通用提取服务
     result = await proxy_fetcher.fetch_and_parse(request.url)

@@ -643,5 +643,5 @@ async def selenium_debug_capture(req: SeleniumDebugCaptureRequest):
             },
         }
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"capture failed: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"截图失败：{str(e)}")
 

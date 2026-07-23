@@ -346,7 +346,7 @@ ${userInput}
                 })
             })
 
-            if (!response.ok) throw new Error('AI generation failed')
+            if (!response.ok) throw new Error("AI 生成失败")
             const data = await response.json()
             const content = data.content || data.message || ''
 

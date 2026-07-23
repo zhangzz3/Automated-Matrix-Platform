@@ -68,7 +68,7 @@ def _get_worker_client():
 async def _new_login_session(platform: str, account_id: str) -> dict:
     platform = platform.lower()
     if platform not in PLATFORM_LOGIN_URL:
-        raise ValueError(f"Unsupported platform: {platform}")
+        raise ValueError(f"不支持的平台：{platform}")
 
     worker = _get_worker_client()
     from config.conf import PLAYWRIGHT_HEADLESS
@@ -103,7 +103,7 @@ async def login_start(req: LoginStartRequest):
         session = await _new_login_session(req.platform, req.account_id)
         return LoginStatusResponse(
             success=True,
-            message="login started",
+            message="登录流程已启动",
             qr_base64=session.get("qr_base64"),
             account_id=req.account_id,
         )
@@ -119,7 +119,7 @@ async def login_status(login_id: str):
     _cleanup_sessions()
     session = login_sessions.get(login_id)
     if not session:
-        raise HTTPException(status_code=404, detail="login session not found or expired")
+        raise HTTPException(status_code=404, detail="登录会话不存在或已过期")
 
     try:
         worker = _get_worker_client()

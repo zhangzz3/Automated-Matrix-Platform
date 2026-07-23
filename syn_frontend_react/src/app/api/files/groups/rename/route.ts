@@ -16,7 +16,7 @@ export async function POST(request: Request) {
   } catch (error) {
     console.error("Failed to rename group:", error)
     return NextResponse.json(
-      { success: false, message: "rename group failed" },
+      { success: false, message: "重命名分组失败" },
       { status: 502 }
     )
   }

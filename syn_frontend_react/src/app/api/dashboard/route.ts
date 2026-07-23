@@ -57,7 +57,7 @@ export async function GET() {
   } catch (error) {
     console.error("Failed to load dashboard data", error)
     return NextResponse.json(
-      { code: 500, msg: "failed to load dashboard", data: null },
+      { code: 500, msg: "加载仪表盘数据失败", data: null },
       { status: 500 }
     )
   }

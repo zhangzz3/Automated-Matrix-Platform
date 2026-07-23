@@ -287,7 +287,7 @@ export function TaskDrawer({ task, open, onOpenChange, onTaskUpdate }: TaskDrawe
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({ immediate, scheduledAt, accountId: targetAccountId }),
             })
-            if (!res.ok) throw new Error("Publish failed")
+            if (!res.ok) throw new Error("发布失败")
             return res.json()
         },
         onSuccess: () => {

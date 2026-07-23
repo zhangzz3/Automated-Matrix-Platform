@@ -8,7 +8,7 @@ async function request<T>(path: string, options?: RequestInit) {
   })
   if (!response.ok) {
     const text = await response.text()
-    throw new Error(text || `Request failed with ${response.status}`)
+    throw new Error(text || `请求失败（状态码 ${response.status}）`)
   }
   const data = (await response.json()) as T
   return { data }

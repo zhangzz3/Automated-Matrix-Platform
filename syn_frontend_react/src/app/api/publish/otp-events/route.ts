@@ -9,6 +9,6 @@ export async function GET() {
     return NextResponse.json(payload, { status: response.status })
   } catch (error) {
     console.error("Failed to fetch otp events", error)
-    return NextResponse.json({ code: 500, msg: "failed" }, { status: 500 })
+    return NextResponse.json({ code: 500, msg: "获取验证码事件失败" }, { status: 500 })
   }
 }

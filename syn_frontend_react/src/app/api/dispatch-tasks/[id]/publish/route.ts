@@ -5,7 +5,7 @@ import { backendBaseUrl } from "@/lib/env"
 export async function POST(request: Request, { params }: { params: Promise<{ id: string }> }) {
   const { id: taskId } = await params
   if (!taskId) {
-    return NextResponse.json({ code: 400, msg: "task id is required" }, { status: 400 })
+    return NextResponse.json({ code: 400, msg: "缺少任务 ID" }, { status: 400 })
   }
 
   try {
@@ -20,6 +20,6 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
     return NextResponse.json(payload, { status: response.status })
   } catch (error) {
     console.error("dispatch task publish proxy failed", error)
-    return NextResponse.json({ code: 500, msg: "Proxy error" }, { status: 500 })
+    return NextResponse.json({ code: 500, msg: "任务发布代理失败" }, { status: 500 })
   }
 }

@@ -14,7 +14,7 @@ export async function GET(_request: Request, { params }: { params: Promise<{ id:
     return NextResponse.json({ code: 200, msg: null, data: plan }, { status: 200 })
   } catch (error) {
     console.error("Failed to get plan", error)
-    return NextResponse.json({ code: 500, msg: "failed to get plan" }, { status: 500 })
+    return NextResponse.json({ code: 500, msg: "获取计划失败" }, { status: 500 })
   }
 }
 
@@ -32,7 +32,7 @@ export async function PUT(request: Request, { params }: { params: Promise<{ id: 
     return NextResponse.json(payload, { status: response.status })
   } catch (error) {
     console.error("Failed to update plan", error)
-    return NextResponse.json({ code: 500, msg: "failed to update plan" }, { status: 500 })
+    return NextResponse.json({ code: 500, msg: "更新计划失败" }, { status: 500 })
   }
 }
 
@@ -61,6 +61,6 @@ export async function DELETE(_request: Request, { params }: { params: Promise<{ 
     return NextResponse.json(payload, { status: response.status })
   } catch (error) {
     console.error("Failed to delete plan", error)
-    return NextResponse.json({ code: 500, msg: "failed to delete plan" }, { status: 500 })
+    return NextResponse.json({ code: 500, msg: "删除计划失败" }, { status: 500 })
   }
 }

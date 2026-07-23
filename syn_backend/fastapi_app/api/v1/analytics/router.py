@@ -448,7 +448,7 @@ async def _collect_bilibili_accounts(account_ids: Optional[List[str]] = None) ->
     try:
         from crawlers.bilibili.web.web_crawler import BilibiliWebCrawler  # type: ignore
     except Exception as exc:  # noqa: BLE001
-        raise HTTPException(status_code=500, detail=f"Bilibili crawler import failed: {exc}")
+        raise HTTPException(status_code=500, detail=f"B 站采集模块加载失败：{exc}")
 
     accounts = [
         acc for acc in cookie_manager.list_flat_accounts()
@@ -545,7 +545,7 @@ async def _collect_douyin_tiktok_accounts(
     try:
         from crawlers.douyin.web.web_crawler import DouyinWebCrawler  # type: ignore
     except Exception as exc:  # noqa: BLE001
-        raise HTTPException(status_code=500, detail=f"Douyin crawler import failed: {exc}")
+        raise HTTPException(status_code=500, detail=f"抖音采集模块加载失败：{exc}")
 
     accounts = [
         acc for acc in cookie_manager.list_flat_accounts()
@@ -763,7 +763,7 @@ async def _collect_local_collector_accounts(
     try:
         from myUtils.video_collector import collector
     except Exception as exc:  # noqa: BLE001
-        raise HTTPException(status_code=500, detail=f"Video collector import failed: {exc}")
+        raise HTTPException(status_code=500, detail=f"视频号采集模块加载失败：{exc}")
 
     return await collector.collect_all_accounts(
         account_ids=account_ids,

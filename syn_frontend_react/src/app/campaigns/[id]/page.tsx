@@ -24,7 +24,7 @@ export default function CampaignDetailPage() {
         queryKey: ["campaign", campaignId],
         queryFn: async () => {
             const res = await fetch(`/api/v1/campaigns/${campaignId}`)
-            if (!res.ok) throw new Error("Failed to fetch campaign")
+            if (!res.ok) throw new Error("获取计划失败")
             return res.json()
         },
     })
@@ -34,7 +34,7 @@ export default function CampaignDetailPage() {
         queryKey: ["campaign-tasks", campaignId],
         queryFn: async () => {
             const res = await fetch(`/api/v1/campaigns/${campaignId}/tasks`)
-            if (!res.ok) throw new Error("Failed to fetch tasks")
+            if (!res.ok) throw new Error("获取任务列表失败")
             return res.json()
         },
     })

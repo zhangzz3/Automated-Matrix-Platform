@@ -375,8 +375,8 @@ export class PlatformMetadataAdapter {
 
             case "tiktok":
                 return {
-                    title: "Daily moments worth sharing",
-                    description: "A quick slice of the day, captured for everyone who loves simple stories.",
+                    title: "值得分享的日常瞬间",
+                    description: "记录生活里的片段，分享给喜欢真实故事的人。",
                     tags: ["daily", "vlog", "life"]
                 }
 

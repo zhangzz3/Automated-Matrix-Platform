@@ -26,13 +26,13 @@ export async function invoke(
   if (!response.ok) {
     const error = await response.json().catch(() => ({}));
     throw new Error(
-      error?.message || `Request failed with status ${response.status}`
+      error?.message || `请求失败（状态码 ${response.status}）`
     );
   }
 
   const data = await response.json();
   if (data.status !== "success") {
-    throw new Error(data.message || "Unknown error");
+    throw new Error(data.message || "未知错误");
   }
   return data.result || data.scripts || data;
 }

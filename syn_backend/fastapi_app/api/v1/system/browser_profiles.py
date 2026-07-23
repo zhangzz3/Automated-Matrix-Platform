@@ -120,7 +120,7 @@ async def delete_profile(platform: str, account_id: str):
         account = cookie_manager.get_account_by_id(account_id)
         user_id = account.get("user_id") if account else None
         if not user_id:
-            raise HTTPException(status_code=400, detail="Missing user_id for account")
+            raise HTTPException(status_code=400, detail="账号缺少用户 ID")
         success = persistent_browser_manager.cleanup_user_data(account_id, platform, user_id=user_id)
 
         if success:

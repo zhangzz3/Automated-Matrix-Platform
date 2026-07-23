@@ -181,7 +181,7 @@ async def debug_cookie_extract(account_id: str):
         # 鑾峰彇璐﹀彿淇℃伅
         account = cookie_manager.get_account(account_id)
         if not account:
-            raise HTTPException(status_code=404, detail="Account not found")
+            raise HTTPException(status_code=404, detail="账号不存在")
         
         cookie_file = account.get('cookie_file')
         if not cookie_file:
@@ -192,7 +192,7 @@ async def debug_cookie_extract(account_id: str):
         cookie_path = Path(cookie_file)
         
         if not cookie_path.exists():
-            raise HTTPException(status_code=404, detail="Cookie file not found")
+            raise HTTPException(status_code=404, detail="账号登录文件不存在")
         
         with open(cookie_path, 'r', encoding='utf-8') as f:
             cookies = json.load(f)

@@ -19,7 +19,7 @@ export async function POST(request: Request) {
     const description = body.description || ""
     const filenames = Array.isArray(body.filenames) ? body.filenames : []
     if (!baseUrl || !apiKey || !task) {
-      return NextResponse.json({ error: "missing baseUrl/apiKey/task" }, { status: 400 })
+      return NextResponse.json({ error: "缺少接口地址、密钥或生成任务" }, { status: 400 })
     }
 
     const sys =
@@ -45,7 +45,7 @@ export async function POST(request: Request) {
     })
     const payload = await response.json().catch(() => ({}))
     if (!response.ok) {
-      return NextResponse.json({ error: payload?.error ?? "generate failed" }, { status: response.status })
+      return NextResponse.json({ error: payload?.error ?? "生成失败" }, { status: response.status })
     }
     const text: string = payload?.choices?.[0]?.message?.content || payload?.output_text || ""
     const result =
@@ -58,7 +58,7 @@ export async function POST(request: Request) {
             .slice(0, 10)
     return NextResponse.json({ data: result })
   } catch (error) {
-    return NextResponse.json({ error: "ai generate error" }, { status: 502 })
+    return NextResponse.json({ error: "AI 生成服务异常" }, { status: 502 })
   }
 }
 

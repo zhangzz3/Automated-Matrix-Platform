@@ -412,7 +412,7 @@ async def chat(request: ChatRequest):
                 messages.append({"role": "user", "content": request.message})
 
         if not messages:
-            raise HTTPException(status_code=400, detail="Message content is required")
+            raise HTTPException(status_code=400, detail="缺少消息内容")
 
         prompts_config = _load_ai_prompts_config()
         routing_config = prompts_config.get("routing", {}) if prompts_config else {}
@@ -515,7 +515,7 @@ async def agent_chat(request: ChatRequest):
             messages = request.context + messages
 
         if not messages:
-            raise HTTPException(status_code=400, detail="Message content is required")
+            raise HTTPException(status_code=400, detail="缺少消息内容")
 
         # 执行 Function Calling
         result = await service.call(
@@ -547,7 +547,7 @@ async def switch_provider(request: SwitchProviderRequest, ai_client=Depends(get_
             "current_status": status
         }
     else:
-        raise HTTPException(status_code=400, detail=f"Provider {request.provider} not found")
+        raise HTTPException(status_code=400, detail=f"未找到模型提供商 {request.provider}")
 
 
 @router.post("/switch-model")
@@ -558,11 +558,11 @@ async def switch_model(request: SwitchModelRequest, ai_client=Depends(get_ai_cli
         status = ai_client.model_manager.get_status()
         return {
             "status": "success",
-            "message": f"Switched to model {request.model}",
+            "message": f"已切换到模型 {request.model}",
             "current_status": status
         }
     else:
-        raise HTTPException(status_code=400, detail=f"Model {request.model} not found")
+        raise HTTPException(status_code=400, detail=f"未找到模型 {request.model}")
 
 
 @router.post("/add-provider")
@@ -577,11 +577,11 @@ async def add_provider(request: AddProviderRequest, ai_client=Depends(get_ai_cli
         status = ai_client.model_manager.get_status()
         return {
             "status": "success",
-            "message": f"Added provider {request.provider}",
+            "message": f"已添加模型提供商 {request.provider}",
             "current_status": status
         }
     else:
-        raise HTTPException(status_code=400, detail=f"Failed to add provider {request.provider}")
+        raise HTTPException(status_code=400, detail=f"添加模型提供商失败：{request.provider}")
 
 
 @router.post("/fetch-models")
@@ -593,7 +593,7 @@ async def fetch_models(request: FetchModelsRequest):
         provider = None
         if request.provider == "openai_compatible":
             if not request.base_url:
-                raise HTTPException(status_code=400, detail="Base URL is required for OpenAI Compatible provider")
+                raise HTTPException(status_code=400, detail="OpenAI 兼容模型提供商缺少接口地址")
             provider = OpenAICompatibleProvider(request.api_key, request.base_url)
         elif request.provider == "siliconflow":
             provider = SiliconFlowProvider(request.api_key)
@@ -603,7 +603,7 @@ async def fetch_models(request: FetchModelsRequest):
             provider = TongyiProvider(request.api_key)
             
         if not provider:
-            raise HTTPException(status_code=400, detail=f"Unknown provider {request.provider}")
+            raise HTTPException(status_code=400, detail=f"未知模型提供商 {request.provider}")
             
         result = await provider.test_connection()
         
@@ -617,7 +617,7 @@ async def fetch_models(request: FetchModelsRequest):
                  result["models"] = [m.to_dict() for m in models]
             return result
         else:
-             raise HTTPException(status_code=400, detail=result.get("error", "Connection failed"))
+             raise HTTPException(status_code=400, detail=result.get("error", "连接失败"))
              
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -635,7 +635,7 @@ async def remove_provider(request: RemoveProviderRequest, ai_client=Depends(get_
             "current_status": status
         }
     else:
-        raise HTTPException(status_code=400, detail=f"Provider {request.provider} not found")
+        raise HTTPException(status_code=400, detail=f"未找到模型提供商 {request.provider}")
 
 
 @router.post("/health-check")
@@ -1101,7 +1101,7 @@ async def generate_cover(request: GenerateCoverRequest):
             elif provider == "openai_compatible":
                 # OpenAI 兼容接口 (可用于方舟、硅基流动、Ollama等)
                 if not base_url:
-                    raise HTTPException(status_code=400, detail="OpenAI兼容接口需要配置 base_url")
+                    raise HTTPException(status_code=400, detail="OpenAI 兼容接口需要配置接口地址")
 
                 model = model_name or "dall-e-3"
 
@@ -1164,7 +1164,7 @@ async def generate_cover(request: GenerateCoverRequest):
             else:
                 raise HTTPException(
                     status_code=400,
-                    detail=f"不支持的提供商: {provider}"
+                    detail=f"不支持的提供商：{provider}"
                 )
                 
     except HTTPException:
@@ -1436,13 +1436,13 @@ async def test_model_connection(request: TestConnectionRequest):
             if not request.base_url:
                 raise HTTPException(
                     status_code=400,
-                    detail="base_url 是必需的参数，请提供 API 端点地址"
+                    detail="接口地址是必需的参数，请提供接口端点地址"
                 )
 
             if not request.model_name:
                 raise HTTPException(
                     status_code=400,
-                    detail="model_name 是必需的参数，请提供模型名称"
+                    detail="模型名称是必需的参数，请提供模型名称"
                 )
 
             base_url = request.base_url.rstrip('/')
@@ -1530,13 +1530,13 @@ async def test_model_connection(request: TestConnectionRequest):
             if not request.base_url:
                 raise HTTPException(
                     status_code=400,
-                    detail="base_url 是必需的参数，请提供 API 端点地址"
+                    detail="接口地址是必需的参数，请提供接口端点地址"
                 )
 
             if not request.model_name:
                 raise HTTPException(
                     status_code=400,
-                    detail="model_name 是必需的参数，请提供模型名称"
+                    detail="模型名称是必需的参数，请提供模型名称"
                 )
 
             async with httpx.AsyncClient(timeout=60.0) as client:
@@ -1623,13 +1623,13 @@ async def test_model_connection(request: TestConnectionRequest):
             if not request.base_url:
                 raise HTTPException(
                     status_code=400,
-                    detail="base_url 是必需的参数，请提供 API 端点地址"
+                    detail="接口地址是必需的参数，请提供接口端点地址"
                 )
 
             if not request.model_name:
                 raise HTTPException(
                     status_code=400,
-                    detail="model_name 是必需的参数，请提供模型名称"
+                    detail="模型名称是必需的参数，请提供模型名称"
                 )
 
             # 尝试访问models端点验证认证
@@ -1690,7 +1690,7 @@ async def test_model_connection(request: TestConnectionRequest):
                         elif response.status_code == 401:
                             raise HTTPException(
                                 status_code=401,
-                                detail="API Key 无效，请检查"
+                                detail="接口密钥无效，请检查"
                             )
                         else:
                             return {
@@ -1703,7 +1703,7 @@ async def test_model_connection(request: TestConnectionRequest):
                 except httpx.ConnectError:
                     raise HTTPException(
                         status_code=503,
-                        detail="无法连接到 API 端点，请检查 base_url"
+                        detail="无法连接到接口端点，请检查接口地址"
                     )
 
         elif request.service_type == "tikhub":
@@ -1727,7 +1727,7 @@ async def test_model_connection(request: TestConnectionRequest):
                     "note": "已通过微信视频号热词接口验证授权",
                 }
             if response.status_code in {401, 403}:
-                raise HTTPException(status_code=response.status_code, detail="TikHub API Key 无效或无权限")
+                raise HTTPException(status_code=response.status_code, detail="TikHub 接口密钥无效或无权限")
 
             raise HTTPException(
                 status_code=response.status_code,
@@ -1739,13 +1739,13 @@ async def test_model_connection(request: TestConnectionRequest):
             if not request.base_url:
                 raise HTTPException(
                     status_code=400,
-                    detail="base_url 是必需的参数，请提供 API 端点地址"
+                    detail="接口地址是必需的参数，请提供接口端点地址"
                 )
 
             if not request.model_name:
                 raise HTTPException(
                     status_code=400,
-                    detail="model_name 是必需的参数，请提供模型名称"
+                    detail="模型名称是必需的参数，请提供模型名称"
                 )
 
             async with httpx.AsyncClient(timeout=30.0) as client:
@@ -1800,7 +1800,7 @@ async def test_model_connection(request: TestConnectionRequest):
                         elif response.status_code == 401:
                             raise HTTPException(
                                 status_code=401,
-                                detail="Runway API Key 无效"
+                                detail="Runway 接口密钥无效"
                             )
                     else:
                         # 其他视频生成服务
@@ -1814,7 +1814,7 @@ async def test_model_connection(request: TestConnectionRequest):
                 except httpx.ConnectError:
                     raise HTTPException(
                         status_code=503,
-                        detail="无法连接到 API 端点，请检查 base_url"
+                        detail="无法连接到接口端点，请检查接口地址"
                     )
 
         else:
@@ -1828,12 +1828,12 @@ async def test_model_connection(request: TestConnectionRequest):
     except httpx.TimeoutException:
         raise HTTPException(
             status_code=504,
-            detail="❌ 连接超时，请检查网络或 API 端点地址是否正确"
+            detail="连接超时，请检查网络或接口端点地址是否正确"
         )
     except httpx.ConnectError:
         raise HTTPException(
             status_code=503,
-            detail="❌ 无法连接到 API 端点，请检查 base_url 是否正确"
+            detail="无法连接到接口端点，请检查接口地址是否正确"
         )
     except Exception as e:
         raise HTTPException(
@@ -2072,7 +2072,7 @@ async def speech_recognition(request: SpeechRecognitionRequest):
                 else:
                     raise HTTPException(
                         status_code=400,
-                        detail=f"不支持的提供商: {provider}"
+                        detail=f"不支持的提供商：{provider}"
                     )
 
             duration = time.time() - start_time
@@ -2227,7 +2227,7 @@ async def generate_video(request: VideoGenerationRequest):
             else:
                 raise HTTPException(
                     status_code=400,
-                    detail=f"不支持的提供商: {provider}"
+                    detail=f"不支持的提供商：{provider}"
                 )
 
     except HTTPException:

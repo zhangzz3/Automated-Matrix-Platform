@@ -56,7 +56,7 @@ export function PresetManagement({ onSelect }: PresetManagementProps) {
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify(data),
             })
-            if (!res.ok) throw new Error("Failed to create preset")
+            if (!res.ok) throw new Error("创建预设失败")
             return res.json()
         },
         onSuccess: () => {
@@ -80,7 +80,7 @@ export function PresetManagement({ onSelect }: PresetManagementProps) {
     const deleteMutation = useMutation({
         mutationFn: async (presetId: number) => {
             const res = await fetch(`/api/publish-presets/${presetId}`, { method: "DELETE" })
-            if (!res.ok) throw new Error("Failed to delete")
+            if (!res.ok) throw new Error("删除失败")
             return res.json()
         },
         onSuccess: () => {

@@ -193,7 +193,7 @@ export default function PlatformVideosPage() {
             params.append("limit", "50")
 
             const res = await fetch(`/api/analytics/videos?${params}`)
-            if (!res.ok) throw new Error("Failed to fetch videos")
+            if (!res.ok) throw new Error("获取视频列表失败")
             return res.json()
         },
         refetchInterval: 30000,

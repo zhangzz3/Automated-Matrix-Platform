@@ -22,7 +22,7 @@ async def list_scripts():
 async def run_scripts(request: RunScriptRequest):
     """Execute a whitelisted script with optional args."""
     if not request.name:
-        raise HTTPException(status_code=400, detail="name is required")
+        raise HTTPException(status_code=400, detail="缺少名称")
 
     try:
         result = run_script(request.name, request.args if isinstance(request.args, list) else [])

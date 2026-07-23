@@ -10,7 +10,7 @@ export async function GET() {
     })
 
     if (!res.ok) {
-      return NextResponse.json({ code: res.status, msg: "Failed to fetch tasks", data: [] }, { status: res.status })
+      return NextResponse.json({ code: res.status, msg: "获取任务列表失败", data: [] }, { status: res.status })
     }
 
     const payload = await res.json()
@@ -18,6 +18,6 @@ export async function GET() {
     return NextResponse.json(payload, { status: res.status })
   } catch (error) {
     console.error("distribution task proxy failed", error)
-    return NextResponse.json({ code: 500, msg: "Proxy error", data: [] }, { status: 500 })
+    return NextResponse.json({ code: 500, msg: "任务代理请求失败", data: [] }, { status: 500 })
   }
 }

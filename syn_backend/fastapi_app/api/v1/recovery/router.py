@@ -18,7 +18,7 @@ class RecoveryCollectRequest(BaseModel):
 def _require_client():
     client = get_tikhub_client()
     if not client:
-        raise HTTPException(status_code=400, detail="TikHub API key not configured")
+        raise HTTPException(status_code=400, detail="TikHub 接口密钥未配置")
     return client
 
 

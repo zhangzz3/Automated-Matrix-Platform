@@ -27,7 +27,7 @@ export async function GET() {
   try {
     const response = await fetch(`${backendBaseUrl}/api/v1/accounts/`, { cache: "no-store" })
     if (!response.ok) {
-      throw new Error(`Backend responded with ${response.status}`)
+      throw new Error(`后端服务返回异常（状态码 ${response.status}）`)
     }
 
     const payload = await response.json()
@@ -86,7 +86,7 @@ export async function GET() {
     })
   } catch (error) {
     console.error("Failed to load accounts from backend:", error)
-    return NextResponse.json({ code: 500, msg: "Failed to load accounts", data: [] }, { status: 500 })
+    return NextResponse.json({ code: 500, msg: "加载账号失败", data: [] }, { status: 500 })
   }
 }
 
@@ -95,7 +95,7 @@ export async function DELETE(request: Request) {
   const id = searchParams.get("id")
 
   if (!id) {
-    return NextResponse.json({ error: "Missing account ID" }, { status: 400 })
+    return NextResponse.json({ error: "缺少账号 ID" }, { status: 400 })
   }
 
   try {
@@ -105,12 +105,12 @@ export async function DELETE(request: Request) {
       cache: "no-store",
     })
     if (!response.ok) {
-      throw new Error(`Backend responded with ${response.status}`)
+      throw new Error(`后端服务返回异常（状态码 ${response.status}）`)
     }
     const payload = await response.json()
     return NextResponse.json(payload)
   } catch (error) {
     console.error("Failed to delete account:", error)
-    return NextResponse.json({ error: "Failed to delete account" }, { status: 500 })
+    return NextResponse.json({ error: "删除账号失败" }, { status: 500 })
   }
 }

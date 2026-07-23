@@ -15,6 +15,6 @@ export async function POST(request: Request) {
     return NextResponse.json(data, { status: response.status })
   } catch (error) {
     console.error("Failed to proxy batch publish:", error)
-    return NextResponse.json({ detail: "Failed to proxy batch publish" }, { status: 500 })
+    return NextResponse.json({ detail: "提交批量发布失败" }, { status: 500 })
   }
 }

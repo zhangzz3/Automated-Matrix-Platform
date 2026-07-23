@@ -165,7 +165,7 @@ export async function POST(request: Request) {
     const tasks: PublishTask[] = Array.isArray(body?.tasks) ? body.tasks : []
 
     if (!tasks.length) {
-      return NextResponse.json({ error: "tasks array is required" }, { status: 400 })
+      return NextResponse.json({ error: "缺少任务列表" }, { status: 400 })
     }
 
     const sanitized = normalizeTasks(tasks).filter(
@@ -173,7 +173,7 @@ export async function POST(request: Request) {
     )
 
     if (!sanitized.length) {
-      return NextResponse.json({ error: "No valid publish tasks" }, { status: 400 })
+      return NextResponse.json({ error: "没有可执行的发布任务" }, { status: 400 })
     }
 
     const response = await fetch(`${backendBaseUrl}/api/v1/publish/batch`, {
@@ -186,6 +186,6 @@ export async function POST(request: Request) {
     return NextResponse.json(payload, { status: response.status })
   } catch (error) {
     console.error("Failed to dispatch publish tasks:", error)
-    return NextResponse.json({ error: "Failed to dispatch publish tasks" }, { status: 500 })
+    return NextResponse.json({ error: "提交发布任务失败" }, { status: 500 })
   }
 }

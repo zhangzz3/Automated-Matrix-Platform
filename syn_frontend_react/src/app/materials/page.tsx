@@ -230,7 +230,7 @@ function MaterialsPageContent() {
         })
         await refetch()
       } else {
-        throw new Error(result.data?.message || `Sync failed (${result.status})`)
+        throw new Error(result.data?.message || `同步失败（状态码 ${result.status}）`)
       }
     } catch (error: any) {
       console.error("sync failed", error)
@@ -915,7 +915,7 @@ function MaterialsPageContent() {
                 cover_image: updatedData.cover_image
               })
             })
-            if (!response.ok) throw new Error('update failed')
+            if (!response.ok) throw new Error("更新素材失败")
 
             toast({
               variant: 'success',
