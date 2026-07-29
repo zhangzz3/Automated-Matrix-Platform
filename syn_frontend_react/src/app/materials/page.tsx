@@ -373,8 +373,8 @@ function MaterialsPageContent() {
       setUploadDialogOpen(false)
       toast({ variant: 'success', title: '上传成功' })
       await refetch()
-    } catch (error) {
-      toast({ variant: 'destructive', title: '上传失败' })
+    } catch (error: any) {
+      toast({ variant: 'destructive', title: '上传失败', description: error?.message || String(error) })
     } finally {
       setUploading(false)
     }

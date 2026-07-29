@@ -9,7 +9,7 @@ async function proxy(request: NextRequest, context: { params: Promise<{ path?: s
     const query = request.nextUrl.searchParams.toString()
     const target = `${backendBaseUrl}/api/v1/comment-replies/${path}${query ? `?${query}` : ""}`
     const method = request.method.toUpperCase()
-    const body = method === "GET" || method === "HEAD" ? undefined : await request.text()
+    const body = method === "GET" || method === "HEAD" ? undefined : (await request.text()) || undefined
 
     const response = await fetch(target, {
       method,

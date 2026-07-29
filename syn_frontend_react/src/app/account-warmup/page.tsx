@@ -8,7 +8,6 @@ import {
   ChevronRight,
   Bookmark,
   Eye,
-  ExternalLink,
   Heart,
   Link2,
   ListChecks,
@@ -554,11 +553,6 @@ const platformLabels: Record<WarmupPlatform, string> = {
   xiaohongshu: "小红书",
 }
 
-const platformOpenUrls: Record<WarmupPlatform, string> = {
-  douyin: "https://creator.douyin.com/creator-micro/home",
-  xiaohongshu: "https://creator.xiaohongshu.com",
-}
-
 const recordPageSizeOptions = [10, 20, 50]
 
 function platformLabel(platform?: string) {
@@ -778,6 +772,26 @@ function AccountWarmupPageContent() {
     () => accounts.filter((account) => !bindingByAccountId.has(account.account_id)),
     [accounts, bindingByAccountId],
   )
+
+  const groupedUnboundAccounts = useMemo(() => {
+    const map: Record<string, WarmupAccount[]> = {}
+    for (const acc of unboundAccounts) {
+      const p = acc.platform || "other"
+      if (!map[p]) map[p] = []
+      map[p].push(acc)
+    }
+    return Object.entries(map).sort(([a], [b]) => a.localeCompare(b))
+  }, [unboundAccounts])
+
+  const groupedBindings = useMemo(() => {
+    const map: Record<string, Binding[]> = {}
+    for (const b of bindings) {
+      const p = b.platform || "other"
+      if (!map[p]) map[p] = []
+      map[p].push(b)
+    }
+    return Object.entries(map).sort(([a], [b]) => a.localeCompare(b))
+  }, [bindings])
   const bindingPageSize = 10
   const bindingTotalPages = Math.max(1, Math.ceil(bindings.length / bindingPageSize))
   const safeBindingPage = Math.min(bindingPage, bindingTotalPages)
@@ -1412,44 +1426,49 @@ function AccountWarmupPageContent() {
                       </div>
                     </div>
                     <div className="max-h-64 divide-y divide-white/10 overflow-auto">
-                      {accounts.map((account) => {
-                        const existingBinding = bindingByAccountId.get(account.account_id)
-                        const checked = bindingAccountIds.includes(account.account_id)
-                        return (
-                          <label
-                            key={account.account_id}
-                            className={cn(
-                              "flex cursor-pointer items-center gap-3 px-3 py-3 text-sm",
-                              existingBinding && "cursor-not-allowed opacity-50",
-                            )}
-                          >
-                            <Checkbox
-                              checked={checked}
-                              disabled={Boolean(existingBinding)}
-                              onCheckedChange={(value) => {
-                                if (existingBinding) return
-                                setBindingAccountIds((current) =>
-                                  value === true
-                                    ? Array.from(new Set([...current, account.account_id]))
-                                    : current.filter((id) => id !== account.account_id),
-                                )
-                              }}
-                            />
-                            <div className="min-w-0 flex-1">
-                              <div className="truncate font-medium text-white">
-                                [{platformLabel(account.platform)}] {account.name}
-                              </div>
-                              <div className="truncate text-xs text-white/45">{account.user_id || account.account_id}</div>
-                            </div>
-                            {existingBinding && (
-                              <Badge variant="outline" className="border-white/10 text-white/55">
-                                已关联 {existingBinding.persona_name}
-                              </Badge>
-                            )}
-                          </label>
-                        )
-                      })}
-                      {accounts.length === 0 && <div className="px-3 py-8 text-center text-sm text-white/45">暂无可关联账号</div>}
+                      {groupedUnboundAccounts.map(([platform, accs]) => (
+                        <div key={platform}>
+                          <div className="sticky top-0 bg-black/60 px-3 py-1.5 text-xs font-medium text-white/50">
+                            {platformLabel(platform)}
+                          </div>
+                          {accs.map((account) => {
+                            const existingBinding = bindingByAccountId.get(account.account_id)
+                            const checked = bindingAccountIds.includes(account.account_id)
+                            return (
+                              <label
+                                key={account.account_id}
+                                className={cn(
+                                  "flex cursor-pointer items-center gap-3 px-3 py-3 text-sm",
+                                  existingBinding && "cursor-not-allowed opacity-50",
+                                )}
+                              >
+                                <Checkbox
+                                  checked={checked}
+                                  disabled={Boolean(existingBinding)}
+                                  onCheckedChange={(value) => {
+                                    if (existingBinding) return
+                                    setBindingAccountIds((current) =>
+                                      value === true
+                                        ? Array.from(new Set([...current, account.account_id]))
+                                        : current.filter((id) => id !== account.account_id),
+                                    )
+                                  }}
+                                />
+                                <div className="min-w-0 flex-1">
+                                  <div className="truncate font-medium text-white">{account.name}</div>
+                                  <div className="truncate text-xs text-white/45">{account.user_id || account.account_id}</div>
+                                </div>
+                                {existingBinding && (
+                                  <Badge variant="outline" className="border-white/10 text-white/55">
+                                    已关联 {existingBinding.persona_name}
+                                  </Badge>
+                                )}
+                              </label>
+                            )
+                          })}
+                        </div>
+                      ))}
+                      {unboundAccounts.length === 0 && <div className="px-3 py-8 text-center text-sm text-white/45">暂无可关联账号</div>}
                     </div>
                   </div>
                 </Field>
@@ -1633,30 +1652,37 @@ function AccountWarmupPageContent() {
                     </div>
                   </div>
                   <div className="max-h-[52vh] divide-y divide-white/10 overflow-auto">
-                    {bindings.map((binding) => {
-                      const running = runningAccountIds.has(binding.account_id)
-                      const checked = selectedStartBindingIds.includes(binding.id)
-                      return (
-                        <label
-                          key={binding.id}
-                          className={cn(
-                            "flex cursor-pointer items-center gap-3 px-3 py-3 text-sm",
-                            running && "cursor-not-allowed opacity-50",
-                          )}
-                        >
-                          <Checkbox
-                            checked={checked}
-                            disabled={running}
-                            onCheckedChange={(value) => toggleStartBinding(binding, value === true)}
-                          />
-                          <div className="min-w-0 flex-1">
-                            <div className="truncate font-medium text-white">{binding.account?.name || binding.account_name}</div>
-                            <div className="truncate text-xs text-white/45">{binding.persona?.name || binding.persona_name}</div>
-                          </div>
-                          {running && <Badge className="bg-blue-500/15 text-blue-200">运行中</Badge>}
-                        </label>
-                      )
-                    })}
+                    {groupedBindings.map(([platform, bindingList]) => (
+                      <div key={platform}>
+                        <div className="sticky top-0 bg-black/60 px-3 py-1.5 text-xs font-medium text-white/50">
+                          {platformLabel(platform)}
+                        </div>
+                        {bindingList.map((binding) => {
+                          const running = runningAccountIds.has(binding.account_id)
+                          const checked = selectedStartBindingIds.includes(binding.id)
+                          return (
+                            <label
+                              key={binding.id}
+                              className={cn(
+                                "flex cursor-pointer items-center gap-3 px-3 py-3 text-sm",
+                                running && "cursor-not-allowed opacity-50",
+                              )}
+                            >
+                              <Checkbox
+                                checked={checked}
+                                disabled={running}
+                                onCheckedChange={(value) => toggleStartBinding(binding, value === true)}
+                              />
+                              <div className="min-w-0 flex-1">
+                                <div className="truncate font-medium text-white">{binding.account?.name || binding.account_name}</div>
+                                <div className="truncate text-xs text-white/45">{binding.persona?.name || binding.persona_name}</div>
+                              </div>
+                              {running && <Badge className="bg-blue-500/15 text-blue-200">运行中</Badge>}
+                            </label>
+                          )
+                        })}
+                      </div>
+                    ))}
                     {bindings.length === 0 && (
                       <div className="px-3 py-8 text-center text-sm text-white/45">请先关联账号与人设</div>
                     )}
@@ -1926,15 +1952,6 @@ function AccountWarmupPageContent() {
                         </Badge>
                       </TableCell>
                       <TableCell className="space-x-2 text-right">
-                        <Button
-                          variant="outline"
-                          size="sm"
-                          className="gap-1"
-                          onClick={() => window.open(platformOpenUrls[record.platform] || record.search_url, "_blank", "noopener,noreferrer")}
-                        >
-                          <ExternalLink className="h-4 w-4" />
-                          打开
-                        </Button>
                         {(record.status === "running" || isQueuedRecord(record)) && (
                           <Button size="sm" variant="destructive" className="gap-1" onClick={() => cancelRecord(record.id)}>
                             <Trash2 className="h-4 w-4" />

@@ -33,6 +33,7 @@ import { cn } from "@/lib/utils"
 import { DatePicker } from "@/components/ui/date-picker"
 import { TimePicker } from "@/components/ui/time-picker"
 import { Badge } from "@/components/ui/badge"
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { ScrollArea } from "@/components/ui/scroll-area"
 // 🆕 NEW: Import new components
 import AssignmentStrategySelector from "./components/AssignmentStrategySelector"
@@ -257,10 +258,27 @@ export default function PublishPage() {
 
   const [materialPickerOpen, setMaterialPickerOpen] = useState(false)
   const [materialKeyword, setMaterialKeyword] = useState("")
+  const [materialGroupFilter, setMaterialGroupFilter] = useState<string>("all")
   const [editingMaterialId, setEditingMaterialId] = useState<string | null>(null)
   const [firstFrameById, setFirstFrameById] = useState<Record<string, string>>({})
   const [accountDrawerOpen, setAccountDrawerOpen] = useState(false)
   const [accountSearchKeyword, setAccountSearchKeyword] = useState("")
+
+  // 提取素材分组列表
+  const materialGroups = useMemo(() => {
+    const groups = new Set<string>()
+    for (const m of materials) {
+      const g = (m as any).group || ""
+      if (g) groups.add(g)
+    }
+    return Array.from(groups).sort()
+  }, [materials])
+
+  const filterMaterial = useCallback((m: Material) => {
+    const matchKeyword = m.filename.toLowerCase().includes(materialKeyword.toLowerCase())
+    const matchGroup = materialGroupFilter === "all" || ((m as any).group || "") === materialGroupFilter
+    return matchKeyword && matchGroup
+  }, [materialKeyword, materialGroupFilter])
 
   const renderMaterialPreview = useCallback((material: Material, iconClassName = "w-6 h-6 text-white/20") => {
     const id = String(material.id)
@@ -357,12 +375,12 @@ export default function PublishPage() {
   useEffect(() => {
     if (!materialPickerOpen) return
     const visible = materials
-      .filter((m) => m.filename.toLowerCase().includes(materialKeyword.toLowerCase()))
+      .filter(filterMaterial)
       .slice(0, 32)
       .map((m) => String(m.id))
     if (visible.length === 0) return
     ensureFirstFrames(visible)
-  }, [materialPickerOpen, materialKeyword, materials, ensureFirstFrames])
+  }, [materialPickerOpen, materialKeyword, materialGroupFilter, materials, ensureFirstFrames])
   const [materialMetadata, setMaterialMetadata] = useState<Record<string, MaterialMetadata>>({})
   const [isGeneratingAI, setIsGeneratingAI] = useState(false)
 
@@ -1578,11 +1596,24 @@ export default function PublishPage() {
               value={materialKeyword}
               onChange={(e) => setMaterialKeyword(e.target.value)}
             />
+            {materialGroups.length > 0 && (
+              <Select value={materialGroupFilter} onValueChange={setMaterialGroupFilter}>
+                <SelectTrigger className="w-36 bg-black/20 border-white/10 text-white">
+                  <SelectValue placeholder="分组" />
+                </SelectTrigger>
+                <SelectContent className="bg-neutral-800 border-white/10 text-white">
+                  <SelectItem value="all">全部分组</SelectItem>
+                  {materialGroups.map(g => (
+                    <SelectItem key={g} value={g}>{g}</SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            )}
           </div>
           <ScrollArea className="h-[400px]">
             <div className="grid grid-cols-4 gap-4">
               {materials
-                .filter(m => m.filename.toLowerCase().includes(materialKeyword.toLowerCase()))
+                .filter(filterMaterial)
                 .map(m => {
                   const isSelected = plan.materials.includes(String(m.id))
                   return (
@@ -1604,6 +1635,11 @@ export default function PublishPage() {
                       {renderMaterialPreview(m, "w-8 h-8 text-white/20")}
                       <div className="absolute inset-x-0 bottom-0 p-2 bg-gradient-to-t from-black/80 to-transparent">
                         <p className="text-xs text-white truncate">{m.filename}</p>
+                        {(m as any).group && (
+                          <Badge variant="outline" className="mt-1 rounded-md text-[10px] border-white/10 text-white/60 px-1.5 py-0">
+                            {(m as any).group}
+                          </Badge>
+                        )}
                       </div>
                       {isSelected && (
                         <div className="absolute top-2 right-2 bg-black text-white rounded-full p-1">

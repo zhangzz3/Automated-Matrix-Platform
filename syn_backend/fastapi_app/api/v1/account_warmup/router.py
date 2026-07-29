@@ -2470,6 +2470,100 @@ async def _assist_actions(page: Any, rules: Dict[str, Any], counts: Dict[str, in
                 await _human_delay(page, 900, 2200)
 
 
+async def _detect_phone_verification(page: Any) -> bool:
+    """Detect if a phone verification popup is visible on the current page."""
+    verification_keywords = [
+        "手机验证", "短信验证", "安全验证", "验证手机号", "手机号验证",
+        "verify", "verification", "phone",
+    ]
+    for keyword in verification_keywords:
+        try:
+            el = page.locator(f'text="{keyword}"').first
+            if await el.count() > 0 and await el.is_visible():
+                return True
+        except Exception:
+            continue
+
+    # Check for verification input fields
+    input_selectors = [
+        'input[placeholder*="验证码"]',
+        'input[placeholder*="短信"]',
+        'input[placeholder*="手机号"]',
+        'input[type="text"][maxlength="6"]',
+        'input[type="text"][maxlength="4"]',
+    ]
+    for sel in input_selectors:
+        try:
+            inp = page.locator(sel).first
+            if await inp.count() > 0 and await inp.is_visible():
+                return True
+        except Exception:
+            continue
+
+    return False
+
+
+async def _wait_for_verification_passed(
+    page: Any, record_id: str, deadline: float, check_interval: float = 5.0
+) -> bool:
+    """Poll until phone verification popup disappears or deadline exceeded."""
+    while time.monotonic() < deadline:
+        if _record_status(record_id) == "cancelled":
+            return False
+        try:
+            if not await _detect_phone_verification(page):
+                logger.info(f"[AccountWarmup] verification passed for record={record_id}")
+                return True
+        except Exception:
+            pass
+        _update_record_fields(
+            record_id,
+            content_note=f"检测到手机验证弹窗，已暂停养号，请手动完成验证（{int(deadline - time.monotonic())}秒后自动放弃）",
+        )
+        await asyncio.sleep(check_interval)
+    return False
+
+
+async def _check_and_handle_verification(
+    page: Any, record_id: str, deadline: float
+) -> None:
+    """Check for phone verification after actions; pause and wait if detected."""
+    try:
+        if not await _detect_phone_verification(page):
+            return
+    except Exception:
+        return
+
+    logger.warning(f"[AccountWarmup] phone verification detected for record={record_id}, pausing...")
+    _update_record_fields(
+        record_id,
+        status="phone_verification_required",
+        summary="需要手机验证，养号已暂停",
+        content_note="检测到手机验证弹窗，养号已暂停，请手动完成验证后自动恢复",
+    )
+
+    # Wait up to 5 minutes for user to complete verification
+    verification_deadline = min(deadline, time.monotonic() + 300)
+    passed = await _wait_for_verification_passed(page, record_id, verification_deadline)
+
+    if passed:
+        _update_record_fields(
+            record_id,
+            status="running",
+            summary="自动辅助执行已恢复",
+            content_note="手机验证已通过，养号自动恢复",
+        )
+    else:
+        _update_record_fields(
+            record_id,
+            status="failed",
+            summary="手机验证超时，养号已停止",
+            content_note="手机验证等待超时，请重新开始养号",
+            finished_at=_now(),
+        )
+        raise RuntimeError("手机验证等待超时，养号已停止")
+
+
 async def _execute_xiaohongshu_warmup(
     *,
     page: Any,
@@ -2779,6 +2873,7 @@ async def _execute_warmup_record(record_id: str) -> None:
             await _human_delay(page, 300, 1500)
             await _assist_actions(page, rules, counts)
             _update_record_fields(record_id, action_counts=counts)
+            await _check_and_handle_verification(page, record_id, deadline)
             videos_in_keyword += 1
 
             if videos_in_keyword >= switch_after and len(keyword_list) > 1 and time.monotonic() < deadline:
