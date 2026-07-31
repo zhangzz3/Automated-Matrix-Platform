@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from pathlib import Path
 from typing import Any, Dict, Optional
 
 from ..base import BasePlatform
@@ -34,7 +35,18 @@ class KuaishouUpload(BasePlatform):
         from uploader.ks_uploader.main import KSVideo
 
         account_file = resolve_cookie_file(account_file)
-        file_path = resolve_video_file(file_path)
+        content_type = kwargs.get("content_type") or "video"
+        image_paths = kwargs.get("image_paths") or []
+        if content_type == "image":
+            image_paths = [resolve_video_file(path) for path in image_paths if path]
+            if not image_paths:
+                raise ValueError("快手图文发布缺少图片素材")
+            missing = [path for path in image_paths if not Path(path).exists()]
+            if missing:
+                raise FileNotFoundError(f"快手图文图片文件不存在: {missing}")
+            file_path = image_paths[0]
+        else:
+            file_path = resolve_video_file(file_path)
 
         publish_value: Any = 0
         if publish_date:
@@ -72,9 +84,17 @@ class KuaishouUpload(BasePlatform):
                         f"快手定时发布时间不能超过14天，当前距离: {int(time_diff / 86400)}天"
                     )
 
-        # 快手只有一个输入框，_fill_title_and_topics 会自动组合：标题 + \n + 标签
-        # 不需要在这里拼接 description
-        uploader = KSVideo(title, file_path, tags or [], publish_value, account_file)
+        uploader = KSVideo(
+            title,
+            file_path,
+            tags or [],
+            publish_value,
+            account_file,
+            content_type=content_type,
+            image_paths=image_paths,
+            description=description or "",
+            proxy=kwargs.get("proxy"),
+        )
         await uploader.main()
 
         return {"success": True, "message": "上传成功"}

@@ -4,6 +4,7 @@ from datetime import datetime
 from utils.playwright_provider import Playwright, async_playwright
 import os
 import asyncio
+import re
 
 from config.conf import LOCAL_CHROME_PATH
 from utils.base_social_media import set_init_script, HEADLESS_FLAG
@@ -398,6 +399,79 @@ async def _fill_title_and_topics(page, title: str, topics: list) -> bool:
     return False
 
 
+async def _fill_image_description(page, title: str, description: str, topics: list) -> bool:
+    """填写快手图文作品描述，兼容 Vue contenteditable 编辑器。"""
+    title_value = (title or "").strip()
+    description_value = (description or "").strip()
+    cleaned_topics = list(dict.fromkeys(
+        str(topic).strip().lstrip("#")
+        for topic in (topics or [])
+        if str(topic).strip()
+    ))[:3]
+
+    # 兼容旧任务：部分历史任务已把标题和话题合并进 description，
+    # 这里先移除它们，避免上传器再次拼接造成重复。
+    if title_value:
+        while description_value.startswith(title_value):
+            description_value = description_value[len(title_value):].lstrip(" \t\r\n")
+    for topic in cleaned_topics:
+        description_value = re.sub(
+            rf"(?<!\S)#{re.escape(topic)}(?=\s|$)",
+            " ",
+            description_value,
+            flags=re.IGNORECASE,
+        )
+    description_value = re.sub(r"\s+", " ", description_value).strip()
+
+    parts = [part for part in (title_value, description_value) if part]
+    if cleaned_topics:
+        parts.append(" ".join(f"#{topic}" for topic in cleaned_topics))
+    content = "\n".join(parts).strip()
+    if not content:
+        kuaishou_logger.warning("[快手图文] 标题、描述和话题均为空，跳过填充")
+        return False
+
+    selectors = [
+        "#work-description-edit[contenteditable='true']",
+        "div[contenteditable='true'][placeholder*='话题']",
+        "div[contenteditable='true']",
+    ]
+    for selector in selectors:
+        try:
+            editor = page.locator(selector)
+            if await editor.count() == 0 or not await editor.first.is_visible():
+                continue
+            editor = editor.first
+
+            # 快手的 contenteditable 编辑器可能把 fill() 触发的 input 事件
+            # 当作追加操作。先清空，再写入，并校验最终文本，避免标题/话题重复。
+            await editor.click()
+            await editor.press("Control+A")
+            await editor.press("Backspace")
+            await editor.fill(content)
+            actual = (await editor.inner_text()).strip()
+            if actual != content:
+                kuaishou_logger.warning(
+                    f"[快手图文] 编辑器内容校验不一致，执行一次键盘重写: "
+                    f"expected={content!r}, actual={actual!r}"
+                )
+                await editor.press("Control+A")
+                await editor.press("Backspace")
+                await editor.type(content)
+                actual = (await editor.inner_text()).strip()
+
+            if actual == content:
+                kuaishou_logger.success(f"[快手图文] 作品描述填充成功: {selector}")
+                return True
+            kuaishou_logger.warning(
+                f"[快手图文] 作品描述校验失败: expected={content!r}, actual={actual!r}"
+            )
+        except Exception as exc:
+            kuaishou_logger.debug(f"[快手图文] 描述选择器失败 {selector}: {exc}")
+    kuaishou_logger.error("[快手图文] 作品描述填充失败")
+    return False
+
+
 async def cookie_auth(account_file):
     async with async_playwright() as playwright:
         browser = await playwright.chromium.launch(headless=HEADLESS_FLAG)
@@ -480,7 +554,18 @@ async def get_ks_cookie(account_file):
 
 
 class KSVideo(object):
-    def __init__(self, title, file_path, tags, publish_date: datetime, account_file, proxy=None):
+    def __init__(
+        self,
+        title,
+        file_path,
+        tags,
+        publish_date: datetime,
+        account_file,
+        proxy=None,
+        content_type="video",
+        image_paths=None,
+        description="",
+    ):
         self.title = title  # 视频标题
         self.file_path = file_path
         self.tags = tags
@@ -489,6 +574,9 @@ class KSVideo(object):
         self.date_format = '%Y-%m-%d %H:%M'
         self.local_executable_path = LOCAL_CHROME_PATH
         self.proxy = proxy
+        self.content_type = content_type or "video"
+        self.image_paths = image_paths or []
+        self.description = description or ""
 
     async def handle_upload_error(self, page):
         kuaishou_logger.error("视频出错了，重新上传中")
@@ -524,10 +612,13 @@ class KSVideo(object):
 
         context.on("page", handle_popup)
 
+        is_image = self.content_type == "image"
+        publish_url = "https://cp.kuaishou.com/article/publish/video?tabType=2" if is_image else "https://cp.kuaishou.com/article/publish/video"
+
         # 访问指定的 URL
         kuaishou_logger.info('正在访问快手创作者中心...')
         try:
-            await page.goto("https://cp.kuaishou.com/article/publish/video", timeout=30000)
+            await page.goto(publish_url, timeout=30000)
             await page.wait_for_load_state("networkidle", timeout=10000)
             # ⚠️ 统一在这里关闭引导，不要多处调用
             try:
@@ -555,7 +646,7 @@ class KSVideo(object):
                 # 如果不在发布页面，尝试再次跳转
                 if "publish/video" not in current_url:
                     kuaishou_logger.warning(f'未进入发布页面，尝试重新跳转 ({retry + 1}/{max_retries})')
-                    await page.goto("https://cp.kuaishou.com/article/publish/video", timeout=30000)
+                    await page.goto(publish_url, timeout=30000)
                     await page.wait_for_load_state("networkidle", timeout=10000)
                     # ⚠️ 移除：避免在重试中重复关闭引导
                     # await dismiss_kuaishou_tour(page, max_attempts=5)
@@ -568,14 +659,19 @@ class KSVideo(object):
                     raise Exception(f"无法进入快手发布页面，已重试{max_retries}次")
                 await asyncio.sleep(2)
 
-        # 点击 "上传视频" 按钮 - 尝试多种选择器
-        upload_button_selectors = [
-            "button[class^='_upload-btn']",
-            "button:has-text('上传视频')",
-            "button:has-text('上传作品')",
-            ".upload-btn",
-            "[class*='upload-btn']",
-        ]
+        if is_image:
+            upload_button_selectors = [
+                "button:has-text('上传图片')",
+                "[class*='upload-btn']",
+            ]
+        else:
+            upload_button_selectors = [
+                "button[class^='_upload-btn']",
+                "button:has-text('上传视频')",
+                "button:has-text('上传作品')",
+                ".upload-btn",
+                "[class*='upload-btn']",
+            ]
 
         upload_button = None
         for selector in upload_button_selectors:
@@ -593,14 +689,19 @@ class KSVideo(object):
         if not upload_button:
             kuaishou_logger.error('未找到上传按钮，尝试截图')
             await page.screenshot(path='logs/ks_upload_button_not_found.png', full_page=True)
-            raise Exception("未找到上传视频按钮")
+            raise Exception("未找到上传图片按钮" if is_image else "未找到上传视频按钮")
 
         async with page.expect_file_chooser() as fc_info:
             await upload_button.click()
         file_chooser = await fc_info.value
-        await file_chooser.set_files(self.file_path)
+        if is_image:
+            if not self.image_paths:
+                raise ValueError("快手图文发布缺少图片素材")
+            await file_chooser.set_files(self.image_paths)
+        else:
+            await file_chooser.set_files(self.file_path)
 
-        await asyncio.sleep(2)
+        await asyncio.sleep(2 if not is_image else 4)
 
         # if not await page.get_by_text("封面编辑").count():
         #     raise Exception("似乎没有跳转到到编辑页面")
@@ -622,14 +723,30 @@ class KSVideo(object):
         await _close_joyride_guide(page)
         await asyncio.sleep(1)
 
-        kuaishou_logger.info("正在填充标题和话题...")
+        if is_image:
+            try:
+                await page.get_by_text("作品描述", exact=True).wait_for(state="visible", timeout=30000)
+            except Exception:
+                await _debug_dump(page, "kuaishou_image_editor_not_ready")
+                raise Exception("快手图文编辑页面未加载完成")
+
+        kuaishou_logger.info("正在填充标题、描述和话题..." if is_image else "正在填充标题和话题...")
         try:
-            fill_success = await _fill_title_and_topics(page, self.title, self.tags)
+            if is_image:
+                fill_success = await _fill_image_description(
+                    page, self.title, self.description, self.tags
+                )
+            else:
+                fill_success = await _fill_title_and_topics(page, self.title, self.tags)
             if not fill_success:
-                kuaishou_logger.error("❌ 标题/话题填充失败，终止发布")
+                kuaishou_logger.error(
+                    "❌ 图文描述填充失败，终止发布" if is_image else "❌ 标题/话题填充失败，终止发布"
+                )
                 await _debug_dump(page, "kuaishou_fill_failed")
                 raise Exception("标题/话题填充失败，无法继续发布")
-            kuaishou_logger.success("✅ 标题和话题填充成功")
+            kuaishou_logger.success(
+                "✅ 图文描述填充成功" if is_image else "✅ 标题和话题填充成功"
+            )
         except Exception as e:
             kuaishou_logger.error(f"填充标题/话题失败: {e}")
             await _debug_dump(page, "kuaishou_fill_failed")
@@ -638,13 +755,13 @@ class KSVideo(object):
         max_retries = 60  # 设置最大重试次数,最大等待时间为 2 分钟
         retry_count = 0
 
-        while retry_count < max_retries:
+        while not is_image and retry_count < max_retries:
             try:
                 # 获取包含 '上传中' 文本的元素数量
                 number = await page.locator("text=上传中").count()
 
                 if number == 0:
-                    kuaishou_logger.success("视频上传完毕")
+                    kuaishou_logger.success("作品上传完毕")
                     break
                 else:
                     if retry_count % 5 == 0:
@@ -655,7 +772,7 @@ class KSVideo(object):
                 await asyncio.sleep(2)  # 等待 2 秒后重试
             retry_count += 1
 
-        if retry_count == max_retries:
+        if not is_image and retry_count == max_retries:
             kuaishou_logger.warning("超过最大重试次数，视频上传可能未完成。")
 
         # 🔧 2025-12-29: 快手发布流程更新
@@ -756,15 +873,15 @@ class KSVideo(object):
                 "https://cp.kuaishou.com/article/manage/video?status=2&from=publish",
                 timeout=15000,  # 增加超时时间到15秒
             )
-            kuaishou_logger.success("✅ 视频发布成功！")
+            kuaishou_logger.success("✅ 作品发布成功！")
         except Exception as e:
             kuaishou_logger.warning(f"[发布] 等待跳转超时: {e}")
             # 检查是否真的发布成功（有些情况下虽然超时但实际已发布）
             current_url = page.url
             if "manage/video" in current_url or "status=2" in current_url:
-                kuaishou_logger.success("✅ 视频发布成功（URL确认）")
+                kuaishou_logger.success("✅ 作品发布成功（URL确认）")
             else:
-                kuaishou_logger.error(f"❌ 视频可能发布失败，当前URL: {current_url}")
+                kuaishou_logger.error(f"❌ 作品可能发布失败，当前URL: {current_url}")
                 await _debug_dump(page, "kuaishou_publish_failed")
                 raise Exception(f"发布失败，当前URL: {current_url}")
 

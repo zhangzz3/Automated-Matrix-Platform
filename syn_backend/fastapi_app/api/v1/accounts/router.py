@@ -43,6 +43,67 @@ router = APIRouter(tags=["账号管理"])
 router.include_router(tools_router)
 
 
+def _safe_json_dict(value: Any) -> Dict[str, Any]:
+    """Parse JSON strings from browser localStorage without breaking the request."""
+    if isinstance(value, dict):
+        return value
+    if not isinstance(value, str) or not value.strip():
+        return {}
+    try:
+        parsed = json.loads(value)
+        return parsed if isinstance(parsed, dict) else {}
+    except Exception:
+        return {}
+
+
+def _extract_xhs_identity_from_storage_state(storage_state: Any) -> Dict[str, str]:
+    """Extract Xiaohongshu redId/name from the real creator-center browser state."""
+    identity = {"red_id": "", "name": "", "avatar": "", "internal_user_id": ""}
+    if not isinstance(storage_state, dict):
+        return identity
+
+    top_user_info = storage_state.get("user_info")
+    if isinstance(top_user_info, dict):
+        identity["red_id"] = str(
+            top_user_info.get("redId")
+            or top_user_info.get("red_id")
+            or top_user_info.get("user_id")
+            or ""
+        ).strip()
+        identity["name"] = str(
+            top_user_info.get("userName")
+            or top_user_info.get("nickname")
+            or top_user_info.get("name")
+            or ""
+        ).strip()
+        identity["avatar"] = str(
+            top_user_info.get("userAvatar")
+            or top_user_info.get("avatar")
+            or ""
+        ).strip()
+
+    for origin in storage_state.get("origins") or []:
+        if "xiaohongshu.com" not in str(origin.get("origin") or ""):
+            continue
+        for item in origin.get("localStorage") or []:
+            if item.get("name") != "USER_INFO_FOR_BIZ":
+                continue
+            biz_info = _safe_json_dict(item.get("value"))
+            red_id = str(biz_info.get("redId") or biz_info.get("red_id") or "").strip()
+            name = str(biz_info.get("userName") or biz_info.get("nickname") or "").strip()
+            avatar = str(biz_info.get("userAvatar") or biz_info.get("avatar") or "").strip()
+            internal_user_id = str(biz_info.get("userId") or "").strip()
+            if red_id:
+                identity["red_id"] = red_id
+            if name:
+                identity["name"] = name
+            if avatar:
+                identity["avatar"] = avatar
+            if internal_user_id:
+                identity["internal_user_id"] = internal_user_id
+    return identity
+
+
 @router.get("", response_model=AccountListResponse, include_in_schema=False)
 @router.get("/", response_model=AccountListResponse)
 async def list_accounts(
@@ -163,6 +224,19 @@ async def open_creator_center(account_id: str):
         storage_state = raw_state
         if platform == "bilibili" and isinstance(raw_state, dict) and "cookie_info" in raw_state:
             storage_state = _build_storage_state_from_biliup_cookie(raw_state)
+        if platform == "xiaohongshu":
+            expected_user_id = str(account.get("user_id") or "").strip()
+            expected_name = str(account.get("name") or account.get("original_name") or "").strip()
+            identity = _extract_xhs_identity_from_storage_state(storage_state)
+            actual_red_id = identity.get("red_id", "").strip()
+            actual_name = identity.get("name", "").strip()
+            if expected_user_id and actual_red_id and expected_user_id != actual_red_id:
+                raise BadRequestException(
+                    "该小红书账号的登录态与账号记录不一致："
+                    f"当前选择 {expected_name or expected_user_id}（{expected_user_id}），"
+                    f"Cookie 实际为 {actual_name or actual_red_id}（{actual_red_id}）。"
+                    "请删除该账号后重新扫码绑定正确的小红书账号。"
+                )
 
         from playwright_worker.client import get_worker_client
         client = get_worker_client()
@@ -490,12 +564,17 @@ async def filter_accounts(filter_req: AccountFilterRequest):
 @router.post("/prune-by-frontend", response_model=Response[dict])
 async def prune_by_frontend_snapshot(request: FrontendAccountSnapshotRequest):
     """
-    Delete backend accounts/cookies that are not present in frontend list.
+    Persist the frontend account snapshot without deleting backend data.
+
+    The account page can submit a partial list while its initial request is
+    still loading.  Treating that transient list as authoritative deletes
+    valid accounts and their Cookie files during startup or refresh.  Account
+    deletion remains available through the explicit DELETE account endpoint.
     """
     try:
         snapshot = [{"account_id": acc.account_id, "platform": acc.platform, "user_id": acc.user_id} for acc in request.accounts]
-        cookie_manager.save_frontend_snapshot(snapshot)
-        result = cookie_manager.prune_accounts_not_in_frontend(snapshot)
+        result = cookie_manager.save_frontend_snapshot(snapshot)
+        result.update({"removed": 0, "skipped": 1, "protected": True})
         return Response(success=True, data=result)
     except Exception as e:
         logger.error(f"Prune by frontend failed: {e}")

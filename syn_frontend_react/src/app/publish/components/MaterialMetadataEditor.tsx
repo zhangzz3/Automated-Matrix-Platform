@@ -33,6 +33,11 @@ interface Material {
     id: number | string
     filename: string
     title: string
+    type?: string
+    material_type?: string
+    content_type?: string
+    mime_type?: string
+    mime?: string
     cover_image?: string
     file_path?: string
     fileUrl?: string
@@ -124,6 +129,32 @@ export function MaterialMetadataEditor({
         if (raw.startsWith("/getFile")) return `${backendBaseUrl}${raw}`
         return `${backendBaseUrl}/getFile?filename=${encodeURIComponent(raw)}`
     }, [material.fileUrl, material.file_path])
+
+    const isImageMaterial = useMemo(() => {
+        const typeText = String(
+            material.type ||
+            material.material_type ||
+            material.content_type ||
+            material.mime_type ||
+            material.mime ||
+            ""
+        ).toLowerCase()
+        const nameText = String(material.filename || material.file_path || material.fileUrl || "").toLowerCase()
+        const imageExtensions = [".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif", ".heic", ".heif"]
+
+        return typeText === "image" ||
+            typeText.startsWith("image/") ||
+            imageExtensions.some((extension) => nameText.endsWith(extension))
+    }, [
+        material.type,
+        material.material_type,
+        material.content_type,
+        material.mime_type,
+        material.mime,
+        material.filename,
+        material.file_path,
+        material.fileUrl
+    ])
 
     const coverSrc = useMemo(() => {
         const hasLocalCover = ("cover_image" in localMetadata) || ("coverPath" in localMetadata)
@@ -279,7 +310,15 @@ export function MaterialMetadataEditor({
                     {/* 左侧：预览 */}
                     <div className="space-y-4">
                         <div className={cn("relative rounded-xl overflow-hidden border border-black bg-black", previewAspectClass)}>
-                            {videoSrc ? (
+                            {isImageMaterial && videoSrc ? (
+                                <Image
+                                    src={videoSrc}
+                                    alt={material.filename}
+                                    fill
+                                    className="object-contain"
+                                    unoptimized
+                                />
+                            ) : videoSrc ? (
                                 <video
                                     src={videoSrc}
                                     poster={firstFrameSrc || undefined}

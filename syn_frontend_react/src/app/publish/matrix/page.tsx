@@ -109,6 +109,18 @@ const PREVIEW_COLORS = [
   "bg-purple-500/15 border-purple-400/30 text-purple-100"
 ]
 
+const IMAGE_EXTENSIONS = [".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif", ".heic", ".heif"]
+
+const isImageMaterial = (material: Material) => {
+  const raw = material as any
+  const typeText = String(raw.type || raw.material_type || raw.content_type || raw.mime_type || raw.mime || "").toLowerCase()
+  const nameText = String(raw.filename || raw.name || raw.file_path || raw.path || raw.url || "").toLowerCase()
+
+  return typeText === "image" ||
+    typeText.startsWith("image/") ||
+    IMAGE_EXTENSIONS.some(ext => nameText.endsWith(ext))
+}
+
 interface PublishPlan {
   name: string
   platforms: PlatformKey[]
@@ -263,6 +275,8 @@ export default function PublishPage() {
   const [firstFrameById, setFirstFrameById] = useState<Record<string, string>>({})
   const [accountDrawerOpen, setAccountDrawerOpen] = useState(false)
   const [accountSearchKeyword, setAccountSearchKeyword] = useState("")
+  // 合并为一条图文开关
+  const [combineImagePosts, setCombineImagePosts] = useState(false)
 
   // 提取素材分组列表
   const materialGroups = useMemo(() => {
@@ -287,6 +301,11 @@ export default function PublishPage() {
 
     if (firstFrame) {
       return <Image src={toBackendFileUrl(firstFrame)} alt={material.title || material.filename || "素材封面"} fill className="object-cover" unoptimized />
+    }
+
+    // 图片类型素材用 Image 组件渲染（不能用 video 标签）
+    if (isImageMaterial(material) && videoUrl) {
+      return <Image src={videoUrl} alt={material.title || material.filename || "图片素材"} fill className="object-cover" unoptimized />
     }
 
     if (videoUrl) {
@@ -380,7 +399,7 @@ export default function PublishPage() {
       .map((m) => String(m.id))
     if (visible.length === 0) return
     ensureFirstFrames(visible)
-  }, [materialPickerOpen, materialKeyword, materialGroupFilter, materials, ensureFirstFrames])
+  }, [materialPickerOpen, materials, filterMaterial, ensureFirstFrames])
   const [materialMetadata, setMaterialMetadata] = useState<Record<string, MaterialMetadata>>({})
   const [isGeneratingAI, setIsGeneratingAI] = useState(false)
 
@@ -695,6 +714,27 @@ export default function PublishPage() {
     return materials.filter(m => plan.materials.includes(String(m.id)))
   }, [materials, plan.materials])
 
+  const allImages = useMemo(() => {
+    return selectedMaterialsList.length > 0 &&
+      selectedMaterialsList.every(isImageMaterial)
+  }, [selectedMaterialsList])
+
+  const canCombineImagePosts = allImages && selectedMaterialsList.length > 1
+  const combineImagePostsHint = selectedMaterialsList.length === 0
+    ? "请先添加至少 2 张图片素材"
+    : !allImages
+      ? "只有全部素材都是图片时才能合并图文"
+      : selectedMaterialsList.length <= 1
+        ? "至少选择 2 张图片才可合并"
+        : "将多张图片合并为一条图文发布"
+  const effectiveContentCount = combineImagePosts && canCombineImagePosts ? 1 : plan.materials.length
+
+  useEffect(() => {
+    if (!canCombineImagePosts) {
+      setCombineImagePosts(false)
+    }
+  }, [canCombineImagePosts])
+
   // 分页数据
   const paginatedMaterials = useMemo(() => {
     const startIndex = (currentPage - 1) * itemsPerPage
@@ -826,6 +866,7 @@ export default function PublishPage() {
         // 准备原始元数据
         const rawMetadata = {
           title: meta?.title || plan.title,
+          description: meta?.description || "",
           tags: meta?.tags || (plan.tags.length > 0 ? plan.tags : []),
           coverPath: meta?.cover_image || meta?.coverPath || m.cover_image || plan.coverPath || undefined
         }
@@ -837,7 +878,11 @@ export default function PublishPage() {
           return {
             file_id: m.id,
             title: formatted.title || rawMetadata.title,
-            description: formatted.combinedContent || "",
+            // 快手上传器会负责拼接标题、描述和话题；不能把 combinedContent
+            // 再传入 description，否则会导致标题和话题重复写入。
+            description: ["douyin", "kuaishou", "xiaohongshu"].includes(plan.platforms[0])
+              ? rawMetadata.description
+              : formatted.combinedContent || formatted.description || "",
             topics: formatted.tags || rawMetadata.tags,
             cover_path: rawMetadata.coverPath
           }
@@ -872,6 +917,13 @@ export default function PublishPage() {
         }
       }
 
+      // 检测是否全部为图片素材
+      const allImages = selectedMaterialsList.length > 0 &&
+        selectedMaterialsList.every(isImageMaterial)
+      const imagePaths = allImages
+        ? selectedMaterialsList.map(m => String((m as any).fileUrl || (m as any).file_path || ""))
+        : undefined
+
       const payload = {
         file_ids: selectedMaterialsList.map(m => m.id),
         accounts: plan.accounts,
@@ -893,6 +945,10 @@ export default function PublishPage() {
         // 🆕 NEW: Deduplication parameters
         allow_duplicate_publish: plan.allowDuplicatePublish,
         dedup_window_days: plan.dedupWindowDays,
+        // 🆕 NEW: 图文发���参数
+        content_type: allImages ? "image" as const : undefined,
+        image_paths: imagePaths,
+        combine_image_posts: combineImagePosts ? true : undefined,
       }
 
       // 调试日志
@@ -1042,7 +1098,26 @@ export default function PublishPage() {
         title="矩阵发布"
         // description="一键分发内容到多个平台，支持定时、变量、间隔控制"
         actions={
-          <div className="flex gap-3">
+          <div className="flex gap-3 items-center">
+            <label
+              className={cn(
+                "flex items-center gap-2 rounded-full border px-3 py-2 text-sm transition",
+                canCombineImagePosts
+                  ? "cursor-pointer border-white/10 bg-white/5 text-white hover:bg-white/10"
+                  : "cursor-not-allowed border-white/5 bg-white/[0.03] text-white/35"
+              )}
+              title={combineImagePostsHint}
+            >
+              <Switch
+                checked={combineImagePosts}
+                disabled={!canCombineImagePosts}
+                onCheckedChange={setCombineImagePosts}
+              />
+              合并为一条图文
+            </label>
+            {combineImagePosts && (
+              <span className="text-xs text-amber-400/80 italic ml-1">标题/话题取自第一张图片的AI元数据</span>
+            )}
             {/* <Button
               variant="outline"
               onClick={() => savePlanMutation.mutate()}
@@ -1371,7 +1446,7 @@ export default function PublishPage() {
             dedupWindowDays: plan.dedupWindowDays
           }}
           onChange={(config) => setPlan({ ...plan, ...config })}
-          videoCount={plan.materials.length}
+          videoCount={effectiveContentCount}
           accountCount={plan.accounts.length}
         />
       )}
@@ -1573,7 +1648,7 @@ export default function PublishPage() {
                   mode={plan.intervalMode}
                   intervalSeconds={300}
                   randomOffset={0}
-                  videoCount={plan.materials.length}
+                  videoCount={effectiveContentCount}
                   accountCount={plan.accounts.length}
                 />
               </div>

@@ -38,7 +38,7 @@ const ASSIGNMENT_STRATEGIES: StrategyDefinition[] = [
   {
     key: "all_per_account",
     title: "全覆盖发布",
-    description: "每个账号发布所有视频（推荐）",
+    description: "每个账号发布所有内容（推荐）",
     icon: <Grid3x3 className="w-5 h-5" />,
     badge: "默认",
     calculateTasks: (videos, accounts) => videos * accounts,
@@ -48,7 +48,7 @@ const ASSIGNMENT_STRATEGIES: StrategyDefinition[] = [
   {
     key: "one_per_account",
     title: "账号单次发布",
-    description: "每个账号只发布1个视频",
+    description: "每个账号只发布1个内容",
     icon: <Users className="w-5 h-5" />,
     calculateTasks: (_videos, accounts) => accounts,
     preview: (_v, a) => `${a} 个账号 × 1 = ${a}`,
@@ -57,7 +57,7 @@ const ASSIGNMENT_STRATEGIES: StrategyDefinition[] = [
   {
     key: "cross_platform_all",
     title: "跨平台全覆盖",
-    description: "每个平台的账号发布所有视频",
+    description: "每个平台的账号发布所有内容",
     icon: <Share2 className="w-5 h-5" />,
     calculateTasks: (videos, accounts) => videos * accounts,
     preview: (v, a) => `${v} × ${a} = ${v * a}`,
@@ -186,7 +186,7 @@ function TaskCountPreview({
           </p>
         </div>
         <div className="text-right text-sm text-white/60 space-y-1">
-          <p>{videoCount} 个视频</p>
+          <p>{videoCount} 个内容</p>
           <p>{accountCount} 个账号</p>
         </div>
       </div>

@@ -8,10 +8,14 @@
 from __future__ import annotations
 
 from datetime import datetime
+from pathlib import Path
 from typing import Any, Dict, Optional
 
 from ..base import BasePlatform
 from ..path_utils import resolve_cookie_file, resolve_video_file
+
+XHS_IMAGE_MAX_COUNT = 18
+XHS_IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".webp"}
 
 
 class XiaohongshuUpload(BasePlatform):
@@ -32,10 +36,12 @@ class XiaohongshuUpload(BasePlatform):
         description: str = "",
         **kwargs,
     ) -> Dict[str, Any]:
-        from uploader.xiaohongshu_uploader.main import XiaoHongShuVideo
+        from uploader.xiaohongshu_uploader.main import XiaoHongShuImage, XiaoHongShuVideo
 
         account_file = resolve_cookie_file(account_file)
-        file_path = resolve_video_file(file_path)
+        content_type = kwargs.get("content_type") or "video"
+        if content_type != "image":
+            file_path = resolve_video_file(file_path)
 
         publish_value: Any = 0
         if publish_date:
@@ -73,14 +79,43 @@ class XiaohongshuUpload(BasePlatform):
                         f"小红书定时发布时间不能超过14天，当前距离: {int(time_diff / 86400)}天"
                     )
 
-        uploader = XiaoHongShuVideo(
-            title=title,
-            file_path=file_path,
-            tags=tags or [],
-            publish_date=publish_value,
-            account_file=account_file,
-            thumbnail_path=thumbnail_path,
-        )
+        if content_type == "image":
+            image_paths = kwargs.get("image_paths") or [file_path]
+            if len(image_paths) > XHS_IMAGE_MAX_COUNT:
+                raise ValueError(
+                    f"小红书图文最多支持 {XHS_IMAGE_MAX_COUNT} 张图片，当前为 {len(image_paths)} 张"
+                )
+            resolved_image_paths = [resolve_video_file(path) for path in image_paths if path]
+            if not resolved_image_paths:
+                raise ValueError("小红书图文发布缺少图片素材")
+            missing = [path for path in resolved_image_paths if not Path(str(path)).is_file()]
+            if missing:
+                raise FileNotFoundError(f"小红书图文图片文件不存在: {missing}")
+            invalid = [
+                path for path in resolved_image_paths
+                if Path(str(path)).suffix.lower() not in XHS_IMAGE_SUFFIXES
+            ]
+            if invalid:
+                raise ValueError(f"小红书图文仅支持 JPG、JPEG、PNG、WEBP 图片: {invalid}")
+            uploader = XiaoHongShuImage(
+                title=title,
+                image_paths=resolved_image_paths,
+                tags=tags or [],
+                publish_date=publish_value,
+                account_file=account_file,
+                description=description or "",
+                proxy=kwargs.get("proxy"),
+            )
+        else:
+            uploader = XiaoHongShuVideo(
+                title=title,
+                file_path=file_path,
+                tags=tags or [],
+                publish_date=publish_value,
+                account_file=account_file,
+                thumbnail_path=thumbnail_path,
+                proxy=kwargs.get("proxy"),
+            )
         await uploader.main()
 
         return {"success": True, "message": "上传成功", "data": {"description": description}}

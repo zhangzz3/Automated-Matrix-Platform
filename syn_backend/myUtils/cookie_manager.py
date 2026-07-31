@@ -129,6 +129,86 @@ class CookieManager:
             return cookie_str.split(marker, 1)[1]
         return cookie_str
 
+    def _cookie_file_used_by_other_account(self, conn: sqlite3.Connection, cookie_file: str, account_id: str) -> bool:
+        normalized = self._normalize_cookie_ref(cookie_file)
+        if not normalized:
+            return False
+        rows = conn.execute(
+            "SELECT account_id, cookie_file FROM cookie_accounts WHERE account_id != ? AND cookie_file IS NOT NULL AND cookie_file != ''",
+            (account_id,),
+        ).fetchall()
+        for row in rows:
+            other_cookie = row["cookie_file"] if isinstance(row, sqlite3.Row) else row[1]
+            if self._normalize_cookie_ref(other_cookie) == normalized:
+                return True
+        return False
+
+    def _unlink_cookie_file_if_unused(self, conn: sqlite3.Connection, cookie_file: str, account_id: str, reason: str = "") -> bool:
+        if not cookie_file:
+            return False
+        if self._cookie_file_used_by_other_account(conn, cookie_file, account_id):
+            logger.info(
+                f"[CookieManager] Cookie 文件仍被其他账号使用，跳过删除: {cookie_file}"
+                + (f" ({reason})" if reason else "")
+            )
+            return False
+        cookie_path = self._resolve_cookie_path(cookie_file)
+        if not cookie_path.exists() or not cookie_path.is_file():
+            return False
+        try:
+            cookie_path.unlink()
+            logger.info(
+                f"[CookieManager] Deleted cookie file: {cookie_path}"
+                + (f" ({reason})" if reason else "")
+            )
+            return True
+        except Exception as exc:
+            logger.warning(f"[CookieManager] Failed to delete cookie file: {cookie_path} ({exc})")
+            return False
+
+    def _refresh_cookie_status_if_file_exists(self, account: Dict[str, Any]) -> Dict[str, Any]:
+        """
+        Fix stale file_missing status when the cookie file exists on disk.
+        This keeps account state aligned after package moves, manual restores, or delayed writes.
+        """
+        cookie_file = account.get("cookie_file") or account.get("cookieFile") or account.get("filePath")
+        if not cookie_file:
+            return account
+
+        cookie_path = self._resolve_cookie_path(str(cookie_file))
+        if not cookie_path.exists():
+            return account
+
+        account["cookie_file"] = cookie_path.name
+        if account.get("filePath") is not None:
+            account["filePath"] = cookie_path.name
+
+        if account.get("status") == "file_missing":
+            account["status"] = "valid"
+            try:
+                with sqlite3.connect(self.db_path) as conn:
+                    conn.execute(
+                        """
+                        UPDATE cookie_accounts
+                        SET status = ?, cookie_file = ?, last_checked = ?
+                        WHERE account_id = ?
+                        """,
+                        (
+                            "valid",
+                            cookie_path.name,
+                            datetime.now(timezone.utc).isoformat(),
+                            account.get("account_id") or account.get("id"),
+                        ),
+                    )
+                    conn.commit()
+                logger.info(
+                    f"[CookieManager] 已恢复存在的 Cookie 文件状态: "
+                    f"{account.get('platform')} {account.get('name')} -> {cookie_path.name}"
+                )
+            except Exception as exc:
+                logger.warning(f"[CookieManager] 恢复 Cookie 状态失败: {exc}")
+        return account
+
     def ensure_cookie_file(self, account: Dict[str, Any]) -> Optional[str]:
         """
         Ensure cookie file exists and normalized to platform_user_id naming.
@@ -171,12 +251,16 @@ class CookieManager:
                     pass
                 candidate = expected
 
-            if candidate != cookie_file:
+            if candidate != cookie_file or account.get("status") == "file_missing":
                 try:
                     with sqlite3.connect(self.db_path) as conn:
                         conn.execute(
-                            "UPDATE cookie_accounts SET cookie_file = ? WHERE account_id = ?",
-                            (Path(candidate).name, account_id),
+                            """
+                            UPDATE cookie_accounts
+                            SET cookie_file = ?, status = ?, last_checked = ?
+                            WHERE account_id = ?
+                            """,
+                            (Path(candidate).name, "valid", datetime.now(timezone.utc).isoformat(), account_id),
                         )
                         conn.commit()
                 except Exception:
@@ -289,7 +373,7 @@ class CookieManager:
                 json.dump(data, fp, ensure_ascii=False, indent=2)
 
     def _read_cookie_file(self, cookie_file: str) -> Dict[str, Any]:
-        target = self.cookies_dir / cookie_file
+        target = self._resolve_cookie_path(cookie_file)
         if not target.exists():
             return {}
         try:
@@ -625,7 +709,7 @@ class CookieManager:
                     existing_cookie_file = row['cookie_file']
                     logger.info(f"[CookieManager] 检测到已存在的账号: {existing_account_id} (UserID: {user_id}, Note: {existing_note})")
                     if len(rows) > 1:
-                        remove_ids = [r["account_id"] for r in rows[1:] if r.get("account_id")]
+                        remove_ids = [r["account_id"] for r in rows[1:] if r["account_id"]]
                         if remove_ids:
                             conn.execute(
                                 f"DELETE FROM cookie_accounts WHERE account_id IN ({','.join(['?'] * len(remove_ids))})",
@@ -731,14 +815,13 @@ class CookieManager:
                     for row in rows:
                         if row["account_id"] == account_id:
                             continue
-                        drop_cookie = row.get("cookie_file")
-                        if drop_cookie:
-                            drop_path = self._resolve_cookie_path(drop_cookie)
-                            if drop_path.exists():
-                                try:
-                                    drop_path.unlink()
-                                except Exception:
-                                    pass
+                        drop_cookie = row["cookie_file"]
+                        self._unlink_cookie_file_if_unused(
+                            conn,
+                            drop_cookie,
+                            row["account_id"],
+                            "duplicate account cleanup",
+                        )
                         conn.execute("DELETE FROM cookie_accounts WHERE account_id = ?", (row["account_id"],))
                     conn.commit()
             except Exception:
@@ -805,6 +888,7 @@ class CookieManager:
         for row in rows:
             account = {
                 "id": row["account_id"],
+                "account_id": row["account_id"],
                 "name": row["name"],
                 "status": row["status"],
                 "cookie": self._read_cookie_file(row["cookie_file"]),
@@ -818,6 +902,7 @@ class CookieManager:
                 "user_id": row["user_id"] if "user_id" in row.keys() else None,
                 "login_status": row["login_status"] if "login_status" in row.keys() else None,
             }
+            account = self._refresh_cookie_status_if_file_exists(account)
             grouped.setdefault(row["platform"], []).append(account)
         return [{"name": name, "accounts": accounts} for name, accounts in grouped.items()]
 
@@ -837,7 +922,7 @@ class CookieManager:
                 "SELECT account_id, platform, platform_code, name, status, cookie_file, last_checked, avatar, original_name, note, user_id, login_status FROM cookie_accounts "
                 "ORDER BY platform, name"
             ).fetchall()
-        return [dict(row) for row in rows]
+        return [self._refresh_cookie_status_if_file_exists(dict(row)) for row in rows]
 
     def cleanup_duplicate_accounts(self) -> Dict[str, int]:
         """Remove duplicated accounts with same platform + user_id, keep the latest one."""
@@ -878,10 +963,12 @@ class CookieManager:
                 kept += 1
                 for drop in items_sorted[1:]:
                     cookie_file = drop.get("cookie_file")
-                    if cookie_file:
-                        file_path = self.cookies_dir / cookie_file
-                        if file_path.exists():
-                            file_path.unlink()
+                    self._unlink_cookie_file_if_unused(
+                        conn,
+                        cookie_file,
+                        drop.get("account_id") or "",
+                        "dedupe account cleanup",
+                    )
                     conn.execute("DELETE FROM cookie_accounts WHERE account_id = ?", (drop.get("account_id"),))
                     removed += 1
             conn.commit()
@@ -962,12 +1049,12 @@ class CookieManager:
                     continue
                 conn.execute("DELETE FROM cookie_accounts WHERE account_id = ?", (row["account_id"],))
                 removed += 1
-                cookie_path = self._resolve_cookie_path(row["cookie_file"] or "")
-                if cookie_path.exists():
-                    try:
-                        cookie_path.unlink()
-                    except Exception:
-                        pass
+                self._unlink_cookie_file_if_unused(
+                    conn,
+                    row["cookie_file"] or "",
+                    row["account_id"],
+                    "frontend snapshot prune",
+                )
 
         return {"removed": removed}
 
@@ -996,6 +1083,7 @@ class CookieManager:
                 return self.get_account_by_user_id(user_id_hint, platform=platform_hint)
             return self.get_account_by_user_id(account_id)
         payload = dict(row)
+        payload = self._refresh_cookie_status_if_file_exists(payload)
         payload["cookie"] = self._read_cookie_file(payload["cookie_file"])
         return payload
 
@@ -1026,6 +1114,7 @@ class CookieManager:
         if not row:
             return None
         payload = dict(row)
+        payload = self._refresh_cookie_status_if_file_exists(payload)
         payload["cookie"] = self._read_cookie_file(payload["cookie_file"])
         return payload
 
@@ -1084,10 +1173,7 @@ class CookieManager:
             row = cursor.fetchone()
             if row:
                 # 1. 删除Cookie文件
-                file_path = self.cookies_dir / row[0]
-                if file_path.exists():
-                    file_path.unlink()
-                    logger.info(f"[CookieManager] Deleted cookie file: {file_path}")
+                self._unlink_cookie_file_if_unused(conn, row[0], account_id, "manual account delete")
 
                 # 2. 删除持久化浏览器目录
                 platform = row[1] if row[1] else CODE_TO_PLATFORM.get(row[1], "")
@@ -1114,10 +1200,7 @@ class CookieManager:
             for row in rows:
                 # 1. 删除Cookie文件
                 if row[0]:
-                    file_path = self.cookies_dir / row[0]
-                    if file_path.exists():
-                        file_path.unlink()
-                        logger.info(f"[CookieManager] Deleted cookie file: {file_path}")
+                    self._unlink_cookie_file_if_unused(conn, row[0], row[2], "invalid account cleanup")
 
                 # 2. 删除持久化浏览器目录
                 platform = row[1] if row[1] else CODE_TO_PLATFORM.get(row[1], "")
@@ -1207,6 +1290,9 @@ class CookieManager:
                     stats["marked_missing"] += 1
                     print(f"[DeepSync] 标记文件丢失: {account['name']} (status: file_missing)")
             else:
+                if account.get("status") == "file_missing":
+                    self.update_account_status(account["platform"], account["account_id"], "valid")
+                    account["status"] = "valid"
                 # 文件存在，尝试补全 user_id/name/avatar
                 try:
                     data = json.load(open(disk_files[filename], 'r', encoding='utf-8'))

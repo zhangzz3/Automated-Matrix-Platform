@@ -94,6 +94,8 @@ class BatchPublishService:
         tags = data.get('tags') or data.get('topics') or []
         publish_date = data.get('publish_date', 0)
         thumbnail_path = data.get('thumbnail_path', '')
+        content_type = data.get('content_type', 'video')
+        image_paths = data.get('image_paths') or []
 
         logger.info(f"[Publish] 开始发布: {account_id} @ platform_{platform}")
         logger.info(f"   标题: {title}")
@@ -102,7 +104,12 @@ class BatchPublishService:
         logger.info(f"   视频: {video_path}")
 
         # 检查必需字段是否为 None
-        if not video_path:
+        if content_type == "image":
+            if not image_paths:
+                error_msg = f"图片路径为空: file_id={data.get('file_id')}, account_id={account_id}"
+                logger.error(f"[Publish] {error_msg}")
+                raise ValueError(error_msg)
+        elif not video_path:
             error_msg = f"视频路径为空: file_id={data.get('file_id')}, account_id={account_id}"
             logger.error(f"[Publish] {error_msg}")
             raise ValueError(error_msg)
@@ -132,7 +139,6 @@ class BatchPublishService:
 
             # 兼容旧数据：cookie_file/video_path 可能只有文件名（相对路径）
             cookie_file = resolve_cookie_file(cookie_file)
-            video_path = resolve_video_file(video_path)
             account_info = cookie_manager.get_account_by_id(account_id) or {}
             account_name = (
                 data.get("account_name")
@@ -142,29 +148,42 @@ class BatchPublishService:
             )
             proxy = self._resolve_account_proxy(account_id)
 
-            # Fail fast with a clear error if file path is still invalid after resolution.
-            try:
-                if not Path(str(video_path)).exists():
-                    raise FileNotFoundError(f"视频文件不存在: {video_path}")
-            except Exception as e:
-                raise FileNotFoundError(f"视频文件不存在: {video_path}") from e
+            # 图文/多图发布：解析图片路径；视频发布：解析视频路径
+            upload_kwargs = {
+                "account_file": cookie_file,
+                "title": upload_title,
+                "tags": tags or [],
+                "publish_date": publish_date if publish_date != 0 else None,
+                "thumbnail_path": thumbnail_path or None,
+                "product_link": data.get("product_link", "") or data.get("productLink", ""),
+                "product_title": data.get("product_title", "") or data.get("productTitle", ""),
+                "category": data.get("category"),
+                "category_id": data.get("category_id", 160),
+                "description": description or "",
+                "account_id": account_id,
+                "account_name": account_name,
+                "proxy": proxy,
+            }
 
-            result = await uploader.upload(
-                account_file=cookie_file,
-                title=upload_title,
-                file_path=video_path,
-                tags=tags or [],
-                publish_date=publish_date if publish_date != 0 else None,
-                thumbnail_path=thumbnail_path or None,
-                product_link=data.get("product_link", "") or data.get("productLink", ""),
-                product_title=data.get("product_title", "") or data.get("productTitle", ""),
-                category=data.get("category"),
-                category_id=data.get("category_id", 160),
-                description=description or "",
-                account_id=account_id,
-                account_name=account_name,
-                proxy=proxy,
-            )
+            if content_type == "image":
+                resolved_image_paths = [resolve_video_file(p) for p in image_paths if p]
+                missing = [p for p in resolved_image_paths if not Path(str(p)).exists()]
+                if missing:
+                    raise FileNotFoundError(f"图片文件不存在: {missing}")
+                # file_path 保持兼容性：用第一张图片占位
+                upload_kwargs["file_path"] = resolved_image_paths[0]
+                upload_kwargs["content_type"] = "image"
+                upload_kwargs["image_paths"] = resolved_image_paths
+            else:
+                video_path = resolve_video_file(video_path)
+                try:
+                    if not Path(str(video_path)).exists():
+                        raise FileNotFoundError(f"视频文件不存在: {video_path}")
+                except Exception as e:
+                    raise FileNotFoundError(f"视频文件不存在: {video_path}") from e
+                upload_kwargs["file_path"] = video_path
+
+            result = await uploader.upload(**upload_kwargs)
 
             # 检查结果中是否包含验证码标识
             # 注意：post_video_* 函数可能没有返回值，如果执行成功（没抛出异常），则认为成功

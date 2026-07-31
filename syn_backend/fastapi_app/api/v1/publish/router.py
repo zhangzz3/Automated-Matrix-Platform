@@ -105,6 +105,9 @@ async def publish_batch_videos(
             # 🆕 NEW: Deduplication parameters
             allow_duplicate_publish=request.allow_duplicate_publish,
             dedup_window_days=request.dedup_window_days,
+            content_type=request.content_type,
+            image_paths=request.image_paths,
+            combine_image_posts=request.combine_image_posts,
         )
 
         return Response(
@@ -160,7 +163,15 @@ async def publish_single_video(
             interval_seconds=request.interval_seconds,
             random_offset=request.random_offset,
             priority=request.priority,
-            items=request.items
+            items=request.items,
+            assignment_strategy=request.assignment_strategy,
+            one_per_account_mode=request.one_per_account_mode,
+            per_platform_overrides=request.per_platform_overrides,
+            allow_duplicate_publish=request.allow_duplicate_publish,
+            dedup_window_days=request.dedup_window_days,
+            content_type=request.content_type,
+            image_paths=request.image_paths,
+            combine_image_posts=request.combine_image_posts,
         )
 
         return Response(

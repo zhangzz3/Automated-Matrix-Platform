@@ -250,6 +250,9 @@ class PublishService:
         # 🆕 NEW: Deduplication parameters
         allow_duplicate_publish: bool = False,
         dedup_window_days: int = 7,
+        content_type: Optional[str] = None,
+        image_paths: Optional[List[str]] = None,
+        combine_image_posts: bool = False,
     ) -> Dict[str, Any]:
         """
         logger.info(
@@ -362,6 +365,9 @@ class PublishService:
                     allow_duplicate_publish=allow_duplicate_publish,
                     dedup_window_days=dedup_window_days,
                     precomputed_assignments=platform_assignments,
+                    content_type=content_type,
+                    image_paths=image_paths,
+                    combine_image_posts=combine_image_posts,
                 )
         else:
             # 单平台发布
@@ -385,6 +391,9 @@ class PublishService:
                 per_platform_overrides=per_platform_overrides,
                 allow_duplicate_publish=allow_duplicate_publish,
                 dedup_window_days=dedup_window_days,
+                content_type=content_type,
+                image_paths=image_paths,
+                combine_image_posts=combine_image_posts,
             )
 
         logger.info(
@@ -422,12 +431,16 @@ class PublishService:
         allow_duplicate_publish: bool = False,
         dedup_window_days: int = 7,
         precomputed_assignments: Optional[List[Any]] = None,
+        content_type: Optional[str] = None,
+        image_paths: Optional[List[str]] = None,
+        combine_image_posts: bool = False,
     ):
         """创建批量发布任务的内部方法"""
         import random  # 导入 random 模块用于随机偏移
         from fastapi_app.api.v1.publish.assignment_strategies import (
             AssignmentEngine,
-            AssignmentConfig
+            AssignmentConfig,
+            TaskAssignment,
         )
 
         logger.info(
@@ -485,6 +498,38 @@ class PublishService:
             f"(videos={len(file_ids)}, accounts={len(accounts)})"
         )
 
+        image_mode = content_type == "image"
+        merged_image_paths: Optional[List[str]] = None
+        if image_mode and combine_image_posts and len(file_ids) > 1:
+            merged_image_paths = []
+            for image_file_id in file_ids:
+                image_record = await self.validate_file(db, image_file_id)
+                image_path = self._portable_video_path(image_record.get("file_path") or "")
+                if image_path:
+                    merged_image_paths.append(image_path)
+
+            first_file_id = file_ids[0]
+            merged_assignments = []
+            seen_accounts = set()
+            for assignment in task_assignments:
+                if assignment.account_id in seen_accounts:
+                    continue
+                seen_accounts.add(assignment.account_id)
+                merged_assignments.append(
+                    TaskAssignment(
+                        file_id=first_file_id,
+                        account_id=assignment.account_id,
+                        platform=assignment.platform,
+                        account_index=assignment.account_index,
+                        file_index=0,
+                    )
+                )
+            task_assignments = merged_assignments
+            logger.info(
+                "[ImageMerge] 合并图文发布已启用: "
+                f"images={len(merged_image_paths)}, accounts={len(task_assignments)}"
+            )
+
         def _normalize_platform_key(raw_key: Any) -> Optional[str]:
             if raw_key is None:
                 return None
@@ -526,6 +571,30 @@ class PublishService:
                 parts = [p for p in re.split(r"[\s,，]+", value) if p and p.strip()]
                 return [p.lstrip("#").strip() for p in parts if p.lstrip("#").strip()]
             return []
+
+        def _strip_kuaishou_embedded_metadata(description: Any, title: Any, topics: List[str]) -> str:
+            """Remove legacy title/topic text from descriptions before Kuaishou assembles them."""
+            text = str(description or "").strip()
+            title_text = str(title or "").strip()
+
+            # Older material metadata stored the title inside description. Remove
+            # repeated leading copies because the uploader supplies title itself.
+            if title_text:
+                while text.startswith(title_text):
+                    text = text[len(title_text):].lstrip(" \t\r\n")
+
+            # The uploader supplies these hashtags from the topics field.
+            for topic in topics:
+                topic_text = str(topic).strip().lstrip("#")
+                if topic_text:
+                    text = re.sub(
+                        rf"(?<!\S)#{re.escape(topic_text)}(?=\s|$)",
+                        " ",
+                        text,
+                        flags=re.IGNORECASE,
+                    )
+
+            return re.sub(r"\s+", " ", text).strip()
 
         # 为每个分配的任务创建实际发布任务
         for assignment in task_assignments:
@@ -629,19 +698,35 @@ class PublishService:
                 if (not final_topics) and parsed_ai_tags:
                     final_topics = parsed_ai_tags
 
+                if platform == 4:
+                    final_desc = _strip_kuaishou_embedded_metadata(
+                        final_desc,
+                        final_title,
+                        _coerce_topics(final_topics),
+                    )
+
                 logger.info(f"✅ [Publish Debug] final_title={final_title}")
                 logger.info(f"✅ [Publish Debug] final_desc={final_desc}")
                 logger.info(f"✅ [Publish Debug] final_topics={final_topics}")
 
                 # 🆕 使用平台适配器格式化元数据
-                formatted_metadata = format_metadata_for_platform(
-                    platform_code=platform,
-                    metadata={
+                if platform in (1, 3, 4):
+                    # 快手、抖音图文和小红书图文均由各自上传器负责拼接话题，
+                    # 这里必须保持字段分离，避免平台适配器提前合并。
+                    formatted_metadata = {
                         "title": final_title,
                         "description": final_desc,
-                        "topics": final_topics
+                        "tags": final_topics,
                     }
-                )
+                else:
+                    formatted_metadata = format_metadata_for_platform(
+                        platform_code=platform,
+                        metadata={
+                            "title": final_title,
+                            "description": final_desc,
+                            "topics": final_topics
+                        }
+                    )
                 logger.info(f"🎯 [Platform Adapter] Formatted metadata for platform {platform}: {formatted_metadata}")
 
                 # 调试：记录文件路径信息
@@ -649,6 +734,13 @@ class PublishService:
                 portable_path = self._portable_video_path(raw_file_path)
                 logger.info(f"[PublishService] file_id={file_id}, raw_path={raw_file_path}, portable_path={portable_path}")
                 logger.info(f"[PublishService] Path exists: {Path(portable_path).exists() if portable_path else False}")
+
+                task_image_paths = image_paths or []
+                if image_mode:
+                    if combine_image_posts:
+                        task_image_paths = merged_image_paths or image_paths or []
+                    else:
+                        task_image_paths = [portable_path] if portable_path else []
 
                 # 创建任务数据，使用格式化后的元数据
                 task_data = {
@@ -664,6 +756,9 @@ class PublishService:
                     "tags": formatted_metadata.get("tags", final_topics),
                     "publish_date": (timer_config or {}).get("scheduled_time") or 0,
                     "thumbnail_path": final_cover or "",
+                    "content_type": content_type or "video",
+                    "image_paths": task_image_paths,
+                    "combine_image_posts": combine_image_posts,
                 }
 
                 task_id = f"publish_{batch_id}_{file_id}_{account['account_id']}"

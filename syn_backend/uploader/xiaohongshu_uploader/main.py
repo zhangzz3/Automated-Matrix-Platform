@@ -5,6 +5,7 @@ from utils.playwright_provider import Playwright, async_playwright, Page
 import os
 import asyncio
 import socket
+import re
 
 from config.conf import LOCAL_CHROME_PATH
 from utils.base_social_media import set_init_script, HEADLESS_FLAG
@@ -109,10 +110,21 @@ XHS_PUBLISH_URLS = [
     "https://creator.xiaohongshu.com/creator-micro/content/upload",
 ]
 
+XHS_IMAGE_PUBLISH_URLS = [
+    "https://creator.xiaohongshu.com/new/home",
+    "https://creator.xiaohongshu.com/",
+]
+
 XHS_UPLOAD_INPUT_SELECTORS = [
     "div[class^='upload-content'] input[class='upload-input']",
     "input.upload-input",
     "input[type='file']",
+]
+
+XHS_IMAGE_UPLOAD_INPUT_SELECTORS = [
+    "input[type='file'][accept*='image']",
+    "input[accept*='image']",
+    "input.upload-input[accept*='image']",
 ]
 
 XHS_UPLOAD_READY_SELECTORS = [
@@ -123,6 +135,18 @@ XHS_UPLOAD_READY_SELECTORS = [
     ".title-container input",
     ".ql-editor",
     "div[contenteditable='true']",
+]
+
+XHS_IMAGE_UPLOAD_READY_SELECTORS = [
+    'button:has-text("重新上传")',
+    'div:has-text("上传成功")',
+    'input[placeholder*="填写标题"]',
+    'input[placeholder*="请输入标题"]',
+    ".title-container input",
+    ".ql-editor",
+    "div[contenteditable='true']",
+    '[data-placeholder*="正文"]',
+    '[data-placeholder*="描述"]',
 ]
 
 XHS_UPLOAD_ERROR_TEXTS = [
@@ -146,6 +170,13 @@ XHS_PUBLISH_ERROR_TEXTS = [
     "滑块",
     "风险验证",
     "请稍后再试",
+]
+
+XHS_PAGE_BLOCK_TEXTS = [
+    "你访问的页面不见了",
+    "返回上一页",
+    "登录后可发布",
+    "登录后查看",
 ]
 
 XHS_LOCAL_PROXY_CANDIDATES = [
@@ -205,6 +236,10 @@ async def open_xhs_publish_page(page):
             except Exception:
                 pass
             await dismiss_xhs_tour(page)
+            body_text = await get_xhs_body_text(page)
+            if any(text in body_text for text in XHS_PAGE_BLOCK_TEXTS):
+                await dump_xhs_debug(page, "xhs_publish_page_unavailable")
+                raise RuntimeError("小红书发布页不可用，请重新扫码绑定小红书账号后再发布")
             await page.wait_for_selector(
                 ",".join(XHS_UPLOAD_INPUT_SELECTORS),
                 state="attached",
@@ -217,6 +252,142 @@ async def open_xhs_publish_page(page):
             xiaohongshu_logger.warning(f"[!] 小红书发布页打开失败，尝试下一个入口: {url}，原因: {exc}")
             await page.wait_for_timeout(1500)
 
+    await dump_xhs_debug(page, "xhs_publish_page_no_upload_input")
+    raise last_error
+
+
+async def switch_xhs_image_tab(page) -> bool:
+    """在通用发布页中切换到图文/笔记发布入口。"""
+    tab_texts = ["发布图文笔记", "发布图文", "图文", "笔记", "上传图文", "上传图片"]
+    for text in tab_texts:
+        try:
+            locator = page.get_by_text(text, exact=True).first
+            if await locator.count() > 0 and await locator.is_visible(timeout=1000):
+                await locator.click(timeout=3000, force=True)
+                await page.wait_for_timeout(1000)
+                return True
+        except Exception:
+            continue
+
+    try:
+        return await page.evaluate(
+            """
+            () => {
+                const visible = (el) => {
+                    if (!el) return false;
+                    const style = window.getComputedStyle(el);
+                    const rect = el.getBoundingClientRect();
+                    return style.display !== 'none' && style.visibility !== 'hidden' && rect.width > 0 && rect.height > 0;
+                };
+                const patterns = [/发布图文笔记/, /发布图文/, /^图文$/, /笔记/, /上传图文/, /上传图片/];
+                const nodes = Array.from(document.querySelectorAll('button, div, span, a, label'))
+                    .filter((el) => visible(el) && patterns.some((p) => p.test((el.innerText || el.textContent || '').trim())));
+                for (const node of nodes) {
+                    const target = node.closest('button,a,label,[role="tab"]') || node;
+                    target.scrollIntoView({block: 'center', inline: 'nearest'});
+                    target.click();
+                    return true;
+                }
+                return false;
+            }
+            """
+        )
+    except Exception:
+        return False
+
+
+async def wait_xhs_image_upload_input(page, timeout_ms: int = 30000) -> bool:
+    """等待图文发布页出现图片上传 input，避免误停在视频上传或 404 页面。"""
+    deadline = asyncio.get_event_loop().time() + timeout_ms / 1000
+    last_detail = ""
+    while asyncio.get_event_loop().time() < deadline:
+        for selector in XHS_IMAGE_UPLOAD_INPUT_SELECTORS:
+            try:
+                upload_input = page.locator(selector).first
+                if await upload_input.count() > 0:
+                    return True
+            except Exception:
+                continue
+
+        try:
+            detail = await page.evaluate(
+                """
+                () => Array.from(document.querySelectorAll("input[type='file']"))
+                    .map((el, idx) => {
+                        const accept = (el.getAttribute("accept") || "").toLowerCase();
+                        const multiple = el.hasAttribute("multiple");
+                        return { idx, accept, multiple };
+                    })
+                """
+            )
+            last_detail = str(detail)
+            for item in detail:
+                accept = (item.get("accept") or "").lower()
+                is_video_only = any(ext in accept for ext in [".mp4", ".mov", ".flv", ".mkv", ".mpeg", ".ts"])
+                is_image_input = (
+                    "image" in accept
+                    or ".jpg" in accept
+                    or ".jpeg" in accept
+                    or ".png" in accept
+                    or ".webp" in accept
+                    or ".gif" in accept
+                )
+                if is_image_input and not is_video_only:
+                    return True
+        except Exception as exc:
+            last_detail = str(exc)
+
+        await page.wait_for_timeout(1000)
+
+    xiaohongshu_logger.warning(f"[!] 小红书图文上传控件等待超时，页面 input 信息: {last_detail}")
+    return False
+
+
+async def open_xhs_image_publish_page(page):
+    """打开小红书图文发布页。"""
+    last_error = None
+    for url in XHS_IMAGE_PUBLISH_URLS:
+        try:
+            xiaohongshu_logger.info(f"[-] 正在打开小红书创作首页并进入图文入口: {url}")
+            await page.goto(url, wait_until="domcontentloaded", timeout=60000)
+            try:
+                await page.wait_for_load_state("networkidle", timeout=8000)
+            except Exception:
+                pass
+            await dismiss_xhs_tour(page)
+            await switch_xhs_image_tab(page)
+            body_text = await get_xhs_body_text(page)
+            if any(text in body_text for text in XHS_PAGE_BLOCK_TEXTS):
+                await dump_xhs_debug(page, "xhs_image_publish_page_unavailable")
+                raise RuntimeError("小红书创作首页不可用或账号未进入创作者后台，请重新扫码绑定小红书账号后再发布")
+
+            clicked = await switch_xhs_image_tab(page)
+            if clicked:
+                xiaohongshu_logger.info("[+] 已点击小红书图文发布入口")
+                try:
+                    await page.wait_for_load_state("domcontentloaded", timeout=5000)
+                except Exception:
+                    pass
+                await page.wait_for_timeout(2000)
+                await dismiss_xhs_tour(page)
+
+            body_text = await get_xhs_body_text(page)
+            if any(text in body_text for text in XHS_PAGE_BLOCK_TEXTS):
+                await dump_xhs_debug(page, "xhs_image_publish_page_unavailable")
+                raise RuntimeError("小红书图文发布页不可用，当前页面返回了不存在或未授权提示")
+
+            if not await wait_xhs_image_upload_input(page, timeout_ms=30000):
+                await dump_xhs_debug(page, "xhs_image_publish_page_no_upload_input")
+                raise RuntimeError("小红书图文发布入口已打开，但未找到图片上传控件，请检查账号权限或页面是否改版")
+
+            xiaohongshu_logger.info(f"[+] 小红书图文发布页已就绪: {page.url}")
+            return url
+        except Exception as exc:
+            last_error = exc
+            xiaohongshu_logger.warning(f"[!] 小红书图文发布页打开失败，尝试下一个入口: {url}，原因: {exc}")
+            await page.wait_for_timeout(1500)
+
+    await dump_xhs_debug(page, "xhs_image_publish_page_no_upload_input")
     raise last_error
 
 
@@ -235,6 +406,60 @@ async def set_xhs_video_file(page, file_path: str):
             xiaohongshu_logger.debug(f"[-] 视频上传选择器不可用 {selector}: {exc}")
 
     raise last_error
+
+
+async def set_xhs_image_files(page, image_paths):
+    """兼容小红书新旧发布页的图片上传 input。"""
+    last_error = None
+    for selector in XHS_IMAGE_UPLOAD_INPUT_SELECTORS:
+        try:
+            upload_input = page.locator(selector).first
+            await upload_input.wait_for(state="attached", timeout=10000)
+            await upload_input.set_input_files(image_paths)
+            xiaohongshu_logger.info(f"[+] 已选择 {len(image_paths)} 张图片，选择器: {selector}")
+            return selector
+        except Exception as exc:
+            last_error = exc
+            xiaohongshu_logger.debug(f"[-] 图片上传选择器不可用 {selector}: {exc}")
+
+    file_inputs = page.locator("input[type='file']")
+    input_count = await file_inputs.count()
+    diagnostics = []
+    for index in range(input_count):
+        upload_input = file_inputs.nth(index)
+        try:
+            accept = (await upload_input.get_attribute("accept")) or ""
+            multiple = await upload_input.get_attribute("multiple")
+            diagnostics.append(f"#{index + 1} accept={accept or '-'} multiple={multiple is not None}")
+
+            accept_lower = accept.lower()
+            is_image_input = (
+                "image" in accept_lower
+                or ".jpg" in accept_lower
+                or ".jpeg" in accept_lower
+                or ".png" in accept_lower
+                or ".webp" in accept_lower
+                or ".gif" in accept_lower
+            )
+            if not is_image_input:
+                continue
+            if len(image_paths) > 1 and multiple is None:
+                continue
+
+            await upload_input.set_input_files(image_paths)
+            xiaohongshu_logger.info(
+                f"[+] 已选择 {len(image_paths)} 张图片，选择器: input[type='file'] 第 {index + 1} 个"
+            )
+            return f"input[type='file']#{index + 1}"
+        except Exception as exc:
+            last_error = exc
+            xiaohongshu_logger.debug(f"[-] 图片上传 input 第 {index + 1} 个不可用: {exc}")
+
+    detail = "；".join(diagnostics) if diagnostics else "未发现文件上传 input"
+    raise RuntimeError(
+        "小红书图文发布未找到图片上传入口，当前页面可能仍停留在视频上传入口。"
+        f"页面上传入口: {detail}"
+    ) from last_error
 
 
 async def dump_xhs_debug(page, prefix: str):
@@ -258,6 +483,36 @@ async def get_xhs_body_text(page) -> str:
         return await page.locator("body").inner_text(timeout=2000)
     except Exception:
         return ""
+
+
+async def wait_xhs_image_upload_ready(page, timeout_ms: int = 180000):
+    """等待图片选择后进入可编辑/可发布状态。"""
+    deadline = asyncio.get_event_loop().time() + timeout_ms / 1000
+    last_log_at = 0
+
+    while asyncio.get_event_loop().time() < deadline:
+        body_text = await get_xhs_body_text(page)
+        if any(text in body_text for text in XHS_UPLOAD_ERROR_TEXTS):
+            await dump_xhs_debug(page, "xhs_image_upload_error")
+            raise RuntimeError("小红书图片上传失败")
+
+        for selector in XHS_IMAGE_UPLOAD_READY_SELECTORS:
+            try:
+                locator = page.locator(selector).first
+                if await locator.count() > 0 and await locator.is_visible():
+                    xiaohongshu_logger.info(f"[+] 小红书图文上传阶段已进入可编辑状态: {selector}")
+                    return
+            except Exception:
+                continue
+
+        now = asyncio.get_event_loop().time()
+        if now - last_log_at >= 10:
+            xiaohongshu_logger.info("[-] 小红书图片上传处理中，继续等待...")
+            last_log_at = now
+        await page.wait_for_timeout(1500)
+
+    await dump_xhs_debug(page, "xhs_image_upload_timeout")
+    raise TimeoutError("小红书图片上传等待超时")
 
 
 async def wait_xhs_upload_ready(page, timeout_ms: int = 180000):
@@ -302,8 +557,22 @@ async def wait_xhs_publish_button(page, selectors, timeout_ms: int = 180000):
 
         for selector in selectors:
             try:
-                locator = page.locator(selector).first
-                if await locator.count() > 0 and await locator.is_visible() and not await locator.is_disabled():
+                expected_text = "定时发布" if "定时发布" in selector else "发布"
+                locator_group = page.locator(selector)
+                count = await locator_group.count()
+                for index in range(count):
+                    locator = locator_group.nth(index)
+                    if not await locator.is_visible() or await locator.is_disabled():
+                        continue
+
+                    button_text = "".join((await locator.inner_text(timeout=1000)).split())
+                    if button_text != expected_text:
+                        continue
+
+                    box = await locator.bounding_box()
+                    if not box or box.get("x", 0) < 250:
+                        continue
+
                     return selector, locator
             except Exception:
                 continue
@@ -894,6 +1163,222 @@ class XiaoHongShuVideo(object):
             # 截图保存（取消注释使用）
             # await page.screenshot(path=f"location_error_{location}.png")
             return False
+
+    async def main(self):
+        async with async_playwright() as playwright:
+            await self.upload(playwright)
+
+
+class XiaoHongShuImage(object):
+    def __init__(
+        self,
+        title,
+        image_paths,
+        tags,
+        publish_date: datetime,
+        account_file,
+        description: str = "",
+        proxy=None,
+    ):
+        self.title = title or ""
+        self.image_paths = image_paths or []
+        self.tags = tags or []
+        self.publish_date = publish_date
+        self.account_file = account_file
+        self.description = description or ""
+        self.date_format = '%Y年%m月%d日 %H:%M'
+        self.local_executable_path = LOCAL_CHROME_PATH
+        self.proxy = proxy
+
+    def _caption_text(self) -> str:
+        parts = []
+        clean_desc = (self.description or "").strip()
+        if clean_desc:
+            parts.append(clean_desc)
+        clean_tags = []
+        seen = set()
+        for tag in self.tags:
+            tag_text = str(tag).strip().lstrip("#")
+            if not tag_text or tag_text in seen:
+                continue
+            seen.add(tag_text)
+            if re.search(rf"(?<!\S)#{re.escape(tag_text)}(?=\s|$)", clean_desc, flags=re.IGNORECASE):
+                continue
+            clean_tags.append(f"#{tag_text}")
+        if clean_tags:
+            parts.append(" ".join(clean_tags))
+        return "\n\n".join(parts).strip()
+
+    async def _fill_title(self, page: Page) -> bool:
+        title_text = (self.title or "").strip()[:20]
+        if not title_text:
+            return True
+
+        selectors = [
+            'input[placeholder*="填写标题"]',
+            'input[placeholder*="请输入标题"]',
+            'input[placeholder*="标题"]',
+            '.title-container input',
+            '.c-input_inner',
+        ]
+        for selector in selectors:
+            try:
+                locator = page.locator(selector).first
+                if await locator.count() > 0 and await locator.is_visible():
+                    await locator.click(timeout=3000)
+                    await page.keyboard.press("Control+A")
+                    await page.keyboard.press("Backspace")
+                    await locator.fill(title_text)
+                    await page.wait_for_timeout(500)
+                    value = await locator.input_value(timeout=1000)
+                    if title_text in value:
+                        xiaohongshu_logger.info(f"  [+] 小红书图文标题已填写: {selector}")
+                        return True
+            except Exception as exc:
+                xiaohongshu_logger.debug(f"  [-] 小红书图文标题选择器失败 {selector}: {exc}")
+
+        await dump_xhs_debug(page, "xhs_image_title_fill_failed")
+        return False
+
+    async def _fill_caption_and_tags(self, page: Page) -> bool:
+        caption = self._caption_text()
+        if not caption:
+            return True
+
+        selectors = [
+            ".ql-editor",
+            ".publish-editor .ql-editor",
+            "div.ql-container .ql-editor",
+            "div[contenteditable='true']",
+            "[data-placeholder*='正文']",
+            "[data-placeholder*='描述']",
+            "[data-placeholder]",
+        ]
+        for selector in selectors:
+            try:
+                editor = page.locator(selector).first
+                if await editor.count() == 0 or not await editor.is_visible():
+                    continue
+
+                await editor.click(timeout=3000)
+                await page.wait_for_timeout(300)
+                await page.keyboard.press("Control+A")
+                await page.keyboard.press("Backspace")
+                await page.keyboard.insert_text(caption)
+                await page.wait_for_timeout(500)
+                await editor.evaluate(
+                    """el => {
+                        el.dispatchEvent(new InputEvent('input', {
+                            bubbles: true,
+                            inputType: 'insertText',
+                            data: el.innerText || el.textContent || ''
+                        }));
+                        el.dispatchEvent(new Event('change', { bubbles: true }));
+                        el.blur();
+                    }"""
+                )
+                await page.wait_for_timeout(500)
+
+                actual = ""
+                try:
+                    actual = await editor.inner_text(timeout=2000)
+                except Exception:
+                    actual = await editor.text_content(timeout=2000) or ""
+
+                desc_ok = (not self.description.strip()) or self.description.strip()[:20] in actual
+                tags_ok = True
+                for tag in self.tags:
+                    tag_text = str(tag).strip().lstrip("#")
+                    if tag_text and tag_text not in actual:
+                        tags_ok = False
+                        break
+                if desc_ok and tags_ok:
+                    xiaohongshu_logger.info(f"  [+] 小红书图文正文/标签已填写: {selector}")
+                    return True
+
+                xiaohongshu_logger.warning(
+                    f"  [!] 小红书图文正文写入未通过校验: selector={selector}, actual={actual[:80]!r}"
+                )
+            except Exception as exc:
+                xiaohongshu_logger.debug(f"  [-] 小红书图文正文选择器失败 {selector}: {exc}")
+
+        await dump_xhs_debug(page, "xhs_image_caption_fill_failed")
+        return False
+
+    async def _fill_metadata(self, page: Page) -> None:
+        xiaohongshu_logger.info("  [-] 正在填写小红书图文标题、正文和标签...")
+        if not await self._fill_title(page):
+            raise RuntimeError("小红书图文标题填写失败，已停止发布")
+        if not await self._fill_caption_and_tags(page):
+            raise RuntimeError("小红书图文正文/标签填写失败，已停止发布")
+
+    async def _click_publish(self, page: Page) -> None:
+        if self.publish_date != 0:
+            helper = XiaoHongShuVideo(
+                title=self.title,
+                file_path=self.image_paths[0],
+                tags=self.tags,
+                publish_date=self.publish_date,
+                account_file=self.account_file,
+                proxy=self.proxy,
+            )
+            await helper.set_schedule_time_xiaohongshu(page, self.publish_date)
+            publish_button_selectors = [
+                'button:has-text("定时发布")',
+                'button.publish-btn:has-text("定时发布")',
+                '.publish-footer button:has-text("定时发布")',
+                'button[type="button"]:has-text("定时发布")',
+            ]
+        else:
+            publish_button_selectors = [
+                'button:has-text("发布")',
+                'button.publish-btn:has-text("发布")',
+                '.publish-footer button:has-text("发布")',
+                'button[type="button"]:has-text("发布")',
+                '.footer-btn button:has-text("发布")',
+            ]
+
+        selector, publish_btn = await wait_xhs_publish_button(page, publish_button_selectors)
+        xiaohongshu_logger.info(f"  [+] 找到小红书图文发布按钮，选择器: {selector}")
+        await publish_btn.click()
+        xiaohongshu_logger.info("  [+] 已点击小红书图文发布按钮")
+        await wait_xhs_publish_result(page)
+
+    async def upload(self, playwright: Playwright) -> None:
+        if not self.image_paths:
+            raise ValueError("小红书图文发布缺少图片素材")
+
+        launch_kwargs = {"headless": HEADLESS_FLAG}
+        if self.local_executable_path:
+            launch_kwargs["executable_path"] = self.local_executable_path
+
+        proxy_config = _normalize_proxy(self.proxy) or detect_xhs_proxy()
+        if proxy_config:
+            launch_kwargs["proxy"] = proxy_config
+            xiaohongshu_logger.info(f"Using Proxy: {proxy_config.get('server')}")
+
+        browser = await playwright.chromium.launch(**launch_kwargs)
+        context = await browser.new_context(
+            **build_context_options(
+                viewport={"width": 1600, "height": 900},
+                storage_state=f"{self.account_file}",
+            )
+        )
+
+        page = await context.new_page()
+        try:
+            await open_xhs_image_publish_page(page)
+            await dismiss_xhs_tour(page)
+            xiaohongshu_logger.info(f"[+] 正在上传小红书图文，共 {len(self.image_paths)} 张")
+            await set_xhs_image_files(page, self.image_paths)
+            await wait_xhs_image_upload_ready(page)
+            await self._fill_metadata(page)
+            await self._click_publish(page)
+            await context.storage_state(path=self.account_file)
+            xiaohongshu_logger.success("  [-] 小红书图文发布成功，cookie 已更新")
+        finally:
+            await context.close()
+            await browser.close()
 
     async def main(self):
         async with async_playwright() as playwright:

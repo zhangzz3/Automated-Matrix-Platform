@@ -17,6 +17,14 @@ class BatchTaskItem(BaseModel):
         validation_alias=AliasChoices("topics", "tags", "hashtag", "Hashtag"),
     )
     cover_path: Optional[str] = Field(None, description="覆盖封面路径")
+    content_type: Optional[Literal["video", "image"]] = Field(
+        default=None,
+        description="内容类型：video=视频，image=图文/多图",
+    )
+    image_paths: Optional[List[str]] = Field(
+        default=None,
+        description="图文模式下使用的多张图片路径列表",
+    )
     platform_titles: Optional[Dict[str, str]] = Field(
         default=None,
         description="按平台覆盖标题（key 可用平台代码/平台名）",
@@ -44,6 +52,19 @@ class BatchPublishRequest(BaseModel):
         validation_alias=AliasChoices("topics", "tags", "hashtag", "Hashtag"),
     )
     cover_path: Optional[str] = Field(None, description="统一封面路径")
+    content_type: Optional[Literal["video", "image"]] = Field(
+        default=None,
+        description="统一内容类型：video=视频，image=图文/多图",
+    )
+    image_paths: Optional[List[str]] = Field(
+        default=None,
+        description="图文模式下统一使用的多张图片路径列表（优先级低于 items 中的配置）",
+    )
+    combine_image_posts: bool = Field(
+        default=False,
+        description="图文模式下是否将多张图片合并为同一条发布任务",
+        validation_alias=AliasChoices("combine_image_posts", "combineImagePosts"),
+    )
     scheduled_time: Optional[str] = Field(None, description="定时发布时间")
     interval_control_enabled: bool = Field(
         default=False,

@@ -40,6 +40,67 @@ router = APIRouter(prefix="/auth", tags=["鐧诲綍璁よ瘉"])
 login_sessions: Dict[str, dict] = {}
 
 
+def _safe_json_dict(value: Any) -> Dict[str, Any]:
+    """Parse JSON-like values from storage_state/localStorage."""
+    if isinstance(value, dict):
+        return value
+    if not isinstance(value, str) or not value.strip():
+        return {}
+    try:
+        parsed = json.loads(value)
+        return parsed if isinstance(parsed, dict) else {}
+    except Exception:
+        return {}
+
+
+def _extract_xhs_identity_from_cookie_data(cookie_data: Any) -> Dict[str, str]:
+    """Read the real Xiaohongshu creator identity from a Playwright storage state."""
+    identity = {"red_id": "", "name": "", "avatar": "", "internal_user_id": ""}
+    if not isinstance(cookie_data, dict):
+        return identity
+
+    top_user_info = cookie_data.get("user_info")
+    if isinstance(top_user_info, dict):
+        identity["red_id"] = str(
+            top_user_info.get("redId")
+            or top_user_info.get("red_id")
+            or top_user_info.get("user_id")
+            or ""
+        ).strip()
+        identity["name"] = str(
+            top_user_info.get("userName")
+            or top_user_info.get("nickname")
+            or top_user_info.get("name")
+            or ""
+        ).strip()
+        identity["avatar"] = str(
+            top_user_info.get("userAvatar")
+            or top_user_info.get("avatar")
+            or ""
+        ).strip()
+
+    for origin in cookie_data.get("origins") or []:
+        if "xiaohongshu.com" not in str(origin.get("origin") or ""):
+            continue
+        for item in origin.get("localStorage") or []:
+            if item.get("name") != "USER_INFO_FOR_BIZ":
+                continue
+            biz_info = _safe_json_dict(item.get("value"))
+            red_id = str(biz_info.get("redId") or biz_info.get("red_id") or "").strip()
+            name = str(biz_info.get("userName") or biz_info.get("nickname") or "").strip()
+            avatar = str(biz_info.get("userAvatar") or biz_info.get("avatar") or "").strip()
+            internal_user_id = str(biz_info.get("userId") or "").strip()
+            if red_id:
+                identity["red_id"] = red_id
+            if name:
+                identity["name"] = name
+            if avatar:
+                identity["avatar"] = avatar
+            if internal_user_id:
+                identity["internal_user_id"] = internal_user_id
+    return identity
+
+
 def _fill_user_info_from_cookie(platform: str, cookie_data: dict, user_info: dict) -> dict:
     """Backfill user fields from cookie data when available."""
     try:
@@ -577,6 +638,16 @@ async def _save_xiaohongshu_login(session: dict, login_data: dict):
             }
 
         user_info = _fill_user_info_from_cookie("xiaohongshu", cookie_data, user_info)
+        xhs_identity = _extract_xhs_identity_from_cookie_data(cookie_data)
+        if xhs_identity.get("red_id"):
+            user_info["user_id"] = xhs_identity["red_id"]
+            user_info["red_id"] = xhs_identity["red_id"]
+        if xhs_identity.get("name"):
+            user_info["name"] = xhs_identity["name"]
+            user_info["nickname"] = xhs_identity["name"]
+        if xhs_identity.get("avatar"):
+            user_info["avatar"] = xhs_identity["avatar"]
+        cookie_data["user_info"] = user_info
 
         # Use user_id filename when available to avoid duplicate account_id cookies
         final_user_id = user_info.get("user_id") or ""

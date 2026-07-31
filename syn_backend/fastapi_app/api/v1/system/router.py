@@ -9,6 +9,7 @@ import asyncio
 import os
 import subprocess
 import sys
+import logging
 from pathlib import Path
 from datetime import datetime, timedelta
 import socket
@@ -16,6 +17,7 @@ import socket
 # 导入子路由
 from .browser_profiles import router as browser_profiles_router
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/system", tags=["系统维护"])
 
 # 注册子路由

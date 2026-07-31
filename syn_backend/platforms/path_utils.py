@@ -11,11 +11,13 @@ from __future__ import annotations
 from pathlib import Path
 from pathlib import PureWindowsPath
 from typing import Optional
+import logging
 import os
 import re
 import shutil
 
 
+logger = logging.getLogger(__name__)
 _SYN_BACKEND_DIR = Path(__file__).resolve().parent.parent
 
 

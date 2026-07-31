@@ -48,6 +48,7 @@ template_dirs
 # Node / frontend
 node_modules/
 syn_frontend_react/.next/
+syn_frontend_react/.next-old/
 syn_frontend_react/out/
 syn_frontend_react/.env.local
 

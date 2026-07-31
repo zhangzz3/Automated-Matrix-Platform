@@ -5,6 +5,7 @@ import os
 import asyncio
 import time
 import logging
+import re
 from pathlib import Path
 from datetime import datetime
 from utils.playwright_provider import async_playwright, Page
@@ -160,6 +161,83 @@ class DouyinUpload(BasePlatform):
     async def login(self, *args, **kwargs):
         """登录功能在 login.py 中实现"""
         raise NotImplementedError("请使用 DouyinLogin 类进行登录")
+
+    async def _click_image_tab(self, page: Page) -> bool:
+        """切换到「发布图文」Tab — 轮询等待 DOM 渲染后 JS 直接点击"""
+        logger.info("[DouyinUpload] 等待页面加载并查找「发布图文」Tab...")
+
+        # 轮询等待直到 DOM 中出现「发布图文」文字（最多 15 秒）
+        for attempt in range(6):
+            # 用 JS 在 DOM 中搜索
+            found = await page.evaluate("""() => {
+                const divs = document.querySelectorAll('div');
+                for (const d of divs) {
+                    const t = (d.textContent || '').trim();
+                    if (t === '发布图文') return d.className || 'exact_match';
+                }
+                for (const d of divs) {
+                    const t = (d.textContent || '').trim();
+                    if (t.startsWith('发布图文') && t.length < 16) return d.className || 'prefix_match';
+                }
+                return null;
+            }""")
+            if found:
+                logger.info(f"[DouyinUpload] 检测到 Tab ({found})，尝试 {attempt + 1}")
+                break
+            logger.info(f"[DouyinUpload] 第 {attempt + 1}/6 次扫描，「发布图文」未出现，等待...")
+            await page.wait_for_timeout(2500)
+        else:
+            # 6 次都没找到，dump 页面信息
+            try:
+                tabs_dump = await page.evaluate("""() => {
+                    const divs = document.querySelectorAll('div');
+                    const items = [];
+                    divs.forEach(d => {
+                        const t = (d.textContent || '').trim();
+                        if (t.includes('发布') || t.includes('tab')) items.push(t.substring(0, 50));
+                    });
+                    return items.slice(0, 30);
+                }""")
+                logger.warning(f"[DouyinUpload] 页面上包含「发布」/「tab」的元素: {tabs_dump}")
+            except Exception:
+                pass
+            logger.warning("[DouyinUpload] 15 秒内未找到「发布图文」Tab，页面可能未完全加载")
+            return
+
+        # 点击 Tab（去掉 visibility 检查，直接用 JS click）
+        clicked = await page.evaluate("""() => {
+            const divs = document.querySelectorAll('div');
+            for (const d of divs) {
+                const t = (d.textContent || '').trim();
+                if (t === '发布图文') { d.click(); return 'exact'; }
+            }
+            for (const d of divs) {
+                const t = (d.textContent || '').trim();
+                if (t.startsWith('发布图文') && t.length < 16) { d.click(); return 'prefix'; }
+            }
+            return null;
+        }""")
+
+        if not clicked:
+            logger.warning("[DouyinUpload] JS 点击失败，尝试 Playwright click")
+            try:
+                await page.get_by_text("发布图文").first.click(timeout=5000)
+            except Exception as e:
+                logger.warning(f"[DouyinUpload] Playwright click 也失败: {e}")
+                return
+
+        # 等待图片 input 出现（最多重试 3 次）
+        for i in range(3):
+            try:
+                await page.wait_for_selector('input[accept*="image"]', timeout=5000)
+                logger.info("[DouyinUpload] 已切换到图文 Tab")
+                return True
+            except Exception:
+                logger.info(f"[DouyinUpload] 等待图片 input... ({i + 1}/3)")
+                await page.wait_for_timeout(2000)
+
+        logger.warning("[DouyinUpload] 点击 Tab 后图片 input 未出现，可能页面仍在加载")
+        return False
     
     async def upload(self,
                     account_file: str,
@@ -197,6 +275,9 @@ class DouyinUpload(BasePlatform):
             async with async_playwright() as playwright:
                 logger.info(f"[DouyinUpload] 实现版本: {DOUYIN_PLATFORM_UPLOAD_BUILD_TAG} (file={__file__})")
 
+                content_type = kwargs.get("content_type", "video")
+                description = str(kwargs.get("description") or "")
+
                 # 🆕 标题清理逻辑（从旧版迁移）
                 clean_title = str(title).splitlines()[0].strip()
                 if "#" in clean_title:
@@ -205,16 +286,38 @@ class DouyinUpload(BasePlatform):
                 title = clean_title
 
                 account_file = resolve_cookie_file(account_file)
-                file_path = resolve_video_file(file_path)
+                if content_type == "image":
+                    image_paths = kwargs.get("image_paths") or [file_path]
+                    if not image_paths:
+                        raise ValueError("抖音图文发布缺少图片素材")
+                    if len(image_paths) > 30:
+                        raise ValueError(f"抖音图文最多支持 30 张图片，当前为 {len(image_paths)} 张")
+                    resolved_image_paths = [resolve_video_file(path) for path in image_paths if path]
+                    missing = [path for path in resolved_image_paths if not Path(str(path)).is_file()]
+                    if missing:
+                        raise FileNotFoundError(f"抖音图文图片文件不存在: {missing}")
+                    invalid = [
+                        path for path in resolved_image_paths
+                        if Path(str(path)).suffix.lower() not in {".jpg", ".jpeg", ".png", ".webp"}
+                    ]
+                    if invalid:
+                        raise ValueError(f"抖音图文仅支持 JPG、JPEG、PNG、WEBP 图片: {invalid}")
+                    file_path = resolved_image_paths[0]
+                    kwargs["image_paths"] = resolved_image_paths
+                else:
+                    file_path = resolve_video_file(file_path)
                 account_id_for_verification = str(kwargs.get("account_id") or Path(str(account_file)).stem)
                 account_name_for_verification = str(kwargs.get("account_name") or account_id_for_verification)
 
-                video_meta = probe_video_metadata(file_path)
-                cover_aspect_ratio = video_meta.get("cover_aspect_ratio")
-                logger.info(
-                    f"[DouyinUpload] 视频元数据: {video_meta.get('width')}x{video_meta.get('height')} "
-                    f"({video_meta.get('aspect_ratio')}, {video_meta.get('orientation')}), cover={cover_aspect_ratio}"
-                )
+                if content_type == "image":
+                    cover_aspect_ratio = None
+                else:
+                    video_meta = probe_video_metadata(file_path)
+                    cover_aspect_ratio = video_meta.get("cover_aspect_ratio")
+                    logger.info(
+                        f"[DouyinUpload] 视频元数据: {video_meta.get('width')}x{video_meta.get('height')} "
+                        f"({video_meta.get('aspect_ratio')}, {video_meta.get('orientation')}), cover={cover_aspect_ratio}"
+                    )
                 
                 publish_dt: Optional[datetime] = None
                 if publish_date:
@@ -296,24 +399,64 @@ class DouyinUpload(BasePlatform):
                 # 快速关闭引导（减少尝试次数）
                 await dismiss_douyin_tour(page, max_attempts=3)
 
-                logger.info(f"[DouyinUpload] 正在上传视频: {title}")
+                # 图文发布：先切换到图文 Tab
+                if content_type == "image":
+                    if not await self._click_image_tab(page):
+                        raise RuntimeError("抖音图文入口未加载完成，未找到图片上传控件")
 
-                # 上传视频文件（直接上传，不再等待页面URL）
-                logger.info(f"[DouyinUpload] 准备上传视频文件: {file_path}")
-                await page.locator("div[class^='container'] input").set_input_files(file_path)
+                logger.info(f"[DouyinUpload] 正在上传: {title}")
+
+                # 上传文件
+                if content_type == "image":
+                    paths = kwargs.get("image_paths")
+                    upload_paths = paths if (paths and isinstance(paths, list) and len(paths) > 0) else [file_path]
+                    logger.info(f"[DouyinUpload] 上传 {len(upload_paths)} 张图片")
+                    img_input = page.locator('input[accept*="image"]').first
+                    try:
+                        await img_input.set_input_files(upload_paths, timeout=30000)
+                    except Exception as e:
+                        logger.error(f"[DouyinUpload] 图片上传 input 设置失败: {e}")
+                        raise
+                else:
+                    await page.locator("div[class^='container'] input").set_input_files(file_path)
 
                 # 等待进入发布页面
                 await self._wait_for_upload_page(page)
                 await dismiss_douyin_tour(page, max_attempts=2)
 
-                # 填充标题和标签
-                await self._fill_title_and_tags(page, title, tags, enable_third_party=enable_third_party)
-                
-                # 等待视频上传完成
-                await self._wait_for_video_upload(page)
+                if content_type == "image":
+                    # 图文页的文案编辑器通常在图片上传完成后才稳定渲染。
+                    # 先等上传完成，文案最后在封面确认后填写，避免被页面刷新/弹窗覆盖。
+                    await self._wait_for_video_upload(page)
+                else:
+                    # 视频模式保留原顺序：上传过程中即可填写标题/话题。
+                    await self._fill_title_and_tags(
+                        page,
+                        title,
+                        tags,
+                        enable_third_party=enable_third_party,
+                        content_type=content_type,
+                        description=description,
+                    )
+                    await self._wait_for_video_upload(page)
                 
                 # 设置封面（尽量设置，避免"请设置封面后再发布"）
-                await self._set_thumbnail_best_effort(page, thumbnail_path, cover_aspect_ratio=cover_aspect_ratio)
+                await self._set_thumbnail_best_effort(
+                    page,
+                    thumbnail_path,
+                    cover_aspect_ratio=cover_aspect_ratio,
+                    content_type=content_type,
+                )
+
+                if content_type == "image":
+                    # 图文文案放在发布前最后写入，防止封面弹窗或上传完成状态重绘清空文案。
+                    await self._fill_title_and_tags(
+                        page,
+                        title,
+                        tags,
+                        enable_third_party=enable_third_party,
+                        content_type=content_type,
+                    )
 
                 # 设置地理位置（如果提供）
                 if location:
@@ -475,9 +618,20 @@ class DouyinUpload(BasePlatform):
     async def _is_cover_modal_open(self, page: Page) -> bool:
         try:
             loc = self._cover_modal_locator(page).first
-            return (await loc.count()) > 0 and await loc.is_visible()
+            if (await loc.count()) > 0 and await loc.is_visible():
+                return True
         except Exception:
-            return False
+            pass
+        # 图文发布封面弹窗：class="card-gkf5WW full-q_Xr0F" + title="设置封面"
+        try:
+            image_modal = page.locator('div.card-gkf5WW.full-q_Xr0F').first
+            if (await image_modal.count()) > 0 and await image_modal.is_visible():
+                title_text = await image_modal.locator('div.title-UUrMOP').first.inner_text()
+                if title_text and '设置封面' in title_text:
+                    return True
+        except Exception:
+            pass
+        return False
 
     async def _wait_cover_modal_closed(self, page: Page, timeout_ms: int = 20000) -> None:
         """
@@ -490,6 +644,16 @@ class DouyinUpload(BasePlatform):
                 return
 
             try:
+                # 图文封面弹窗优先使用确定按钮（避免点到其他确定按钮）
+                img_confirm = page.locator(
+                    "div.card-gkf5WW.full-q_Xr0F button.submit-eXWVUP:has-text('确定')"
+                ).first
+                if await img_confirm.count() and await img_confirm.is_visible() and await img_confirm.is_enabled():
+                    await img_confirm.click(timeout=2000)
+                    logger.info("[DouyinUpload] 已点击图文封面确定按钮，等待关闭")
+                    await page.wait_for_timeout(500)
+                    continue
+
                 for sel in [
                     "div#tooltip-container button:visible:has-text('完成')",
                     "button:visible:has-text('完成')",
@@ -512,6 +676,20 @@ class DouyinUpload(BasePlatform):
         """Dismiss Douyin guides/upsells that can block the publish button."""
         for _ in range(rounds):
             clicked = False
+
+            # 优先关闭图文封面弹窗（会完全阻挡发布按钮）
+            try:
+                img_confirm = page.locator(
+                    "div.card-gkf5WW.full-q_Xr0F button.submit-eXWVUP:has-text('确定')"
+                ).first
+                if await img_confirm.count() and await img_confirm.is_visible(timeout=500):
+                    await img_confirm.click(timeout=2000)
+                    logger.info("[DouyinUpload] 已关闭图文封面弹窗（确定）")
+                    clicked = True
+                    await page.wait_for_timeout(500)
+                    continue
+            except Exception:
+                pass
 
             # Text-first handling for guide bubbles and the horizontal-cover upsell.
             for text in ("我知道了", "暂不设置", "知道了", "跳过"):
@@ -607,12 +785,15 @@ class DouyinUpload(BasePlatform):
         thumbnail_path: Optional[str],
         *,
         cover_aspect_ratio: Optional[str] = None,
+        content_type: str = "video",
     ) -> None:
         """
         设置封面（使用旧版 uploader 的稳定逻辑）
         """
         try:
-            logger.info(f"[DouyinUpload] 开始设置封面（视频比例={cover_aspect_ratio}）")
+            logger.info(f"[DouyinUpload] 开始设置封面（视频比例={cover_aspect_ratio}, content_type={content_type}）")
+
+            is_image = content_type == "image"
 
             # 步骤1: 点击编辑封面入口（多个 fallback）
             clicked = False
@@ -643,13 +824,42 @@ class DouyinUpload(BasePlatform):
                 )
                 logger.info("[DouyinUpload] ✅ 封面弹窗已出现")
             except Exception as e:
-                # Fallback: 检查是否有 role=dialog
+                # Fallback: 检查是否有 role=dialog 或图文封面弹窗
                 try:
                     await page.wait_for_selector('[role="dialog"]:visible', timeout=3000)
                     logger.info("[DouyinUpload] ✅ 封面弹窗已出现（dialog）")
                 except Exception:
-                    logger.warning(f"[DouyinUpload] 等待封面弹窗超时: {e}")
-                    return
+                    # 图文封面弹窗使用不同 DOM，直接检查确定按钮
+                    if is_image:
+                        try:
+                            await page.wait_for_selector(
+                                'div.card-gkf5WW.full-q_Xr0F:visible button.submit-eXWVUP:has-text("确定")',
+                                timeout=5000
+                            )
+                            logger.info("[DouyinUpload] ✅ 图文封面弹窗已出现")
+                        except Exception:
+                            logger.warning(f"[DouyinUpload] 等待封面弹窗超时: {e}")
+                            return
+                    else:
+                        logger.warning(f"[DouyinUpload] 等待封面弹窗超时: {e}")
+                        return
+
+            # 图文模式：直接点击"确定"确认默认封面
+            if is_image:
+                try:
+                    confirm_btn = page.locator(
+                        'div.card-gkf5WW.full-q_Xr0F button.submit-eXWVUP:has-text("确定")'
+                    ).first
+                    if await confirm_btn.count() > 0 and await confirm_btn.is_visible():
+                        await confirm_btn.click(timeout=5000)
+                        logger.info("[DouyinUpload] ✅ 图文封面已点击确定")
+                        await page.wait_for_timeout(500)
+                        # 等待弹窗关闭
+                        await self._wait_cover_modal_closed(page, timeout_ms=12000)
+                        logger.info("[DouyinUpload] ✅ 图文封面弹窗已关闭")
+                        return
+                except Exception as img_err:
+                    logger.warning(f"[DouyinUpload] 图文封面确定按钮点击失败: {img_err}")
 
             # 步骤3: 尝试点击"设置竖封面"（如果有）
             try:
@@ -978,12 +1188,140 @@ class DouyinUpload(BasePlatform):
             except:
                 pass
 
+            # 图文页面检测
+            try:
+                if await page.locator('button:has-text("发布")').first.count() > 0:
+                    logger.info(f"[DouyinUpload] 检测到发布按钮，已进入发布页面: {current_url}")
+                    break
+            except:
+                pass
+
             await asyncio.sleep(0.5)
+
+    def _compose_image_caption(self, title: str, description: str, tags: list) -> str:
+        parts = []
+        clean_title = (title or "").strip()
+        if clean_title:
+            parts.append(clean_title)
+
+        clean_description = (description or "").strip()
+        if clean_title:
+            while clean_description.startswith(clean_title):
+                clean_description = clean_description[len(clean_title):].lstrip(" \t\r\n")
+        for tag in tags or []:
+            tag_text = str(tag).strip().lstrip("#")
+            if tag_text:
+                clean_description = re.sub(
+                    rf"(?<!\S)#{re.escape(tag_text)}(?=\s|$)",
+                    " ",
+                    clean_description,
+                    flags=re.IGNORECASE,
+                )
+        clean_description = re.sub(r"\s+", " ", clean_description).strip()
+        if clean_description:
+            parts.append(clean_description)
+
+        clean_tags = []
+        seen = set()
+        for tag in tags or []:
+            tag_text = str(tag).strip().lstrip("#")
+            if tag_text and tag_text.lower() not in seen:
+                seen.add(tag_text.lower())
+                clean_tags.append(f"#{tag_text}")
+        if clean_tags:
+            parts.append(" ".join(clean_tags))
+        return "\n\n".join(parts).strip()
+
+    async def _fill_image_caption(self, page: Page, title: str, description: str, tags: list) -> bool:
+        caption = self._compose_image_caption(title, description, tags)
+        if not caption:
+            logger.warning("[DouyinUpload] 图文模式标题、正文和标签均为空，跳过文案填写")
+            return True
+
+        selectors = [
+            ".zone-container",
+            "[contenteditable='true'][placeholder*='描述']",
+            "[contenteditable='true'][placeholder*='标题']",
+            "[contenteditable='true'][data-placeholder*='描述']",
+            "[contenteditable='true'][data-placeholder*='标题']",
+            "div[contenteditable='true']",
+            "div[contenteditable]",
+        ]
+
+        for selector in selectors:
+            try:
+                candidates = page.locator(selector)
+                count = await candidates.count()
+                for idx in range(min(count, 8)):
+                    zone = candidates.nth(idx)
+                    if not await zone.is_visible():
+                        continue
+
+                    await zone.scroll_into_view_if_needed(timeout=3000)
+                    await zone.click(timeout=3000)
+                    await page.wait_for_timeout(200)
+                    await page.keyboard.press("Control+KeyA")
+                    await page.keyboard.press("Backspace")
+                    await page.keyboard.insert_text(caption)
+                    await page.wait_for_timeout(500)
+                    await zone.evaluate(
+                        """el => {
+                            el.dispatchEvent(new InputEvent('input', {
+                                bubbles: true,
+                                inputType: 'insertText',
+                                data: el.innerText || el.textContent || ''
+                            }));
+                            el.dispatchEvent(new Event('change', { bubbles: true }));
+                            el.blur();
+                        }"""
+                    )
+                    await page.wait_for_timeout(500)
+
+                    actual = ""
+                    try:
+                        actual = await zone.inner_text(timeout=2000)
+                    except Exception:
+                        actual = await zone.text_content(timeout=2000) or ""
+
+                    title_ok = (not title) or ((title or "").strip() in actual)
+                    tag_ok = True
+                    for tag in tags or []:
+                        tag_text = str(tag).strip().lstrip("#")
+                        if tag_text and tag_text not in actual:
+                            tag_ok = False
+                            break
+
+                    if title_ok and tag_ok:
+                        logger.info(f"[DouyinUpload] 图文文案已填写并校验通过: selector={selector}, index={idx}")
+                        return True
+
+                    logger.warning(
+                        f"[DouyinUpload] 图文文案写入未通过校验: selector={selector}, "
+                        f"index={idx}, actual={actual[:80]!r}"
+                    )
+            except Exception as e:
+                logger.debug(f"[DouyinUpload] 图文文案选择器失败: {selector}, error={e}")
+                continue
+
+        await self._debug_dump(page, "douyin_image_caption_fill_failed")
+        logger.error("[DouyinUpload] 图文文案填写失败：未找到可用文案输入框或写入后未生效")
+        return False
     
-    async def _fill_title_and_tags(self, page: Page, title: str, tags: list, enable_third_party: bool = True):
-        """填充标题和标签"""
-        logger.info("[DouyinUpload] 填充标题和标签...")
-        await self._fill_title_best_effort(page, title)
+    async def _fill_title_and_tags(
+        self,
+        page: Page,
+        title: str,
+        tags: list,
+        enable_third_party: bool = True,
+        content_type: str = "video",
+        description: str = "",
+    ):
+        """填充标题和标签
+
+        视频模式：标题填独立标题框，标签填描述框（.zone-container）。
+        图文模式：抖音没有独立标题框，标题和标签都写入同一个文案/描述框。
+        """
+        logger.info(f"[DouyinUpload] 填充标题和标签... content_type={content_type}")
 
         # 🆕 标签去重与数量限制（从旧版迁移）
         seen = set()
@@ -1004,8 +1342,23 @@ class DouyinUpload(BasePlatform):
 
         logger.info(f"[DouyinUpload] 标签已去重: {len(tags)} -> {len(normalized_tags)} 个")
 
+        desired_title = (title or "").strip()
+        is_image = content_type == "image"
+
+        # ---------------- 图文模式：标题+标签统一写入文案框 ----------------
+        if is_image:
+            ok = await self._fill_image_caption(page, desired_title, description, normalized_tags)
+            if not ok:
+                raise RuntimeError("抖音图文文案填写失败，已停止发布以避免无标题/无标签作品")
+
+            if enable_third_party:
+                await self._enable_third_party_sync(page)
+            return
+
+        # ---------------- 视频模式：标题填独立框，标签填描述框 ----------------
+        await self._fill_title_best_effort(page, desired_title)
+
         # 添加话题标签 (在描述框中)
-        # 用户确认描述框位置为 zone-container
         css_selector = ".zone-container"
         try:
             zone = page.locator(css_selector).first
@@ -1051,6 +1404,10 @@ class DouyinUpload(BasePlatform):
         # 🆕 第三方平台同步（头条/西瓜）（从旧版迁移）
         if enable_third_party:
             await self._enable_third_party_sync(page)
+
+        # 🆕 第三方平台同步（头条/西瓜）（从旧版迁移）
+        if enable_third_party:
+            await self._enable_third_party_sync(page)
     
     async def _wait_for_video_upload(self, page: Page):
         """等待视频上传完成"""
@@ -1061,9 +1418,17 @@ class DouyinUpload(BasePlatform):
                 if count > 0:
                     logger.info("[DouyinUpload] 视频上传完成")
                     break
+                # 图文上传完成标志
+                if await page.locator('text="清空并重新上传"').count() > 0:
+                    logger.info("[DouyinUpload] 图片上传完成 - 清空并重新上传")
+                    break
+                # 图文：检查封面设置按钮，出现说明上传完成
+                if await page.locator('text="封面设置"').count() > 0:
+                    logger.info("[DouyinUpload] 图片上传完成 - 封面设置")
+                    break
                 if time.monotonic() - start > 60 * 20:
                     await self._debug_dump(page, "douyin_upload_timeout")
-                    raise TimeoutError("抖音视频上传超时（20min），请检查网络/页面状态")
+                    raise TimeoutError("抖音上传超时（20min），请检查网络/页面状态")
                 logger.info("[DouyinUpload] 正在上传视频...")
                 await asyncio.sleep(2)
             except:
@@ -1331,6 +1696,9 @@ class DouyinUpload(BasePlatform):
             "/creator-micro/content/success",
             "/creator-micro/creator/manage",
         )
+        # 图文发布成功后回到首页（URL 不含 /creator-micro 子路径）
+        if "creator.douyin.com" in normalized and "/creator-micro" not in normalized:
+            return True
         return any(marker in normalized for marker in success_markers)
 
     async def _has_publish_success_signal(self, page: Page) -> bool:

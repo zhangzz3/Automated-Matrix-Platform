@@ -110,19 +110,12 @@
           "!**/tests",
           "!**/.pytest_cache",
           "!**/data/cookies/**",
-          "!**/cookiesFile/**",
           "!**/fingerprints/**",
           "!**/browser_profiles/**",
           "!**/videoFile/**",
           "!**/logs/**",
           "!**/.env",
           "!**/debug_screenshots/**",
-          "!**/db/*.db",
-          "!**/db/*.db-*",
-          "!**/db/*.sqlite",
-          "!**/db/*.sqlite-*",
-          "!**/db/*.json",
-          "!**/db/frontend_accounts_snapshot.json",
           "!**/backups/**",
           "!**/nul"
         ]
@@ -155,7 +148,6 @@
           "**/*",
           "!**/__pycache__/**",
           "!**/*.pyc",
-          "!**/cookiesFile/**",
           "!**/browser_profiles/**",
           "!**/logs/**",
           "!**/nul"
