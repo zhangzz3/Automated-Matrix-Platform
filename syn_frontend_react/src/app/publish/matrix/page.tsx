@@ -16,6 +16,7 @@ import {
   X,
   ShieldCheck,
   Video,
+  Images,
   Hash,
   AtSign,
   Edit2,
@@ -53,7 +54,7 @@ import {
   SheetTitle,
 } from "@/components/ui/sheet"
 import { PageHeader } from "@/components/layout/page-scaffold"
-import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
+import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { PlatformSelector, PlatformKey, PLATFORMS } from "../components/PlatformSelector"
 import { DouyinConfig, KuaishouConfig, XhsConfig, BilibiliConfig, VideoChannelConfig } from "../components/PlatformConfigs"
 import { MaterialMetadataEditor } from "../components/MaterialMetadataEditor"
@@ -71,6 +72,10 @@ const PLATFORM_CODE_MAP: Record<PlatformKey, number> = {
 }
 
 type IntervalMode = "account_first" | "video_first"
+type PublishContentType = "video" | "image"
+
+const IMAGE_PUBLISH_PLATFORMS: readonly PlatformKey[] = ["douyin", "kuaishou", "xiaohongshu"]
+const VIDEO_PUBLISH_PLATFORMS: readonly PlatformKey[] = PLATFORMS.map((platform) => platform.key)
 
 const INTERVAL_OPTIONS: {
   key: IntervalMode
@@ -245,6 +250,7 @@ export default function PublishPage() {
   }, [materialsData])
 
   // 表单状态
+  const [publishType, setPublishType] = useState<PublishContentType>("video")
   const [plan, setPlan] = useState<PublishPlan>({
     name: "",
     platforms: [],
@@ -275,24 +281,29 @@ export default function PublishPage() {
   const [firstFrameById, setFirstFrameById] = useState<Record<string, string>>({})
   const [accountDrawerOpen, setAccountDrawerOpen] = useState(false)
   const [accountSearchKeyword, setAccountSearchKeyword] = useState("")
-  // 合并为一条图文开关
   const [combineImagePosts, setCombineImagePosts] = useState(false)
 
   // 提取素材分组列表
   const materialGroups = useMemo(() => {
     const groups = new Set<string>()
-    for (const m of materials) {
+    for (const m of materials.filter((material) => publishType === "image" ? isImageMaterial(material) : !isImageMaterial(material))) {
       const g = (m as any).group || ""
       if (g) groups.add(g)
     }
     return Array.from(groups).sort()
-  }, [materials])
+  }, [materials, publishType])
 
   const filterMaterial = useCallback((m: Material) => {
     const matchKeyword = m.filename.toLowerCase().includes(materialKeyword.toLowerCase())
     const matchGroup = materialGroupFilter === "all" || ((m as any).group || "") === materialGroupFilter
-    return matchKeyword && matchGroup
-  }, [materialKeyword, materialGroupFilter])
+    const matchType = publishType === "image" ? isImageMaterial(m) : !isImageMaterial(m)
+    return matchKeyword && matchGroup && matchType
+  }, [materialKeyword, materialGroupFilter, publishType])
+
+  const pickerMaterials = useMemo(
+    () => materials.filter(filterMaterial),
+    [materials, filterMaterial]
+  )
 
   const renderMaterialPreview = useCallback((material: Material, iconClassName = "w-6 h-6 text-white/20") => {
     const id = String(material.id)
@@ -388,18 +399,21 @@ export default function PublishPage() {
 
   useEffect(() => {
     if (plan.materials.length === 0) return
-    ensureFirstFrames(plan.materials.map(String))
-  }, [plan.materials, ensureFirstFrames])
+    const videoIds = materials
+      .filter((material) => plan.materials.includes(String(material.id)) && !isImageMaterial(material))
+      .map((material) => String(material.id))
+    ensureFirstFrames(videoIds)
+  }, [plan.materials, materials, ensureFirstFrames])
 
   useEffect(() => {
     if (!materialPickerOpen) return
-    const visible = materials
-      .filter(filterMaterial)
+    if (publishType === "image") return
+    const visible = pickerMaterials
       .slice(0, 32)
       .map((m) => String(m.id))
     if (visible.length === 0) return
     ensureFirstFrames(visible)
-  }, [materialPickerOpen, materials, filterMaterial, ensureFirstFrames])
+  }, [materialPickerOpen, pickerMaterials, publishType, ensureFirstFrames])
   const [materialMetadata, setMaterialMetadata] = useState<Record<string, MaterialMetadata>>({})
   const [isGeneratingAI, setIsGeneratingAI] = useState(false)
 
@@ -516,7 +530,8 @@ export default function PublishPage() {
           const draft = materialMetadata[String(material.id)] || {}
           const titlePrompt = String(draft.title || "").trim()
           const tagsPrompt = (draft.tags && draft.tags.length > 0 ? draft.tags.join(" ") : "").trim()
-          const filename = String((material as any).filename || "视频素材")
+          const contentLabel = publishType === "image" ? "图文" : "短视频"
+          const filename = String((material as any).filename || `${contentLabel}素材`)
           const baseName = filename.replace(/\.[^.]+$/, "")
           const response = await fetch("/api/v1/ai/chat", {
             method: "POST",
@@ -524,7 +539,7 @@ export default function PublishPage() {
             body: JSON.stringify({
               messages: [{
                 role: "user",
-                content: `请基于输入的标题/标签 prompt 优化生成短视频标题与标签（中文优先）；若 prompt 为空，则参考文件名进行二创。\n\n输入：\n- 文件名：${filename}\n- 文件名(去扩展)：${baseName}\n- 标题 prompt：${titlePrompt || "（空）"}\n- 标签 prompt：${tagsPrompt || "（空）"}\n\n要求：\n1) title：不超过30字；若有标题 prompt，保留核心含义并润色；如包含英文词请翻译为中文（专有名词可保留原文并加中文释义）\n2) tags：最多4个字符串数组；不要带#；不要重复；尽量沿用/改编标签 prompt 主题\n3) 只返回严格 JSON（不要markdown），格式：{\"title\":\"...\",\"tags\":[\"...\",...]}\n`
+                content: `请基于输入的标题/标签 prompt 优化生成${contentLabel}标题与标签（中文优先）；若 prompt 为空，则参考文件名进行二创。\n\n输入：\n- 文件名：${filename}\n- 文件名(去扩展)：${baseName}\n- 标题 prompt：${titlePrompt || "（空）"}\n- 标签 prompt：${tagsPrompt || "（空）"}\n\n要求：\n1) title：不超过30字；若有标题 prompt，保留核心含义并润色；如包含英文词请翻译为中文（专有名词可保留原文并加中文释义）\n2) tags：最多4个字符串数组；不要带#；不要重复；尽量沿用/改编标签 prompt 主题\n3) 只返回严格 JSON（不要markdown），格式：{\"title\":\"...\",\"tags\":[\"...\",...]}\n`
               }],
               stream: false
             })
@@ -605,7 +620,8 @@ export default function PublishPage() {
       const draft = materialMetadata[String(material.id)] || {}
       const titlePrompt = String(prompts?.titlePrompt || draft.title || "").trim()
       const tagsPrompt = String(prompts?.tagsPrompt || (draft.tags && draft.tags.length > 0 ? draft.tags.join(" ") : "") || "").trim()
-      const filename = String((material as any).filename || "视频素材")
+      const contentLabel = publishType === "image" ? "图文" : "短视频"
+      const filename = String((material as any).filename || `${contentLabel}素材`)
       const baseName = filename.replace(/\.[^.]+$/, "")
       const response = await fetch("/api/v1/ai/chat", {
         method: "POST",
@@ -613,7 +629,7 @@ export default function PublishPage() {
         body: JSON.stringify({
           messages: [{
             role: "user",
-            content: `请基于输入的标题/标签 prompt 优化生成短视频标题与标签（中文优先）；若 prompt 为空，则参考文件名进行二创。\n\n输入：\n- 文件名：${filename}\n- 文件名(去扩展)：${baseName}\n- 标题 prompt：${titlePrompt || "（空）"}\n- 标签 prompt：${tagsPrompt || "（空）"}\n\n要求：\n1) title：不超过30字；若有标题 prompt，保留核心含义并润色；如包含英文词请翻译为中文（专有名词可保留原文并加中文释义）\n2) tags：最多4个字符串数组；不要带#；不要重复；尽量沿用/改编标签 prompt 主题\n3) 只返回严格 JSON（不要markdown），格式：{\"title\":\"...\",\"tags\":[\"...\",...]}\n`
+            content: `请基于输入的标题/标签 prompt 优化生成${contentLabel}标题与标签（中文优先）；若 prompt 为空，则参考文件名进行二创。\n\n输入：\n- 文件名：${filename}\n- 文件名(去扩展)：${baseName}\n- 标题 prompt：${titlePrompt || "（空）"}\n- 标签 prompt：${tagsPrompt || "（空）"}\n\n要求：\n1) title：不超过30字；若有标题 prompt，保留核心含义并润色；如包含英文词请翻译为中文（专有名词可保留原文并加中文释义）\n2) tags：最多4个字符串数组；不要带#；不要重复；尽量沿用/改编标签 prompt 主题\n3) 只返回严格 JSON（不要markdown），格式：{\"title\":\"...\",\"tags\":[\"...\",...]}\n`
           }],
           stream: false
         })
@@ -714,26 +730,24 @@ export default function PublishPage() {
     return materials.filter(m => plan.materials.includes(String(m.id)))
   }, [materials, plan.materials])
 
-  const allImages = useMemo(() => {
-    return selectedMaterialsList.length > 0 &&
-      selectedMaterialsList.every(isImageMaterial)
-  }, [selectedMaterialsList])
-
-  const canCombineImagePosts = allImages && selectedMaterialsList.length > 1
+  const selectedImagePathCount = useMemo(() => selectedMaterialsList.reduce((total, material) => {
+    const paths = Array.isArray((material as any).image_paths) ? (material as any).image_paths.filter(Boolean) : []
+    return total + Math.max(paths.length, 1)
+  }, 0), [selectedMaterialsList])
+  const canCombineImagePosts = publishType === "image" && selectedImagePathCount > 1
+  const effectiveCombineImagePosts = publishType === "image" && canCombineImagePosts && combineImagePosts
   const combineImagePostsHint = selectedMaterialsList.length === 0
-    ? "请先添加至少 2 张图片素材"
-    : !allImages
-      ? "只有全部素材都是图片时才能合并图文"
-      : selectedMaterialsList.length <= 1
-        ? "至少选择 2 张图片才可合并"
-        : "将多张图片合并为一条图文发布"
-  const effectiveContentCount = combineImagePosts && canCombineImagePosts ? 1 : plan.materials.length
+    ? "请先添加图片合集"
+    : selectedImagePathCount <= 1
+      ? "至少需要 2 张图片才可合并"
+      : "把当前选择的所有图片合并为一条图文"
+  const effectiveContentCount = effectiveCombineImagePosts && canCombineImagePosts ? 1 : plan.materials.length
 
   useEffect(() => {
-    if (!canCombineImagePosts) {
+    if (publishType !== "image" || !canCombineImagePosts) {
       setCombineImagePosts(false)
     }
-  }, [canCombineImagePosts])
+  }, [canCombineImagePosts, publishType])
 
   // 分页数据
   const paginatedMaterials = useMemo(() => {
@@ -751,6 +765,33 @@ export default function PublishPage() {
   }, [totalPages, currentPage])
 
   // 切换平台选择
+  const handlePublishTypeChange = (nextType: PublishContentType) => {
+    if (nextType === publishType) return
+    const availablePlatforms = nextType === "image" ? IMAGE_PUBLISH_PLATFORMS : VIDEO_PUBLISH_PLATFORMS
+
+    setPublishType(nextType)
+    setPlan(prev => {
+      const platforms = prev.platforms.filter(platform => availablePlatforms.includes(platform))
+      const platformSet = new Set(platforms)
+      return {
+        ...prev,
+        platforms,
+        accounts: prev.accounts.filter(accountId => {
+          const account = accounts.find(item => item.id === accountId)
+          return Boolean(account && platformSet.has(account.platform as PlatformKey))
+        }),
+        materials: [],
+        coverPath: "",
+      }
+    })
+    setMaterialMetadata({})
+    setCombineImagePosts(false)
+    setMaterialKeyword("")
+    setMaterialGroupFilter("all")
+    setCurrentPage(1)
+    setEditingMaterialId(null)
+  }
+
   const togglePlatform = (platform: PlatformKey) => {
     setPlan(prev => ({
       ...prev,
@@ -839,6 +880,19 @@ export default function PublishPage() {
         throw new Error("请选择发布平台")
       }
 
+      const mismatchedMaterials = selectedMaterialsList.filter(material =>
+        publishType === "image" ? !isImageMaterial(material) : isImageMaterial(material)
+      )
+      if (mismatchedMaterials.length > 0) {
+        throw new Error(publishType === "image" ? "图文发布只能选择图片合集" : "视频发布只能选择视频素材")
+      }
+      if (publishType === "image") {
+        const unsupportedPlatforms = plan.platforms.filter(platform => !IMAGE_PUBLISH_PLATFORMS.includes(platform))
+        if (unsupportedPlatforms.length > 0) {
+          throw new Error("图文发布目前仅支持抖音、快手和小红书")
+        }
+      }
+
       // 验证账号平台一致性
       const selectedAccounts = accounts.filter(acc => plan.accounts.includes(acc.id))
       const invalidAccounts = selectedAccounts.filter(
@@ -917,11 +971,12 @@ export default function PublishPage() {
         }
       }
 
-      // 检测是否全部为图片素材
-      const allImages = selectedMaterialsList.length > 0 &&
-        selectedMaterialsList.every(isImageMaterial)
-      const imagePaths = allImages
-        ? selectedMaterialsList.map(m => String((m as any).fileUrl || (m as any).file_path || ""))
+      const imagePaths = publishType === "image"
+        ? selectedMaterialsList.flatMap((material) => {
+            const paths = Array.isArray((material as any).image_paths) ? (material as any).image_paths.filter(Boolean) : []
+            if (paths.length > 0) return paths.map(String)
+            return [String((material as any).storageKey || (material as any).file_path || "")].filter(Boolean)
+          })
         : undefined
 
       const payload = {
@@ -945,10 +1000,9 @@ export default function PublishPage() {
         // 🆕 NEW: Deduplication parameters
         allow_duplicate_publish: plan.allowDuplicatePublish,
         dedup_window_days: plan.dedupWindowDays,
-        // 🆕 NEW: 图文发���参数
-        content_type: allImages ? "image" as const : undefined,
-        image_paths: imagePaths,
-        combine_image_posts: combineImagePosts ? true : undefined,
+        content_type: publishType,
+        image_paths: effectiveCombineImagePosts ? imagePaths : undefined,
+        combine_image_posts: effectiveCombineImagePosts ? true : undefined,
       }
 
       // 调试日志
@@ -1096,28 +1150,8 @@ export default function PublishPage() {
     <div className="space-y-8 px-4 py-4 md:px-6 md:py-6">
       <PageHeader
         title="矩阵发布"
-        // description="一键分发内容到多个平台，支持定时、变量、间隔控制"
         actions={
           <div className="flex gap-3 items-center">
-            <label
-              className={cn(
-                "flex items-center gap-2 rounded-full border px-3 py-2 text-sm transition",
-                canCombineImagePosts
-                  ? "cursor-pointer border-white/10 bg-white/5 text-white hover:bg-white/10"
-                  : "cursor-not-allowed border-white/5 bg-white/[0.03] text-white/35"
-              )}
-              title={combineImagePostsHint}
-            >
-              <Switch
-                checked={combineImagePosts}
-                disabled={!canCombineImagePosts}
-                onCheckedChange={setCombineImagePosts}
-              />
-              合并为一条图文
-            </label>
-            {combineImagePosts && (
-              <span className="text-xs text-amber-400/80 italic ml-1">标题/话题取自第一张图片的AI元数据</span>
-            )}
             {/* <Button
               variant="outline"
               onClick={() => savePlanMutation.mutate()}
@@ -1141,19 +1175,48 @@ export default function PublishPage() {
               ) : (
                 <Send className="mr-2 h-4 w-4" />
               )}
-              立即发布
+              发布{publishType === "image" ? "图文" : "视频"}
             </Button>
           </div>
         }
       />
 
+      <div className="space-y-3">
+        <Label className="text-base font-medium">发布类型</Label>
+        <Tabs value={publishType} onValueChange={(value) => handlePublishTypeChange(value as PublishContentType)}>
+          <TabsList className="grid h-auto w-full max-w-2xl grid-cols-2 rounded-lg border border-white/10 bg-black p-1">
+            <TabsTrigger value="video" className="min-h-16 rounded-md px-4 py-3 data-[state=active]:bg-white data-[state=active]:text-black">
+              <Video className="mr-3 h-5 w-5 shrink-0" />
+              <span className="flex min-w-0 flex-col items-start">
+                <span className="text-sm font-medium">视频发布</span>
+                <span className="text-xs opacity-60">选择视频素材</span>
+              </span>
+            </TabsTrigger>
+            <TabsTrigger value="image" className="min-h-16 rounded-md px-4 py-3 data-[state=active]:bg-white data-[state=active]:text-black">
+              <Images className="mr-3 h-5 w-5 shrink-0" />
+              <span className="flex min-w-0 flex-col items-start">
+                <span className="text-sm font-medium">图文发布</span>
+                <span className="text-xs opacity-60">选择图片合集</span>
+              </span>
+            </TabsTrigger>
+          </TabsList>
+        </Tabs>
+      </div>
+
       {/* 1. 平台选择 */}
       <div className="space-y-4">
-        <Label className="text-base font-medium">发布渠道</Label>
+        <div className="flex items-center justify-between gap-3">
+          <Label className="text-base font-medium">{publishType === "image" ? "图文发布渠道" : "视频发布渠道"}</Label>
+          <span className="text-xs text-white/40">
+            {publishType === "image" ? "支持抖音、快手、小红书" : "支持全部视频平台"}
+          </span>
+        </div>
         <div className="rounded-2xl border border-white/10 bg-black p-5">
           <PlatformSelector
             selected={plan.platforms}
             onSelect={togglePlatform}
+            available={publishType === "image" ? IMAGE_PUBLISH_PLATFORMS : VIDEO_PUBLISH_PLATFORMS}
+            contentType={publishType}
           />
         </div>
       </div>
@@ -1161,7 +1224,7 @@ export default function PublishPage() {
       {/* 2. 通用内容配置 */}
       <div className="space-y-6">
         <div className="flex items-center justify-between">
-          <Label className="text-base font-medium">内容编辑</Label>
+          <Label className="text-base font-medium">{publishType === "image" ? "图文内容" : "视频内容"}</Label>
           <Button
             variant="outline"
             size="sm"
@@ -1169,11 +1232,38 @@ export default function PublishPage() {
             onClick={() => setMaterialPickerOpen(true)}
           >
             <Plus className="w-3 h-3 mr-2" />
-            添加素材
+            {publishType === "image" ? "添加图片合集" : "添加视频"}
           </Button>
         </div>
 
         <div className="rounded-2xl border border-white/10 bg-black p-6 space-y-6">
+          {publishType === "image" && selectedMaterialsList.length > 0 && (
+            <div className="flex flex-col gap-3 border-b border-white/10 pb-5 sm:flex-row sm:items-center sm:justify-between">
+              <div className="min-w-0">
+                <div className="text-sm font-medium text-white">图文任务方式</div>
+                <div className="mt-1 text-xs text-white/45">
+                  {effectiveCombineImagePosts
+                    ? `当前 ${selectedImagePathCount} 张图片将作为一条图文发布`
+                    : `每个图片合集分别发布，共 ${selectedMaterialsList.length} 条图文`}
+                </div>
+              </div>
+              <label
+                className={cn(
+                  "flex shrink-0 items-center gap-2 text-sm",
+                  canCombineImagePosts ? "cursor-pointer text-white" : "cursor-not-allowed text-white/35"
+                )}
+                title={combineImagePostsHint}
+              >
+                <Switch
+                  checked={effectiveCombineImagePosts}
+                  disabled={!canCombineImagePosts}
+                  onCheckedChange={setCombineImagePosts}
+                />
+                合并为一条图文
+              </label>
+            </div>
+          )}
+
           {/* 素材列表 - 分页列表形式 */}
           {selectedMaterialsList.length > 0 ? (
             <div className="space-y-3">
@@ -1207,9 +1297,16 @@ export default function PublishPage() {
                     <div className="flex-1 min-w-0 space-y-3">
                       {/* 文件名 */}
                       <div>
-                        <p className="text-sm font-medium text-white truncate">{m.filename}</p>
+                        <div className="flex min-w-0 items-center gap-2">
+                          <p className="truncate text-sm font-medium text-white">{m.filename}</p>
+                          <Badge variant="outline" className="shrink-0 rounded-md border-white/10 px-1.5 py-0 text-[10px] text-white/55">
+                            {publishType === "image" ? "图片合集" : "视频"}
+                          </Badge>
+                        </div>
                         <p className="text-xs text-white/40 mt-0.5">
-                          ID: {m.id} · {formatSizeMb((m as any).filesize)}MB · 时长: {formatDuration((m as any).duration)}
+                          ID: {m.id} · {formatSizeMb((m as any).filesize)}MB · {publishType === "image"
+                            ? `${Number((m as any).collection_count || ((m as any).image_paths?.length ?? 1))} 张图片`
+                            : `时长: ${formatDuration((m as any).duration)}`}
                         </p>
                       </div>
 
@@ -1306,7 +1403,7 @@ export default function PublishPage() {
               <div className="flex items-center justify-between pt-3 border-t border-white/10">
                 <div className="flex items-center gap-2 text-xs text-white/40">
                   <Sparkles className="w-3 h-3" />
-                  <span>共 {selectedMaterialsList.length} 个素材</span>
+                  <span>共 {selectedMaterialsList.length} 个{publishType === "image" ? "图片合集" : "视频"}</span>
                 </div>
                 <Button
                   variant="outline"
@@ -1325,8 +1422,8 @@ export default function PublishPage() {
               className="border-2 border-dashed border-white/10 rounded-xl h-32 flex flex-col items-center justify-center text-white/40 cursor-pointer hover:border-white/20 hover:bg-white/5 transition-all"
               onClick={() => setMaterialPickerOpen(true)}
             >
-              <Plus className="w-6 h-6 mb-2" />
-              <span>点击添加视频素材</span>
+              {publishType === "image" ? <Images className="w-6 h-6 mb-2" /> : <Video className="w-6 h-6 mb-2" />}
+              <span>{publishType === "image" ? "点击添加图片合集" : "点击添加视频素材"}</span>
             </div>
           )}
 
@@ -1448,6 +1545,7 @@ export default function PublishPage() {
           onChange={(config) => setPlan({ ...plan, ...config })}
           videoCount={effectiveContentCount}
           accountCount={plan.accounts.length}
+          contentLabel={publishType === "image" ? "图文" : "视频"}
         />
       )}
 
@@ -1559,7 +1657,7 @@ export default function PublishPage() {
               </div>
               <div className="flex items-center gap-3">
                 <div className="text-xs text-white/50 hidden md:block">
-                  {plan.intervalControlEnabled ? "选择账号与视频的排布方式" : "关闭状态：默认同时发布"}
+                  {plan.intervalControlEnabled ? `选择账号与${publishType === "image" ? "图文" : "视频"}的排布方式` : "关闭状态：默认同时发布"}
                 </div>
                 <div className="flex items-center gap-2 rounded-full border border-white/10 bg-black/40 px-3 py-1.5">
                   <span className="text-xs text-white/70">发布间隔控制</span>
@@ -1595,8 +1693,10 @@ export default function PublishPage() {
                           )}
                         />
                         <div className="space-y-1">
-                          <div className="font-medium">{option.title}</div>
-                          <div className="text-xs text-white/60 leading-relaxed">{option.description}</div>
+                          <div className="font-medium">{option.title.replaceAll("视频", publishType === "image" ? "图文" : "视频")}</div>
+                          <div className="text-xs text-white/60 leading-relaxed">
+                            {option.description.replaceAll("视频", publishType === "image" ? "图文" : "视频")}
+                          </div>
                         </div>
                       </div>
 
@@ -1624,7 +1724,7 @@ export default function PublishPage() {
                                     slot && `${PREVIEW_COLORS[slotIdx % PREVIEW_COLORS.length]} border-solid font-medium`
                                   )}
                                 >
-                                  {slot && <span>{slot}</span>}
+                                  {slot && <span>{slot.replace("视频", publishType === "image" ? "图文" : "视频")}</span>}
                                 </div>
                               ))}
                             </div>
@@ -1650,6 +1750,7 @@ export default function PublishPage() {
                   randomOffset={0}
                   videoCount={effectiveContentCount}
                   accountCount={plan.accounts.length}
+                  contentType={publishType}
                 />
               </div>
             )}
@@ -1661,12 +1762,12 @@ export default function PublishPage() {
       <Dialog open={materialPickerOpen} onOpenChange={setMaterialPickerOpen}>
         <DialogContent className="max-w-3xl bg-neutral-900 border-white/10 text-white">
           <DialogHeader>
-            <DialogTitle>选择素材</DialogTitle>
+            <DialogTitle>{publishType === "image" ? "选择图片合集" : "选择视频素材"}</DialogTitle>
           </DialogHeader>
           <div className="flex items-center gap-2 mb-4">
             <Search className="w-4 h-4 text-white/50" />
             <Input
-              placeholder="搜索素材..."
+              placeholder={publishType === "image" ? "搜索图片合集..." : "搜索视频素材..."}
               className="bg-black/20 border-white/10"
               value={materialKeyword}
               onChange={(e) => setMaterialKeyword(e.target.value)}
@@ -1686,10 +1787,9 @@ export default function PublishPage() {
             )}
           </div>
           <ScrollArea className="h-[400px]">
-            <div className="grid grid-cols-4 gap-4">
-              {materials
-                .filter(filterMaterial)
-                .map(m => {
+            {pickerMaterials.length > 0 ? (
+              <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-4">
+                {pickerMaterials.map(m => {
                   const isSelected = plan.materials.includes(String(m.id))
                   return (
                     <div
@@ -1708,6 +1808,11 @@ export default function PublishPage() {
                       }}
                     >
                       {renderMaterialPreview(m, "w-8 h-8 text-white/20")}
+                      {publishType === "image" && (
+                        <Badge className="absolute left-2 top-2 rounded-md bg-black/75 px-1.5 py-0.5 text-[10px] text-white">
+                          {Number((m as any).collection_count || ((m as any).image_paths?.length ?? 1))} 张
+                        </Badge>
+                      )}
                       <div className="absolute inset-x-0 bottom-0 p-2 bg-gradient-to-t from-black/80 to-transparent">
                         <p className="text-xs text-white truncate">{m.filename}</p>
                         {(m as any).group && (
@@ -1724,7 +1829,13 @@ export default function PublishPage() {
                     </div>
                   )
                 })}
-            </div>
+              </div>
+            ) : (
+              <div className="flex h-[360px] flex-col items-center justify-center text-center text-white/35">
+                {publishType === "image" ? <Images className="mb-3 h-8 w-8" /> : <Video className="mb-3 h-8 w-8" />}
+                <div className="text-sm">{publishType === "image" ? "暂无可发布的图片合集" : "暂无可发布的视频素材"}</div>
+              </div>
+            )}
           </ScrollArea>
           <DialogFooter>
             <Button onClick={() => setMaterialPickerOpen(false)}>完成</Button>

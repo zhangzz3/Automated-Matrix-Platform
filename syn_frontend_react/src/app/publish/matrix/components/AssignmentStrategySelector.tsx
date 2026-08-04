@@ -200,13 +200,15 @@ interface AssignmentStrategySelectorProps {
   onChange: (config: AssignmentConfig) => void
   videoCount: number
   accountCount: number
+  contentLabel?: string
 }
 
 export default function AssignmentStrategySelector({
   config,
   onChange,
   videoCount,
-  accountCount
+  accountCount,
+  contentLabel = "内容"
 }: AssignmentStrategySelectorProps) {
   const [advancedOpen, setAdvancedOpen] = useState(false)
   const selectedStrategy = ASSIGNMENT_STRATEGIES.find(
@@ -318,7 +320,7 @@ export default function AssignmentStrategySelector({
               <div>
                 <Label className="text-sm font-medium">智能去重</Label>
                 <p className="text-xs text-white/50 mt-1">
-                  防止同一账号在同一平台重复发布相同视频
+                  防止同一账号在同一平台重复发布相同{contentLabel}
                 </p>
               </div>
               <Switch

@@ -20,7 +20,7 @@ logger = logging.getLogger(__name__)
 
 # 路径配置
 BASE_DIR = Path(__file__).parent.parent
-FRONTEND_ACCOUNTS_PATH = BASE_DIR / "db" / "frontend_accounts_snapshot.json"
+FRONTEND_ACCOUNTS_PATH = cookie_manager.frontend_snapshot_path
 try:
     from fastapi_app.core.config import settings
     COOKIES_DIR = Path(settings.COOKIE_FILES_DIR)
@@ -59,12 +59,13 @@ def load_frontend_accounts() -> Set[str]:
 
 def build_allowed_identifiers() -> Set[str]:
     """
-    Build allowed platform_user_id identifiers aligned with frontend snapshot.
+    Build allowed platform_user_id identifiers from the account database.
+
+    The database is the authoritative source for persisted accounts.  A stale
+    frontend snapshot must never cause a still-linked cookie or profile to be
+    deleted during startup cleanup.
     """
     accounts = cookie_manager.list_flat_accounts()
-    snapshot_ids = load_frontend_accounts()
-    if snapshot_ids:
-        accounts = [a for a in accounts if a.get("account_id") in snapshot_ids]
     allowed = set()
     for acc in accounts:
         user_id = acc.get("user_id")
@@ -78,9 +79,6 @@ def build_allowed_identifiers() -> Set[str]:
 def build_account_mappings() -> List[Dict[str, str]]:
     """Build account_id -> user_id mappings for rename normalization."""
     accounts = cookie_manager.list_flat_accounts()
-    snapshot_ids = load_frontend_accounts()
-    if snapshot_ids:
-        accounts = [a for a in accounts if a.get("account_id") in snapshot_ids]
     mappings = []
     for acc in accounts:
         if acc.get("user_id") and acc.get("account_id"):
@@ -144,6 +142,10 @@ def cleanup_cookies_directory(active_identifiers: Set[str], dry_run: bool = Fals
 
     allowed = build_allowed_identifiers()
     allowed_files = {f"{name}.json" for name in allowed}
+    for account in cookie_manager.list_flat_accounts():
+        cookie_file = account.get("cookie_file") or account.get("filePath")
+        if cookie_file:
+            allowed_files.add(Path(str(cookie_file)).name)
 
     if not COOKIES_DIR.exists():
         logger.warning(f"Cookies 目录不存在: {COOKIES_DIR}")

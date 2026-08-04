@@ -28,8 +28,14 @@ const secondaryVariant = {
 
 export const FileUpload = ({
     onChange,
+    accept,
+    title = "上传素材",
+    description = "拖拽文件到此处或点击上传",
 }: {
     onChange?: (files: File[]) => void;
+    accept?: Record<string, string[]>;
+    title?: string;
+    description?: string;
 }) => {
     const [files, setFiles] = useState<File[]>([]);
     const fileInputRef = useRef<HTMLInputElement>(null);
@@ -53,6 +59,7 @@ export const FileUpload = ({
     const { getRootProps, getInputProps, isDragActive } = useDropzone({
         onDrop,
         multiple: true,
+        accept,
     });
 
     return (
@@ -78,10 +85,10 @@ export const FileUpload = ({
                 </div>
                 <div className="flex flex-col items-center justify-center">
                     <p className="relative z-20 font-sans font-semibold text-white/90 text-base">
-                        上传素材
+                        {title}
                     </p>
                     <p className="relative z-20 font-sans font-normal text-white/50 text-sm mt-2">
-                        拖拽文件到此处或点击上传
+                        {description}
                     </p>
                     <div className="relative w-full mt-10 max-w-xl mx-auto">
                         {files.length > 0 && (

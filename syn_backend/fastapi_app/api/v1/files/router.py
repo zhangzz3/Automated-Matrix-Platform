@@ -4,7 +4,7 @@ import asyncio
 from datetime import datetime, timezone
 from pathlib import Path
 from fastapi import APIRouter, Depends, UploadFile, File, Form, HTTPException, status
-from typing import Optional
+from typing import Optional, List
 from fastapi_app.db.session import main_db_pool
 from fastapi_app.schemas.file import (
     FileResponse, FileListResponse, FileStatsResponse, FileUpdate, FileRenameRequest,
@@ -20,6 +20,8 @@ from pydantic import BaseModel, Field
 
 
 router = APIRouter(prefix="/files", tags=["文件管理"])
+
+IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp", ".heic", ".heif"}
 
 
 AI_COVER_JOBS: dict[str, dict] = {}
@@ -406,6 +408,7 @@ async def upload_and_save(
 
         # Generate unique filename
         ext = Path(file.filename).suffix
+        media_type = "image" if ext.lower() in IMAGE_EXTENSIONS else "video"
         unique_filename = f"{uuid.uuid4()}{ext}"
         file_path = Path(settings.VIDEO_FILES_DIR) / unique_filename
         file_path.parent.mkdir(parents=True, exist_ok=True)
@@ -431,16 +434,23 @@ async def upload_and_save(
             file_path=unique_filename,  # 只存储文件名，如 "abc123.mp4"
             filesize_mb=filesize_mb,
             note=note,
-            group_name=group
+            group_name=group,
+            media_type=media_type,
+            image_paths=[unique_filename] if media_type == "image" else None,
+            collection_count=1 if media_type == "image" else 0,
+            cover_image=unique_filename if media_type == "image" else None,
         )
 
         # 🆕 自动生成首帧预览图（异步，不阻塞响应）
         cover_path = None
-        try:
-            cover_path = await service.ensure_first_frame(db, file_id)
-            logger.info(f"首帧预览图已生成: {cover_path}")
-        except Exception as e:
-            logger.warning(f"生成首帧预览图失败（不影响上传）: {e}")
+        if media_type == "video":
+            try:
+                cover_path = await service.ensure_first_frame(db, file_id)
+                logger.info(f"首帧预览图已生成: {cover_path}")
+            except Exception as e:
+                logger.warning(f"生成首帧预览图失败（不影响上传）: {e}")
+        else:
+            cover_path = unique_filename
 
         logger.info(
             f"File uploaded and saved: {file.filename} -> {file_path} "
@@ -470,6 +480,93 @@ async def upload_and_save(
         if isinstance(e, (BadRequestException, NotFoundException)):
             raise
         raise HTTPException(status_code=500, detail=f"操作失败: {str(e)}")
+
+
+@router.post(
+    "/upload-image-collection",
+    response_model=Response,
+    summary="上传图片合集",
+)
+async def upload_image_collection(
+    files: List[UploadFile] = File(..., description="合集图片"),
+    collection_name: Optional[str] = Form(None, description="合集名称"),
+    note: Optional[str] = Form(None, description="备注信息"),
+    group: Optional[str] = Form(None, description="分组名称"),
+    db=Depends(get_db),
+    service: FileService = Depends(get_file_service),
+):
+    if not files:
+        raise BadRequestException("请至少选择一张图片")
+    if len(files) > 30:
+        raise BadRequestException("单个图片合集最多支持30张图片")
+
+    saved_paths: list[Path] = []
+    relative_paths: list[str] = []
+    total_size = 0
+    try:
+        for upload in files:
+            if not upload.filename:
+                raise BadRequestException("图片文件名不能为空")
+            ext = Path(upload.filename).suffix.lower()
+            if ext not in IMAGE_EXTENSIONS:
+                raise BadRequestException(f"不支持的图片格式: {upload.filename}")
+            content = await upload.read()
+            if not content:
+                raise BadRequestException(f"图片内容为空: {upload.filename}")
+            if len(content) > 160 * 1024 * 1024:
+                raise BadRequestException(f"图片过大: {upload.filename}")
+
+            unique_filename = f"{uuid.uuid4()}{ext}"
+            target = Path(settings.VIDEO_FILES_DIR) / unique_filename
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with target.open("wb") as fp:
+                fp.write(content)
+                fp.flush()
+                os.fsync(fp.fileno())
+            saved_paths.append(target)
+            relative_paths.append(unique_filename)
+            total_size += len(content)
+
+        display_name = (collection_name or "").strip()
+        if not display_name:
+            first_stem = Path(files[0].filename or "图片合集").stem
+            display_name = first_stem if len(files) == 1 else f"{first_stem} 等{len(files)}张"
+
+        file_id = await service.save_file_record(
+            db,
+            filename=display_name,
+            file_path=relative_paths[0],
+            filesize_mb=total_size / (1024 * 1024),
+            note=note,
+            group_name=group,
+            media_type="image",
+            image_paths=relative_paths,
+            collection_count=len(relative_paths),
+            cover_image=relative_paths[0],
+        )
+
+        return Response(
+            success=True,
+            message="图片合集上传成功",
+            data={
+                "id": file_id,
+                "filename": display_name,
+                "file_path": relative_paths[0],
+                "image_paths": relative_paths,
+                "collection_count": len(relative_paths),
+                "cover_path": relative_paths[0],
+            },
+        )
+    except Exception as exc:
+        for path in saved_paths:
+            try:
+                path.unlink(missing_ok=True)
+            except Exception:
+                pass
+        if isinstance(exc, (BadRequestException, NotFoundException)):
+            raise
+        logger.error(f"Image collection upload failed: {exc}")
+        raise HTTPException(status_code=500, detail=f"图片合集上传失败: {exc}")
 
 
 @router.patch(

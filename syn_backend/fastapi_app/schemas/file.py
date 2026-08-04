@@ -21,6 +21,9 @@ class FileBase(BaseModel):
     video_height: Optional[int] = None
     aspect_ratio: Optional[str] = None
     orientation: Optional[str] = None
+    media_type: str = "video"
+    image_paths: Optional[List[str]] = None
+    collection_count: int = 0
 
 
 class FileCreate(FileBase):

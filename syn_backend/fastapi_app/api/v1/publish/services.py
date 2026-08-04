@@ -125,6 +125,19 @@ class PublishService:
             pass
         return str(raw)
 
+    def _image_paths_for_record(self, record: Dict[str, Any]) -> List[str]:
+        stored_paths = record.get("image_paths") or []
+        if isinstance(stored_paths, str):
+            try:
+                stored_paths = json.loads(stored_paths)
+            except Exception:
+                stored_paths = []
+        if not isinstance(stored_paths, list):
+            stored_paths = []
+        if not stored_paths and record.get("file_path"):
+            stored_paths = [record.get("file_path")]
+        return [self._portable_video_path(str(path)) for path in stored_paths if path]
+
     async def validate_file(self, db, file_id: int) -> Dict[str, Any]:
         """验证文件是否存在"""
         if mysql_enabled():
@@ -500,13 +513,12 @@ class PublishService:
 
         image_mode = content_type == "image"
         merged_image_paths: Optional[List[str]] = None
-        if image_mode and combine_image_posts and len(file_ids) > 1:
-            merged_image_paths = []
-            for image_file_id in file_ids:
-                image_record = await self.validate_file(db, image_file_id)
-                image_path = self._portable_video_path(image_record.get("file_path") or "")
-                if image_path:
-                    merged_image_paths.append(image_path)
+        if image_mode and combine_image_posts and (len(file_ids) > 1 or len(image_paths or []) > 1):
+            merged_image_paths = [self._portable_video_path(path) for path in (image_paths or []) if path]
+            if not merged_image_paths:
+                for image_file_id in file_ids:
+                    image_record = await self.validate_file(db, image_file_id)
+                    merged_image_paths.extend(self._image_paths_for_record(image_record))
 
             first_file_id = file_ids[0]
             merged_assignments = []
@@ -740,7 +752,7 @@ class PublishService:
                     if combine_image_posts:
                         task_image_paths = merged_image_paths or image_paths or []
                     else:
-                        task_image_paths = [portable_path] if portable_path else []
+                        task_image_paths = self._image_paths_for_record(file_record)
 
                 # 创建任务数据，使用格式化后的元数据
                 task_data = {

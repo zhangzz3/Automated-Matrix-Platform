@@ -74,7 +74,10 @@ def ensure_main_db_schema(conn: sqlite3.Connection) -> None:
             ai_title TEXT,
             ai_description TEXT,
             ai_tags TEXT,
-            ai_generated_at TIMESTAMP
+            ai_generated_at TIMESTAMP,
+            media_type TEXT DEFAULT 'video',
+            image_paths TEXT,
+            collection_count INTEGER DEFAULT 0
         )
         """
     )
@@ -99,6 +102,9 @@ def ensure_main_db_schema(conn: sqlite3.Connection) -> None:
         "ai_description": "ALTER TABLE file_records ADD COLUMN ai_description TEXT",
         "ai_tags": "ALTER TABLE file_records ADD COLUMN ai_tags TEXT",
         "ai_generated_at": "ALTER TABLE file_records ADD COLUMN ai_generated_at TIMESTAMP",
+        "media_type": "ALTER TABLE file_records ADD COLUMN media_type TEXT DEFAULT 'video'",
+        "image_paths": "ALTER TABLE file_records ADD COLUMN image_paths TEXT",
+        "collection_count": "ALTER TABLE file_records ADD COLUMN collection_count INTEGER DEFAULT 0",
     }
 
     # --- publish_presets ---

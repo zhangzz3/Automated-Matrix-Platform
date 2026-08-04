@@ -313,12 +313,14 @@ class AssignmentEngine:
     ) -> List[TaskAssignment]:
         """平台范围内的账号单次发布"""
         tasks = []
-        num_tasks = min(len(file_ids), len(accounts))
+        if not file_ids or not accounts:
+            return tasks
 
         if mode == "random":
-            shuffled_videos = random.sample(file_ids, num_tasks)
-            for account_idx_local, account in enumerate(accounts[:num_tasks]):
-                file_id = shuffled_videos[account_idx_local]
+            shuffled_videos = file_ids[:]
+            random.shuffle(shuffled_videos)
+            for account_idx_local, account in enumerate(accounts):
+                file_id = shuffled_videos[account_idx_local % len(shuffled_videos)]
                 file_idx = file_ids.index(file_id)
                 tasks.append(TaskAssignment(
                     file_id=file_id,
@@ -328,15 +330,15 @@ class AssignmentEngine:
                     file_index=file_idx
                 ))
         else:  # sequential or other
-            for i in range(num_tasks):
-                account = accounts[i]
-                file_id = file_ids[i]
+            for i, account in enumerate(accounts):
+                file_idx = i % len(file_ids)
+                file_id = file_ids[file_idx]
                 tasks.append(TaskAssignment(
                     file_id=file_id,
                     account_id=account['account_id'],
                     platform=platform_code,
                     account_index=account_idx_start + i,
-                    file_index=i
+                    file_index=file_idx
                 ))
 
         return tasks

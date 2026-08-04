@@ -15,12 +15,21 @@ export type PlatformKey = typeof PLATFORMS[number]["key"]
 interface PlatformSelectorProps {
     selected: PlatformKey[]
     onSelect: (key: PlatformKey) => void
+    available?: readonly PlatformKey[]
+    contentType?: "video" | "image"
 }
 
-export function PlatformSelector({ selected, onSelect }: PlatformSelectorProps) {
+export function PlatformSelector({ selected, onSelect, available, contentType = "video" }: PlatformSelectorProps) {
+    const visiblePlatforms = available
+        ? PLATFORMS.filter((platform) => available.includes(platform.key))
+        : PLATFORMS
+
     return (
-        <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-4">
-            {PLATFORMS.map((platform) => {
+        <div className={cn(
+            "grid grid-cols-1 gap-3 sm:grid-cols-2",
+            visiblePlatforms.length > 3 ? "lg:grid-cols-6" : "lg:grid-cols-3"
+        )}>
+            {visiblePlatforms.map((platform) => {
                 const isSelected = selected.includes(platform.key)
                 return (
                     <button
@@ -48,7 +57,9 @@ export function PlatformSelector({ selected, onSelect }: PlatformSelectorProps) 
                         </div>
                         <div className="min-w-0">
                             <div className="font-medium text-sm text-white">{platform.name}</div>
-                            <div className="text-[10px] text-white/50 truncate">{platform.desc}</div>
+                            <div className="text-[10px] text-white/50 truncate">
+                                {contentType === "image" ? "图文发布" : "视频发布"}
+                            </div>
                         </div>
                     </button>
                 )

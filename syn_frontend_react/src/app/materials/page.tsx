@@ -1,6 +1,7 @@
 "use client"
 
 import { Suspense, startTransition, useEffect, useMemo, useState } from "react"
+import Image from "next/image"
 import { useQuery } from "@tanstack/react-query"
 import {
   Trash2,
@@ -11,6 +12,11 @@ import {
   RefreshCw,
   Sparkles,
   Wand2,
+  Images,
+  Video,
+  ImageIcon,
+  ChevronLeft,
+  ChevronRight,
 } from "lucide-react"
 
 import {
@@ -55,6 +61,57 @@ import { cn } from "@/lib/utils"
 import { MaterialEditorSheet } from "@/components/material-editor-sheet"
 import { PageHeader } from "@/components/layout/page-scaffold"
 
+const toFileUrl = (path: string) => {
+  if (!path) return ""
+  if (path.startsWith("http")) return path
+  return `${backendBaseUrl}/getFile?filename=${encodeURIComponent(path)}`
+}
+
+const materialImagePaths = (material: Material) => {
+  const paths = Array.isArray(material.image_paths) ? material.image_paths.filter(Boolean) : []
+  if (paths.length > 0) return paths
+  const fallback = material.storageKey || (material as any).file_path || material.fileUrl
+  return fallback ? [String(fallback)] : []
+}
+
+function MaterialThumbnail({ material }: { material: Material }) {
+  const [videoCover, setVideoCover] = useState("")
+  const isImage = material.type === "image"
+  const imagePaths = materialImagePaths(material)
+  const imageSrc = isImage && imagePaths[0] ? toFileUrl(imagePaths[0]) : ""
+
+  useEffect(() => {
+    if (isImage) return
+    let active = true
+    fetch(`${backendBaseUrl}/api/v1/files/${encodeURIComponent(material.id)}/first-frame`)
+      .then((response) => response.ok ? response.json() : null)
+      .then((payload) => {
+        const path = payload?.data?.first_frame_path
+        if (active && path) setVideoCover(toFileUrl(String(path)))
+      })
+      .catch(() => undefined)
+    return () => { active = false }
+  }, [isImage, material.id])
+
+  const src = imageSrc || videoCover
+  return (
+    <div className="relative h-14 w-24 shrink-0 overflow-hidden rounded-md border border-white/10 bg-white/[0.03]">
+      {src ? (
+        <Image src={src} alt={material.filename || "素材封面"} fill className="object-cover" unoptimized />
+      ) : (
+        <div className="flex h-full w-full items-center justify-center text-white/25">
+          {isImage ? <ImageIcon className="h-5 w-5" /> : <Video className="h-5 w-5" />}
+        </div>
+      )}
+      {isImage && (material.collection_count || imagePaths.length) > 1 && (
+        <span className="absolute bottom-1 right-1 rounded bg-black/75 px-1.5 py-0.5 text-[10px] text-white">
+          {material.collection_count || imagePaths.length}张
+        </span>
+      )}
+    </div>
+  )
+}
+
 function MaterialsPageContent() {
   const searchParams = useSearchParams()
   const { toast } = useToast()
@@ -64,6 +121,7 @@ function MaterialsPageContent() {
   const [materials, setMaterials] = useState<Material[]>([])
   const [keyword, setKeyword] = useState("")
   const [statusFilter, setStatusFilter] = useState<"all" | Material["status"]>("all")
+  const [mediaFilter, setMediaFilter] = useState<"all" | "video" | "image">("all")
   const [groupFilter, setGroupFilter] = useState<string>("all")
 
   // Queries
@@ -89,6 +147,8 @@ function MaterialsPageContent() {
   const [editingGroup, setEditingGroup] = useState<string | null>(null)
   const [editingGroupName, setEditingGroupName] = useState("")
   const [uploading, setUploading] = useState(false)
+  const [uploadMode, setUploadMode] = useState<"video" | "image">("video")
+  const [collectionName, setCollectionName] = useState("")
 
   // Explicit Sync State (for the button)
   const [isSyncing, setIsSyncing] = useState(false)
@@ -108,6 +168,7 @@ function MaterialsPageContent() {
 
   // Preview Dialog State
   const [previewMaterial, setPreviewMaterial] = useState<Material | null>(null)
+  const [previewImageIndex, setPreviewImageIndex] = useState(0)
 
   // Multi-select State
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set())
@@ -196,9 +257,10 @@ function MaterialsPageContent() {
     return materials.filter((material) => {
       const matchStatus = statusFilter === "all" || material.status === statusFilter
       const matchGroup = groupFilter === "all" || (material.group || "") === groupFilter
-      return matchStatus && matchGroup
+      const matchMedia = mediaFilter === "all" || material.type === mediaFilter
+      return matchStatus && matchGroup && matchMedia
     })
-  }, [materials, statusFilter, groupFilter])
+  }, [materials, statusFilter, groupFilter, mediaFilter])
 
   // --- Actions ---
 
@@ -356,22 +418,35 @@ function MaterialsPageContent() {
     const group = (uploadGroup === "none" ? "" : uploadGroup).trim()
     setUploading(true)
     try {
-      for (const file of filesToUpload) {
+      if (uploadMode === "image") {
         const formData = new FormData()
-        formData.append('file', file)
+        filesToUpload.forEach((file) => formData.append("files", file))
+        if (collectionName.trim()) formData.append("collection_name", collectionName.trim())
         if (group) formData.append('group', group)
-        const response = await fetch(`${backendBaseUrl}/api/v1/files/upload-save`, { method: 'POST', body: formData })
+        const response = await fetch(`${backendBaseUrl}/api/v1/files/upload-image-collection`, { method: 'POST', body: formData })
         const payload = await response.json().catch(() => ({}))
         if (!response.ok || payload?.success === false) {
-          throw new Error(payload?.message || payload?.detail || `${file.name} 上传失败`)
+          throw new Error(payload?.message || payload?.detail || "图片合集上传失败")
+        }
+      } else {
+        for (const file of filesToUpload) {
+          const formData = new FormData()
+          formData.append('file', file)
+          if (group) formData.append('group', group)
+          const response = await fetch(`${backendBaseUrl}/api/v1/files/upload-save`, { method: 'POST', body: formData })
+          const payload = await response.json().catch(() => ({}))
+          if (!response.ok || payload?.success === false) {
+            throw new Error(payload?.message || payload?.detail || `${file.name} 上传失败`)
+          }
         }
       }
       setFilesToUpload([])
+      setCollectionName("")
       setUploadGroup("none")
       setShowNewGroup(false)
       setNewGroupName("")
       setUploadDialogOpen(false)
-      toast({ variant: 'success', title: '上传成功' })
+      toast({ variant: 'success', title: uploadMode === "image" ? '图片合集上传成功' : '视频上传成功' })
       await refetch()
     } catch (error: any) {
       toast({ variant: 'destructive', title: '上传失败', description: error?.message || String(error) })
@@ -409,7 +484,7 @@ function MaterialsPageContent() {
     {
       accessorKey: "filename",
       header: "文件名",
-      size: 420,
+      size: 300,
       cell: ({ row }) => (
         <div className="flex flex-col gap-0.5 min-w-0">
           <div className="truncate font-medium" title={row.original.title || row.original.filename}>
@@ -424,6 +499,24 @@ function MaterialsPageContent() {
       ),
     },
     {
+      id: "cover",
+      header: "封面",
+      size: 120,
+      cell: ({ row }) => (
+        <button
+          type="button"
+          className="block rounded-md focus:outline-none focus:ring-2 focus:ring-primary"
+          onClick={() => {
+            setPreviewImageIndex(0)
+            setPreviewMaterial(row.original)
+          }}
+          title="点击预览"
+        >
+          <MaterialThumbnail material={row.original} />
+        </button>
+      ),
+    },
+    {
       accessorKey: "filesize",
       header: "大小",
       size: 110,
@@ -433,7 +526,13 @@ function MaterialsPageContent() {
       accessorKey: "duration",
       header: "时长",
       size: 90,
-      cell: ({ row }) => <span className="text-white/60">{formatDuration(row.original.duration)}</span>,
+      cell: ({ row }) => (
+        <span className="text-white/60">
+          {row.original.type === "image"
+            ? `${row.original.collection_count || materialImagePaths(row.original).length || 1}张`
+            : formatDuration(row.original.duration)}
+        </span>
+      ),
     },
     {
       id: "resolution",
@@ -478,7 +577,10 @@ function MaterialsPageContent() {
       size: 200,
       cell: ({ row }) => (
         <div className="flex justify-end gap-2">
-          <Button size="sm" variant="ghost" className="h-8 px-2 text-white/70 hover:text-white" onClick={() => setPreviewMaterial(row.original)}>
+          <Button size="sm" variant="ghost" className="h-8 px-2 text-white/70 hover:text-white" onClick={() => {
+            setPreviewImageIndex(0)
+            setPreviewMaterial(row.original)
+          }}>
             预览
           </Button>
           <Button
@@ -539,10 +641,51 @@ function MaterialsPageContent() {
               <DialogContent className="max-w-2xl max-h-[80vh] border-white/10 bg-black text-white flex flex-col">
                 <DialogHeader>
                   <DialogTitle>上传素材</DialogTitle>
-                  <DialogDescription>支持批量上传视频文件，自动提取元数据。</DialogDescription>
+                  <DialogDescription>
+                    {uploadMode === "image" ? "一次选择多张图片，保存为一个图片合集。" : "支持批量上传视频文件并自动提取首帧。"}
+                  </DialogDescription>
                 </DialogHeader>
                 <div className="flex-1 overflow-y-auto py-3 space-y-6 px-1">
-                  <FileUpload onChange={setFilesToUpload} />
+                  <Tabs
+                    value={uploadMode}
+                    onValueChange={(value) => {
+                      setUploadMode(value as "video" | "image")
+                      setFilesToUpload([])
+                      setCollectionName("")
+                    }}
+                  >
+                    <TabsList className="grid h-10 w-full grid-cols-2 rounded-lg border border-white/10 bg-black">
+                      <TabsTrigger value="video" className="rounded-md">
+                        <Video className="mr-2 h-4 w-4" />视频
+                      </TabsTrigger>
+                      <TabsTrigger value="image" className="rounded-md">
+                        <Images className="mr-2 h-4 w-4" />图片合集
+                      </TabsTrigger>
+                    </TabsList>
+                  </Tabs>
+
+                  {uploadMode === "image" && (
+                    <div className="space-y-2">
+                      <Label htmlFor="collection-name">合集名称</Label>
+                      <Input
+                        id="collection-name"
+                        value={collectionName}
+                        onChange={(event) => setCollectionName(event.target.value)}
+                        placeholder="不填写时使用第一张图片名称"
+                        className="bg-black border-white/10"
+                      />
+                    </div>
+                  )}
+
+                  <FileUpload
+                    key={`${uploadMode}-${uploadDialogOpen ? "open" : "closed"}`}
+                    onChange={setFilesToUpload}
+                    accept={uploadMode === "image"
+                      ? { "image/*": [".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".heic", ".heif"] }
+                      : { "video/*": [".mp4", ".mov", ".avi", ".mkv", ".flv", ".wmv", ".webm", ".m4v"] }}
+                    title={uploadMode === "image" ? "选择图片合集" : "上传视频"}
+                    description={uploadMode === "image" ? "拖入多张图片，它们会保存在同一个合集中" : "拖拽视频到此处或点击选择"}
+                  />
 
                   <div className="space-y-3">
                     <div className="flex items-center justify-between">
@@ -798,11 +941,22 @@ function MaterialsPageContent() {
       <Card className="flex-1 border-white/10 bg-black flex flex-col min-h-0 shadow-none">
         <CardHeader className="flex-shrink-0 pb-4">
           <div className="flex flex-col md:flex-row gap-4 justify-between items-center">
-            <div className="flex items-center gap-2 bg-black p-1 rounded-xl border border-white/10">
-              <Tabs value={statusFilter} onValueChange={(v) => setStatusFilter(v as any)} className="w-full">
+            <div className="flex flex-wrap items-center gap-3">
+              <Tabs value={mediaFilter} onValueChange={(v) => setMediaFilter(v as any)}>
+                <TabsList className="h-9 rounded-xl bg-black border border-white/10">
+                  <TabsTrigger value="all" className="rounded-lg text-xs">全部素材</TabsTrigger>
+                  <TabsTrigger value="video" className="rounded-lg text-xs">
+                    <Video className="mr-1.5 h-3.5 w-3.5" />视频
+                  </TabsTrigger>
+                  <TabsTrigger value="image" className="rounded-lg text-xs">
+                    <Images className="mr-1.5 h-3.5 w-3.5" />图片
+                  </TabsTrigger>
+                </TabsList>
+              </Tabs>
+              <Tabs value={statusFilter} onValueChange={(v) => setStatusFilter(v as any)}>
                 <TabsList className="h-9 rounded-xl bg-black border border-white/10 backdrop-blur-sm">
                   <TabsTrigger value="all" className="rounded-lg text-xs text-white/70 data-[state=active]:bg-white/90 data-[state=active]:text-black transition-colors">
-                    全部
+                    全部状态
                   </TabsTrigger>
                   <TabsTrigger value="pending" className="rounded-lg text-xs text-white/70 data-[state=active]:bg-white/90 data-[state=active]:text-black transition-colors">
                     待发布
@@ -892,7 +1046,9 @@ function MaterialsPageContent() {
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
                   new_filename: updatedData.filename,
-                  update_disk_file: updatedData.updateDiskFile !== false // 默认 true
+                  update_disk_file: selectedMaterial.type === "image" && (selectedMaterial.collection_count || 0) > 1
+                    ? false
+                    : updatedData.updateDiskFile !== false
                 })
               })
 
@@ -944,6 +1100,62 @@ function MaterialsPageContent() {
             <div className="relative w-full h-full flex items-center justify-center bg-black">
               {(() => {
                 const previewSrc = getPreviewUrl(previewMaterial)
+                const paths = materialImagePaths(previewMaterial)
+                if (previewMaterial.type === "image") {
+                  const currentPath = paths[Math.min(previewImageIndex, Math.max(paths.length - 1, 0))] || ""
+                  const currentSrc = toFileUrl(currentPath)
+                  return (
+                    <div className="flex w-full flex-col bg-black">
+                      <div className="relative flex h-[68vh] items-center justify-center bg-black">
+                        {currentSrc ? (
+                          <Image src={currentSrc} alt={`${previewMaterial.filename} ${previewImageIndex + 1}`} fill className="object-contain" unoptimized />
+                        ) : (
+                          <ImageIcon className="h-12 w-12 text-white/20" />
+                        )}
+                        {paths.length > 1 && (
+                          <>
+                            <Button
+                              type="button"
+                              size="icon"
+                              variant="secondary"
+                              className="absolute left-4 z-10 bg-black/60 hover:bg-black/80"
+                              onClick={() => setPreviewImageIndex((index) => (index - 1 + paths.length) % paths.length)}
+                              title="上一张"
+                            >
+                              <ChevronLeft className="h-5 w-5" />
+                            </Button>
+                            <Button
+                              type="button"
+                              size="icon"
+                              variant="secondary"
+                              className="absolute right-4 z-10 bg-black/60 hover:bg-black/80"
+                              onClick={() => setPreviewImageIndex((index) => (index + 1) % paths.length)}
+                              title="下一张"
+                            >
+                              <ChevronRight className="h-5 w-5" />
+                            </Button>
+                          </>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-2 overflow-x-auto border-t border-white/10 p-3">
+                        {paths.map((path, index) => (
+                          <button
+                            type="button"
+                            key={`${path}-${index}`}
+                            onClick={() => setPreviewImageIndex(index)}
+                            className={cn(
+                              "relative h-16 w-16 shrink-0 overflow-hidden rounded-md border",
+                              index === previewImageIndex ? "border-primary" : "border-white/10"
+                            )}
+                          >
+                            <Image src={toFileUrl(path)} alt={`第${index + 1}张`} fill className="object-cover" unoptimized />
+                          </button>
+                        ))}
+                        <span className="ml-auto shrink-0 text-xs text-white/50">{previewImageIndex + 1} / {paths.length}</span>
+                      </div>
+                    </div>
+                  )
+                }
                 return (
                   <video
                     key={previewSrc}

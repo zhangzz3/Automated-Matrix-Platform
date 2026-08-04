@@ -1,9 +1,8 @@
 "use client"
 
 import React from 'react'
-import { Clock, Zap, Video } from 'lucide-react'
+import { Clock, Zap, Video, Images } from 'lucide-react'
 import { ScrollArea } from '@/components/ui/scroll-area'
-import { cn } from '@/lib/utils'
 
 // 时间轴预览组件的属性接口
 interface IntervalTimelinePreviewProps {
@@ -12,6 +11,7 @@ interface IntervalTimelinePreviewProps {
   randomOffset?: number
   videoCount: number
   accountCount: number
+  contentType?: "video" | "image"
 }
 
 // 单个任务调度信息
@@ -53,8 +53,13 @@ export default function IntervalTimelinePreview({
   intervalSeconds = 300,
   randomOffset = 0,
   videoCount,
-  accountCount
+  accountCount,
+  contentType = "video"
 }: IntervalTimelinePreviewProps) {
+  const contentLabel = contentType === "image" ? "图文" : "视频"
+  const contentCode = contentType === "image" ? "I" : "V"
+  const ContentIcon = contentType === "image" ? Images : Video
+
   // 计算调度时间表
   const calculateSchedule = (): ScheduledTask[] => {
     const baseTime = new Date()
@@ -82,7 +87,7 @@ export default function IntervalTimelinePreview({
           accountIdx,
           time: scheduledTime,
           offset,
-          label: `A${accountIdx + 1}/V${fileIdx + 1}`
+          label: `A${accountIdx + 1}/${contentCode}${fileIdx + 1}`
         })
       }
     }
@@ -103,7 +108,7 @@ export default function IntervalTimelinePreview({
     return (
       <div className="p-5 rounded-xl border border-white/10 bg-black/20 text-center text-white/40">
         <Clock className="w-8 h-8 mx-auto mb-2" />
-        <p className="text-sm">请先选择视频和账号</p>
+        <p className="text-sm">请先选择{contentLabel}和账号</p>
       </div>
     )
   }
@@ -116,7 +121,7 @@ export default function IntervalTimelinePreview({
           发布时间轴预览
         </h4>
         <div className="text-xs text-white/60">
-          {mode === "video_first" ? "视频优先" : "账号优先"} · 间隔 {intervalSeconds / 60}分钟
+          {mode === "video_first" ? `${contentLabel}优先` : "账号优先"} · 间隔 {intervalSeconds / 60}分钟
         </div>
       </div>
 
@@ -149,9 +154,9 @@ export default function IntervalTimelinePreview({
                     <div
                       key={idx}
                       className="px-2 py-1 rounded-md text-[10px] font-medium bg-primary/10 border border-primary/30 text-primary hover:bg-primary/20 transition"
-                      title={`账号${task.accountIdx + 1} 发布视频${task.videoIdx + 1}`}
+                      title={`账号${task.accountIdx + 1} 发布${contentLabel}${task.videoIdx + 1}`}
                     >
-                      A{task.accountIdx + 1}/V{task.videoIdx + 1}
+                      A{task.accountIdx + 1}/{contentCode}{task.videoIdx + 1}
                     </div>
                   ))}
                 </div>
@@ -163,8 +168,8 @@ export default function IntervalTimelinePreview({
         {/* 显示提示（如果有更多任务未显示） */}
         {(videoCount > 10 || accountCount > 5) && (
           <div className="mt-4 p-3 rounded-lg bg-white/5 border border-white/10 text-xs text-white/60 text-center">
-            <Video className="w-4 h-4 inline mr-2" />
-            仅显示前 {Math.min(videoCount, 10)} 个视频 × {Math.min(accountCount, 5)} 个账号的时间轴预览
+            <ContentIcon className="w-4 h-4 inline mr-2" />
+            仅显示前 {Math.min(videoCount, 10)} 个{contentLabel} × {Math.min(accountCount, 5)} 个账号的时间轴预览
           </div>
         )}
       </ScrollArea>

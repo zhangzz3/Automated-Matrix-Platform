@@ -28,6 +28,8 @@ export interface Material {
   video_height?: number
   aspect_ratio?: string
   orientation?: "portrait" | "landscape" | "square" | string
+  image_paths?: string[]
+  collection_count?: number
 }
 
 // Account interface  

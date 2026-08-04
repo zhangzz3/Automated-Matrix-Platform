@@ -89,6 +89,10 @@ export async function GET(request: Request) {
       const id = record?.id ?? index
       const filename = (record?.filename as string) ?? (record?.name as string) ?? "未命名文件"
       const filePath = (record?.file_path as string) ?? ""
+      const mediaType = String(record?.media_type || "").toLowerCase()
+      const imagePaths = Array.isArray(record?.image_paths)
+        ? record.image_paths.map((item) => String(item)).filter(Boolean)
+        : []
       const rawStatus = typeof record?.status === "string" ? record.status : ""
       const status: Material["status"] = rawStatus === "published" ? "published" : "pending"
       const filesizeMb = toFiniteNumber(record?.filesize)
@@ -112,7 +116,7 @@ export async function GET(request: Request) {
         filename,
         filesize: filesizeMb,
         uploadTime: formatDate(record?.upload_time),
-        type: detectType(filename),
+        type: mediaType === "image" || mediaType === "video" ? mediaType : detectType(filename),
         fileUrl: filePath
           ? `${backendBaseUrl}/getFile?filename=${encodeURIComponent(filePath)}`
           : "",
@@ -132,6 +136,8 @@ export async function GET(request: Request) {
         video_height: videoHeight,
         aspect_ratio: aspectRatio,
         orientation,
+        image_paths: imagePaths,
+        collection_count: toOptionalInt(record?.collection_count) || imagePaths.length || undefined,
       }
     })
     // 暂时移除视频过滤，显示所有素材

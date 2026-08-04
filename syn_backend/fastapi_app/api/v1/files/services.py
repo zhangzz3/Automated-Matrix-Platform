@@ -249,6 +249,12 @@ class FileService:
             to_add.append("ALTER TABLE file_records ADD COLUMN ai_tags TEXT")
         if "ai_generated_at" not in columns:
             to_add.append("ALTER TABLE file_records ADD COLUMN ai_generated_at TIMESTAMP")
+        if "media_type" not in columns:
+            to_add.append("ALTER TABLE file_records ADD COLUMN media_type TEXT DEFAULT 'video'")
+        if "image_paths" not in columns:
+            to_add.append("ALTER TABLE file_records ADD COLUMN image_paths TEXT")
+        if "collection_count" not in columns:
+            to_add.append("ALTER TABLE file_records ADD COLUMN collection_count INTEGER DEFAULT 0")
 
         for sql in to_add:
             try:
@@ -302,6 +308,36 @@ class FileService:
 
         return None
 
+    def _parse_image_paths(self, value) -> List[str]:
+        if not value:
+            return []
+        if isinstance(value, list):
+            return [str(item) for item in value if item]
+        try:
+            parsed = json.loads(str(value))
+            if isinstance(parsed, list):
+                return [str(item) for item in parsed if item]
+        except Exception:
+            pass
+        return []
+
+    def _media_type_for_row(self, row: dict) -> str:
+        stored = str(row.get("media_type") or "").strip().lower()
+        if stored in ("video", "image"):
+            return stored
+        suffix = Path(str(row.get("file_path") or row.get("filename") or "")).suffix.lower()
+        if suffix in {".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp", ".heic", ".heif"}:
+            return "image"
+        return "video"
+
+    def _record_file_paths(self, row) -> List[str]:
+        if not row:
+            return []
+        file_path = self._row_get(row, "file_path")
+        image_paths = self._parse_image_paths(self._row_get(row, "image_paths"))
+        values = image_paths or ([str(file_path)] if file_path else [])
+        return list(dict.fromkeys(str(value) for value in values if value))
+
     def _ensure_file_record_columns_mysql(self, conn) -> None:
         """
         Best-effort MySQL schema expansion for new metadata columns.
@@ -312,6 +348,9 @@ class FileService:
             "ALTER TABLE file_records ADD COLUMN video_height INT NULL",
             "ALTER TABLE file_records ADD COLUMN aspect_ratio VARCHAR(32) NULL",
             "ALTER TABLE file_records ADD COLUMN orientation VARCHAR(16) NULL",
+            "ALTER TABLE file_records ADD COLUMN media_type VARCHAR(16) DEFAULT 'video'",
+            "ALTER TABLE file_records ADD COLUMN image_paths TEXT NULL",
+            "ALTER TABLE file_records ADD COLUMN collection_count INT DEFAULT 0",
         ]:
             try:
                 conn.execute(text(sql))
@@ -406,6 +445,7 @@ class FileService:
             items: List[FileResponse] = []
             for row in rows:
                 row_dict = dict(row)
+                media_type = self._media_type_for_row(row_dict)
                 items.append(
                     FileResponse(
                         id=row_dict["id"],
@@ -431,6 +471,9 @@ class FileService:
                         video_height=row_dict.get("video_height"),
                         aspect_ratio=row_dict.get("aspect_ratio"),
                         orientation=row_dict.get("orientation"),
+                        media_type=media_type,
+                        image_paths=self._parse_image_paths(row_dict.get("image_paths")),
+                        collection_count=int(row_dict.get("collection_count") or 0),
                     )
                 )
 
@@ -483,6 +526,7 @@ class FileService:
         for row in rows:
             # Convert Row to dict for easier access
             row_dict = dict(row)
+            media_type = self._media_type_for_row(row_dict)
             stored_path = row_dict.get("file_path")
             resolved_path = self._resolve_video_path(stored_path) if isinstance(stored_path, str) else None
             if not resolved_path or not Path(resolved_path).exists():
@@ -500,7 +544,7 @@ class FileService:
                     cursor.execute("UPDATE file_records SET filesize = ? WHERE id = ?", (corrected, row_dict["id"]))
                     db.commit()
 
-                if row_dict.get("duration") is None:
+                if media_type == "video" and row_dict.get("duration") is None:
                     meta = self._probe_video_metadata(resolved_path)
                     duration = meta.get("duration")
                     if duration:
@@ -508,7 +552,7 @@ class FileService:
                         cursor.execute("UPDATE file_records SET duration = ? WHERE id = ?", (duration, row_dict["id"]))
                         db.commit()
 
-                if row_dict.get("video_width") is None or row_dict.get("video_height") is None:
+                if media_type == "video" and (row_dict.get("video_width") is None or row_dict.get("video_height") is None):
                     meta = self._probe_video_metadata(resolved_path)
                     w, h = meta.get("width"), meta.get("height")
                     ar, ori = meta.get("aspect_ratio"), meta.get("orientation")
@@ -549,6 +593,9 @@ class FileService:
                 video_height=row_dict.get("video_height"),
                 aspect_ratio=row_dict.get("aspect_ratio"),
                 orientation=row_dict.get("orientation"),
+                media_type=media_type,
+                image_paths=self._parse_image_paths(row_dict.get("image_paths")),
+                collection_count=int(row_dict.get("collection_count") or 0),
             ))
 
         return FileListResponse(total=total, items=files)
@@ -565,6 +612,7 @@ class FileService:
             if not row:
                 return None
             row_dict = dict(row)
+            media_type = self._media_type_for_row(row_dict)
             return FileResponse(
                 id=row_dict['id'],
                 filename=row_dict['filename'],
@@ -589,6 +637,9 @@ class FileService:
                 video_height=row_dict.get("video_height"),
                 aspect_ratio=row_dict.get("aspect_ratio"),
                 orientation=row_dict.get("orientation"),
+                media_type=media_type,
+                image_paths=self._parse_image_paths(row_dict.get("image_paths")),
+                collection_count=int(row_dict.get("collection_count") or 0),
             )
 
         cursor = db.cursor()
@@ -601,6 +652,7 @@ class FileService:
 
         # Convert Row to dict
         row_dict = dict(row)
+        media_type = self._media_type_for_row(row_dict)
         return FileResponse(
             id=row_dict['id'],
             filename=row_dict['filename'],
@@ -625,6 +677,9 @@ class FileService:
             video_height=row_dict.get("video_height"),
             aspect_ratio=row_dict.get("aspect_ratio"),
             orientation=row_dict.get("orientation"),
+            media_type=media_type,
+            image_paths=self._parse_image_paths(row_dict.get("image_paths")),
+            collection_count=int(row_dict.get("collection_count") or 0),
         )
 
     async def save_file_record(
@@ -634,14 +689,18 @@ class FileService:
         file_path: str,
         filesize_mb: float,
         note: Optional[str] = None,
-        group_name: Optional[str] = None
+        group_name: Optional[str] = None,
+        media_type: str = "video",
+        image_paths: Optional[List[str]] = None,
+        collection_count: int = 0,
+        cover_image: Optional[str] = None,
     ) -> int:
         """Save file record to database"""
         if mysql_enabled():
             warnings.warn("SQLite file_records path is deprecated; using MySQL via DATABASE_URL", DeprecationWarning)
             upload_time = now_beijing_iso()
             title = Path(filename).stem
-            meta = self._probe_video_metadata(file_path)
+            meta = self._probe_video_metadata(file_path) if media_type == "video" else {}
             duration = meta.get("duration")
             video_width = meta.get("width")
             video_height = meta.get("height")
@@ -657,10 +716,12 @@ class FileService:
                             """
                             INSERT INTO file_records (
                                 filename, file_path, filesize, upload_time, status, note, group_name, title, duration,
-                                video_width, video_height, aspect_ratio, orientation
+                                video_width, video_height, aspect_ratio, orientation,
+                                media_type, image_paths, collection_count, cover_image
                             ) VALUES (
                                 :filename, :file_path, :filesize, :upload_time, :status, :note, :group_name, :title, :duration,
-                                :video_width, :video_height, :aspect_ratio, :orientation
+                                :video_width, :video_height, :aspect_ratio, :orientation,
+                                :media_type, :image_paths, :collection_count, :cover_image
                             )
                             """
                         ),
@@ -678,6 +739,10 @@ class FileService:
                             "video_height": video_height,
                             "aspect_ratio": aspect_ratio,
                             "orientation": orientation,
+                            "media_type": media_type,
+                            "image_paths": json.dumps(image_paths or [], ensure_ascii=False),
+                            "collection_count": collection_count,
+                            "cover_image": cover_image,
                         },
                     )
                     file_id = getattr(res, "lastrowid", None)
@@ -711,7 +776,7 @@ class FileService:
 
             logger.info(f"File record saved (MySQL): {filename} (ID: {file_id})")
             fid = int(file_id) if file_id is not None else 0
-            if fid:
+            if fid and media_type == "video":
                 try:
                     await self.ensure_first_frame(db, fid)
                 except Exception as e:
@@ -726,7 +791,7 @@ class FileService:
         # Auto-generate title from filename (remove extension)
         title = Path(filename).stem
 
-        meta = self._probe_video_metadata(file_path)
+        meta = self._probe_video_metadata(file_path) if media_type == "video" else {}
         duration = meta.get("duration")
         video_width = meta.get("width")
         video_height = meta.get("height")
@@ -736,8 +801,9 @@ class FileService:
         cursor.execute("""
             INSERT INTO file_records (
                 filename, file_path, filesize, upload_time, status, note, group_name, title, duration,
-                video_width, video_height, aspect_ratio, orientation
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                video_width, video_height, aspect_ratio, orientation,
+                media_type, image_paths, collection_count, cover_image
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (
             filename,
             file_path,
@@ -752,6 +818,10 @@ class FileService:
             video_height,
             aspect_ratio,
             orientation,
+            media_type,
+            json.dumps(image_paths or [], ensure_ascii=False),
+            collection_count,
+            cover_image,
         ))
 
         db.commit()
@@ -759,7 +829,8 @@ class FileService:
 
         logger.info(f"File record saved: {filename} (ID: {file_id})")
         try:
-            await self.ensure_first_frame(db, int(file_id))
+            if media_type == "video":
+                await self.ensure_first_frame(db, int(file_id))
         except Exception as e:
             logger.debug(f"First-frame extraction skipped: {e}")
         return file_id
@@ -1193,14 +1264,14 @@ class FileService:
             warnings.warn("SQLite file_records path is deprecated; using MySQL via DATABASE_URL", DeprecationWarning)
             with sa_connection() as conn:
                 row = conn.execute(
-                    text("SELECT file_path FROM file_records WHERE id = :id"),
+                    text("SELECT file_path, image_paths FROM file_records WHERE id = :id"),
                     {"id": file_id},
                 ).mappings().first()
                 if not row:
                     logger.warning(f"[FileService] File not found: file_id={file_id}")
                     return False
-                stored_path = row.get("file_path")
-                logger.info(f"[FileService] Found file record: stored_path={stored_path}")
+                stored_paths = self._record_file_paths(row)
+                logger.info(f"[FileService] Found file record: stored_paths={stored_paths}")
 
                 # Delete database record first
                 conn.execute(text("DELETE FROM file_records WHERE id = :id"), {"id": file_id})
@@ -1208,7 +1279,7 @@ class FileService:
                 logger.info(f"[FileService] Database record deleted: file_id={file_id}")
 
             # Then delete physical file (non-blocking, with proper path resolution)
-            if stored_path:
+            for stored_path in stored_paths:
                 try:
                     resolved_path = self._resolve_video_path(stored_path)
                     logger.info(f"[FileService] Resolved path: {resolved_path}")
@@ -1226,15 +1297,15 @@ class FileService:
         cursor = db.cursor()
 
         # Get file info
-        cursor.execute("SELECT file_path FROM file_records WHERE id = ?", (file_id,))
+        cursor.execute("SELECT file_path, image_paths FROM file_records WHERE id = ?", (file_id,))
         row = cursor.fetchone()
 
         if not row:
             logger.warning(f"[FileService] File not found: file_id={file_id}")
             return False
 
-        stored_path = row['file_path']
-        logger.info(f"[FileService] Found file record: stored_path={stored_path}")
+        stored_paths = self._record_file_paths(row)
+        logger.info(f"[FileService] Found file record: stored_paths={stored_paths}")
 
         # Delete database record first
         cursor.execute("DELETE FROM file_records WHERE id = ?", (file_id,))
@@ -1242,7 +1313,7 @@ class FileService:
         logger.info(f"[FileService] Database record deleted: file_id={file_id}")
 
         # Then delete physical file (non-blocking, with proper path resolution)
-        if stored_path:
+        for stored_path in stored_paths:
             try:
                 resolved_path = self._resolve_video_path(stored_path)
                 logger.info(f"[FileService] Resolved path: {resolved_path}")
@@ -1290,11 +1361,11 @@ class FileService:
                 # 批量查询所有文件路径
                 placeholders = ", ".join([":id" + str(i) for i in range(len(file_ids))])
                 params = {f"id{i}": file_id for i, file_id in enumerate(file_ids)}
-                query = f"SELECT id, file_path FROM file_records WHERE id IN ({placeholders})"
+                query = f"SELECT id, file_path, image_paths FROM file_records WHERE id IN ({placeholders})"
                 rows = conn.execute(text(query), params).mappings().fetchall()
 
                 # 构建路径映射
-                file_path_map = {row["id"]: row["file_path"] for row in rows}
+                file_path_map = {row["id"]: self._record_file_paths(row) for row in rows}
                 logger.info(f"[FileService] Found {len(file_path_map)} files to delete")
 
                 # 批量删除数据库记录
@@ -1305,17 +1376,15 @@ class FileService:
                     logger.info(f"[FileService] Database records deleted: {len(file_path_map)} files")
 
             # 批量删除物理文件
-            for file_id, stored_path in file_path_map.items():
-                if stored_path:
+            for file_id, stored_paths in file_path_map.items():
+                if stored_paths:
                     try:
-                        resolved_path = self._resolve_video_path(stored_path)
-                        if resolved_path and Path(resolved_path).exists():
-                            os.remove(resolved_path)
-                            success_count += 1
-                            logger.debug(f"[FileService] Deleted file {file_id}: {resolved_path}")
-                        else:
-                            logger.warning(f"[FileService] File not found on disk: {stored_path}")
-                            success_count += 1  # 记录已删除，文件不存在也算成功
+                        for stored_path in stored_paths:
+                            resolved_path = self._resolve_video_path(stored_path)
+                            if resolved_path and Path(resolved_path).exists():
+                                os.remove(resolved_path)
+                                logger.debug(f"[FileService] Deleted file {file_id}: {resolved_path}")
+                        success_count += 1
                     except Exception as e:
                         logger.warning(f"[FileService] Failed to delete file {file_id}: {e}")
                         failed_count += 1
@@ -1339,12 +1408,12 @@ class FileService:
 
         # 批量查询所有文件路径
         placeholders = ", ".join(["?"] * len(file_ids))
-        query = f"SELECT id, file_path FROM file_records WHERE id IN ({placeholders})"
+        query = f"SELECT id, file_path, image_paths FROM file_records WHERE id IN ({placeholders})"
         cursor.execute(query, file_ids)
         rows = cursor.fetchall()
 
         # 构建路径映射
-        file_path_map = {row["id"]: row["file_path"] for row in rows}
+        file_path_map = {row["id"]: self._record_file_paths(row) for row in rows}
         logger.info(f"[FileService] Found {len(file_path_map)} files to delete")
 
         # 批量删除数据库记录
@@ -1355,17 +1424,15 @@ class FileService:
             logger.info(f"[FileService] Database records deleted: {len(file_path_map)} files")
 
         # 批量删除物理文件
-        for file_id, stored_path in file_path_map.items():
-            if stored_path:
+        for file_id, stored_paths in file_path_map.items():
+            if stored_paths:
                 try:
-                    resolved_path = self._resolve_video_path(stored_path)
-                    if resolved_path and Path(resolved_path).exists():
-                        os.remove(resolved_path)
-                        success_count += 1
-                        logger.debug(f"[FileService] Deleted file {file_id}: {resolved_path}")
-                    else:
-                        logger.warning(f"[FileService] File not found on disk: {stored_path}")
-                        success_count += 1  # 记录已删除，文件不存在也算成功
+                    for stored_path in stored_paths:
+                        resolved_path = self._resolve_video_path(stored_path)
+                        if resolved_path and Path(resolved_path).exists():
+                            os.remove(resolved_path)
+                            logger.debug(f"[FileService] Deleted file {file_id}: {resolved_path}")
+                    success_count += 1
                 except Exception as e:
                     logger.warning(f"[FileService] Failed to delete file {file_id}: {e}")
                     failed_count += 1
