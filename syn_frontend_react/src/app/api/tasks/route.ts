@@ -79,6 +79,29 @@ const resolvePlatformName = (value: unknown): string => {
   return key || "未知平台"
 }
 
+type MaterialInfo = {
+  filename: string
+  filePath?: string
+  mediaType: "video" | "image"
+  coverImage?: string
+  imagePaths: string[]
+}
+
+const parseStringList = (value: unknown): string[] => {
+  if (Array.isArray(value)) return value.map(String).filter(Boolean)
+  if (typeof value !== "string" || !value.trim()) return []
+  try {
+    const parsed = JSON.parse(value)
+    return Array.isArray(parsed) ? parsed.map(String).filter(Boolean) : []
+  } catch {
+    return []
+  }
+}
+
+const normalizeMaterialType = (value: unknown): "video" | "image" => (
+  String(value || "").toLowerCase() === "image" ? "image" : "video"
+)
+
 
 
 const buildSummaryFromTasks = (tasks: TaskRecord[]) => {
@@ -134,25 +157,39 @@ const fetchAccountsMap = async () => {
   }
 }
 
-// 获取素材映射 Map<id, filename>
+// 获取素材映射，任务列表用它同时显示文件名和封面/首图。
 const fetchMaterialsMap = async () => {
   try {
     const response = await fetch(`${backendBaseUrl}/api/v1/files/`, { cache: "no-store" })
-    if (!response.ok) return new Map<string, string>()
+    if (!response.ok) return new Map<string, MaterialInfo>()
     const payload = await response.json().catch(() => ({}))
     const items = Array.isArray(payload?.items) ? payload.items : []
-    const map = new Map<string, string>()
-    items.forEach((item: { id?: string | number; filename?: string }) => {
-      if (item.id) map.set(String(item.id), item.filename || "未知文件")
+    const map = new Map<string, MaterialInfo>()
+    items.forEach((item: {
+      id?: string | number
+      filename?: string
+      file_path?: string
+      media_type?: string
+      cover_image?: string
+      image_paths?: unknown
+    }) => {
+      if (!item.id) return
+      map.set(String(item.id), {
+        filename: item.filename || "未知文件",
+        filePath: item.file_path || undefined,
+        mediaType: normalizeMaterialType(item.media_type),
+        coverImage: item.cover_image || undefined,
+        imagePaths: parseStringList(item.image_paths),
+      })
     })
     return map
   } catch (e) {
     console.error("Failed to fetch materials map", e)
-    return new Map<string, string>()
+    return new Map<string, MaterialInfo>()
   }
 }
 
-const formatTaskQueueRow = (row: any, accountMap: Map<string, string>, materialMap: Map<string, string>): TaskRecord => {
+const formatTaskQueueRow = (row: any, accountMap: Map<string, string>, materialMap: Map<string, MaterialInfo>): TaskRecord => {
   const payload = row?.data && typeof row.data === "object" ? (row.data as Record<string, unknown>) : {}
   const schedule = resolveSchedule(
     payload.schedule_time,
@@ -170,10 +207,22 @@ const formatTaskQueueRow = (row: any, accountMap: Map<string, string>, materialM
   const accountId = String(payload.account_id ?? payload.account ?? payload.user_id ?? "")
 
   // 尝试从映射获取，如果失败则尝试解析文件名
-  let materialName = materialMap.get(materialId)
+  const materialInfo = materialMap.get(materialId)
+  let materialName = materialInfo?.filename
   if (!materialName && materialId) {
     materialName = materialId.split('\\').pop()?.split('/').pop() || "-"
   }
+
+  const payloadType = normalizeMaterialType(payload.content_type ?? payload.material_type)
+  const materialType = materialInfo?.mediaType || payloadType
+  const payloadImages = parseStringList(payload.image_paths)
+  const previewPath = String(
+    payload.thumbnail_path ||
+    payload.cover_image ||
+    materialInfo?.coverImage ||
+    (materialType === "image" ? (payloadImages[0] || materialInfo?.imagePaths[0] || materialInfo?.filePath) : "") ||
+    ""
+  )
 
   return {
     id: String(row?.task_id ?? crypto.randomUUID()),
@@ -181,6 +230,9 @@ const formatTaskQueueRow = (row: any, accountMap: Map<string, string>, materialM
     platform: resolvePlatformName(platformRaw),
     account: accountMap.get(accountId) || accountId || "-",
     material: materialName || "-",
+    materialId: materialId || undefined,
+    materialType,
+    previewPath: previewPath || undefined,
     status,
     createdAt: (row?.created_at as string) ?? new Date().toISOString(),
     scheduledAt: schedule ? String(schedule) : undefined,
@@ -189,7 +241,7 @@ const formatTaskQueueRow = (row: any, accountMap: Map<string, string>, materialM
   }
 }
 
-const fetchTaskQueueRecords = async (accountMap: Map<string, string>, materialMap: Map<string, string>) => {
+const fetchTaskQueueRecords = async (accountMap: Map<string, string>, materialMap: Map<string, MaterialInfo>) => {
   try {
     console.log("[fetchTaskQueueRecords] Fetching from:", `${backendBaseUrl}/api/v1/tasks/`)
     const response = await fetch(`${backendBaseUrl}/api/v1/tasks/`, { cache: "no-store" })
@@ -225,7 +277,7 @@ const fetchTaskQueueRecords = async (accountMap: Map<string, string>, materialMa
   }
 }
 
-const fetchPublishHistory = async (accountMap: Map<string, string>, materialMap: Map<string, string>) => {
+const fetchPublishHistory = async (accountMap: Map<string, string>, materialMap: Map<string, MaterialInfo>) => {
   try {
     console.log("[fetchPublishHistory] Fetching from:", `${backendBaseUrl}/api/v1/publish/history?limit=200`)
     const response = await fetch(`${backendBaseUrl}/api/v1/publish/history?limit=200`, { cache: "no-store" })
@@ -272,7 +324,8 @@ const fetchPublishHistory = async (accountMap: Map<string, string>, materialMap:
       const materialId = String(row?.material_id ?? "")
 
       // 改进素材显示：如果找不到映射，显示友好提示
-      let materialDisplay = materialMap.get(materialId)
+      const materialInfo = materialMap.get(materialId)
+      let materialDisplay = materialInfo?.filename
       if (!materialDisplay && materialId) {
         // 如果素材ID不在映射中，可能是已删除的素材
         materialDisplay = `素材 #${materialId} (已删除)`
@@ -287,6 +340,17 @@ const fetchPublishHistory = async (accountMap: Map<string, string>, materialMap:
         platform: platformName,
         account: accountMap.get(accountId) || accountId || "-",
         material: materialDisplay,
+        materialId: materialId || undefined,
+        materialType: materialInfo?.mediaType || normalizeMaterialType(taskData.content_type),
+        previewPath: String(
+          taskData.thumbnail_path ||
+          taskData.cover_image ||
+          materialInfo?.coverImage ||
+          ((materialInfo?.mediaType || normalizeMaterialType(taskData.content_type)) === "image"
+            ? (parseStringList(taskData.image_paths)[0] || materialInfo?.imagePaths[0] || materialInfo?.filePath)
+            : "") ||
+          ""
+        ) || undefined,
         status,
         createdAt: (row?.created_at as string) ?? new Date().toISOString(),
         scheduledAt: schedule,

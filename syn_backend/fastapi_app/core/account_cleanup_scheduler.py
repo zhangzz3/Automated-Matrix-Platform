@@ -60,12 +60,9 @@ class AccountCleanupScheduler:
 
     async def _run_scheduler(self):
         """运行调度器主循环"""
-        # 启动时立即执行一次清理
-        await self._execute_cleanup()
-
         while self._running:
             try:
-                # 等待指定间隔
+                # 启动后先等待，避免重启过程触发破坏性清理。
                 await asyncio.sleep(self.interval_seconds)
 
                 # 执行清理
@@ -91,7 +88,7 @@ class AccountCleanupScheduler:
             results = await loop.run_in_executor(
                 None,
                 cleanup_all_account_data,
-                False  # dry_run=False
+                True  # 定时任务只审计；实际删除必须由用户手动触发。
             )
 
             self._last_cleanup_time = datetime.now()
@@ -102,8 +99,8 @@ class AccountCleanupScheduler:
             total_kept = sum(s.get('kept', 0) for s in results.values())
 
             logger.info(
-                f"定时清理完成 - 耗时: {duration:.2f}秒, "
-                f"保留: {total_kept}项, 删除: {total_deleted}项"
+                f"定时清理审计完成 - 耗时: {duration:.2f}秒, "
+                f"保留: {total_kept}项, 候选清理: {total_deleted}项"
             )
 
             # 计算下次清理时间

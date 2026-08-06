@@ -5,6 +5,8 @@
 import asyncio
 import json
 import logging
+import os
+import time
 from queue import Queue, Empty
 from typing import Optional, Dict, Any
 from datetime import datetime
@@ -21,6 +23,10 @@ class VerificationManager:
         self.redis_pending_ids_key = "synapse:verification:pending_ids"
         self.redis_event_prefix = "synapse:verification:event:"
         self.redis_code_prefix = "synapse:verification:code:"
+
+    @staticmethod
+    def _allow_in_memory_fallback() -> bool:
+        return os.getenv("SYNAPSE_ALLOW_IN_MEMORY_VERIFICATION", "false").lower() == "true"
 
     def _redis(self):
         try:
@@ -42,7 +48,8 @@ class VerificationManager:
                            message: str = "请输入验证码",
                            code_length: int = 6,
                            account_name: Optional[str] = None,
-                           task_title: Optional[str] = None) -> Dict[str, Any]:
+                           task_title: Optional[str] = None,
+                           verification_type: str = "otp") -> Dict[str, Any]:
         """
         发起验证码请求，通知前端弹窗
 
@@ -77,19 +84,38 @@ class VerificationManager:
             "account_name": display_name,
             "message": message,
             "code_length": code_length,
+            "verification_type": verification_type,
             "task_title": task_title,
             "timestamp": datetime.now().isoformat()
         }
+        last_error: Optional[Exception] = None
         if redis:
-            try:
-                redis.setex(self._event_key(account_id), 3600, json.dumps(event, ensure_ascii=False))
-                redis.sadd(self.redis_pending_ids_key, account_id)
-                redis.expire(self.redis_pending_ids_key, 3600)
-            except Exception as e:
-                logger.warning(f"[Verification] Failed to write Redis event, using memory fallback: {e}")
-                self.otp_events.append(event)
+            for attempt in range(3):
+                try:
+                    pipe = redis.pipeline(transaction=True)
+                    pipe.setex(self._event_key(account_id), 3600, json.dumps(event, ensure_ascii=False))
+                    pipe.sadd(self.redis_pending_ids_key, account_id)
+                    pipe.expire(self.redis_pending_ids_key, 3600)
+                    pipe.execute()
+                    last_error = None
+                    break
+                except Exception as e:
+                    last_error = e
+                    logger.warning(
+                        f"[Verification] Redis event write failed ({attempt + 1}/3): {e}"
+                    )
+                    time.sleep(0.2 * (attempt + 1))
         else:
-            self.otp_events.append(event)
+            last_error = RuntimeError("Redis client unavailable")
+
+        if last_error is not None:
+            if self._allow_in_memory_fallback():
+                logger.warning("[Verification] Using explicitly enabled in-memory fallback")
+                self.otp_events.append(event)
+            else:
+                raise RuntimeError(
+                    "VERIFICATION_EVENT_DELIVERY_FAILED: 无法把验证码事件发送到系统界面"
+                ) from last_error
 
         # 确保该账号有对应的输入队列
         if account_id not in self.input_queues:
@@ -124,6 +150,10 @@ class VerificationManager:
                         return str(code)
                 except Exception as e:
                     logger.warning(f"[Verification] Redis code read failed: {e}")
+            elif not self._allow_in_memory_fallback():
+                raise RuntimeError(
+                    "VERIFICATION_EVENT_DELIVERY_FAILED: Redis 不可用，无法跨进程接收验证码"
+                )
 
             if account_id in self.input_queues:
                 try:
@@ -155,7 +185,12 @@ class VerificationManager:
                 redis.delete(self._event_key(account_id))
                 redis.srem(self.redis_pending_ids_key, account_id)
             except Exception as e:
-                logger.warning(f"[Verification] Redis code submit failed, using memory fallback: {e}")
+                logger.error(f"[Verification] Redis code submit failed: {e}")
+                if not self._allow_in_memory_fallback():
+                    return False
+        elif not self._allow_in_memory_fallback():
+            logger.error("[Verification] Redis unavailable; refusing process-local code submission")
+            return False
 
         if account_id not in self.input_queues:
             self.input_queues[account_id] = Queue()
@@ -167,6 +202,20 @@ class VerificationManager:
         ]
         logger.info(f"[Verification] Code submitted: {account_id}")
         return True
+
+    def clear_event(self, account_id: str) -> None:
+        """仅清除系统弹窗事件，不删除可能已经提交的验证码。"""
+        self.otp_events = [
+            event for event in self.otp_events
+            if event.get("id") != account_id and event.get("account_id") != account_id
+        ]
+        redis = self._redis()
+        if redis:
+            try:
+                redis.delete(self._event_key(account_id))
+                redis.srem(self.redis_pending_ids_key, account_id)
+            except Exception as e:
+                logger.warning(f"[Verification] Failed to clear event: {e}")
 
     def get_pending_events(self) -> list:
         """
@@ -216,9 +265,9 @@ class VerificationManager:
                         redis.srem(self.redis_pending_ids_key, account_id)
                 return events
             except Exception as e:
-                logger.warning(f"[Verification] Redis event read failed, using memory fallback: {e}")
+                logger.warning(f"[Verification] Redis event read failed: {e}")
 
-        return self.otp_events[:]
+        return self.otp_events[:] if self._allow_in_memory_fallback() else []
 
     def cleanup_queue(self, account_id: str):
         """清理指定账号的验证码队列"""

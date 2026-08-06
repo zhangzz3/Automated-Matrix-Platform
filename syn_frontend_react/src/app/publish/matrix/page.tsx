@@ -946,11 +946,15 @@ export default function PublishPage() {
         return {
           file_id: m.id,
           title: rawMetadata.title,
-          description: "",
+          description: rawMetadata.description,
           topics: rawMetadata.tags,
           cover_path: rawMetadata.coverPath
         }
       }).filter(item => item.title || item.cover_path)
+
+      const globalDescription = selectedMaterialsList.length === 1
+        ? (materialMetadata[String(selectedMaterialsList[0].id)]?.description || "")
+        : ""
 
       // 构建定时时间
       let scheduledTime = undefined
@@ -984,7 +988,7 @@ export default function PublishPage() {
         accounts: plan.accounts,
         platform: platformCode,  // 单平台时指定,多平台时为 undefined
         title: plan.title,  // 全局标题,如果为空后端会使用 items 中的信息
-        description: "",  // 不再使用描述字段
+        description: globalDescription,
         topics: plan.tags || [],
         cover_path: plan.coverPath,
         scheduled_time: scheduledTime,

@@ -1,6 +1,7 @@
 "use client"
 
-import { useState } from "react"
+import { useEffect, useState } from "react"
+import { useTheme } from "next-themes"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
@@ -24,9 +25,11 @@ import {
   Globe,
   HardDrive,
   Loader2,
+  Moon,
   Power,
   RefreshCw,
   RotateCcw,
+  Sun,
   Trash2,
   Video,
 } from "lucide-react"
@@ -39,6 +42,7 @@ import {
 } from "./hooks/useSettingsActions"
 
 type SectionKey =
+  | "appearance"
   | "overview"
   | "models"
   | "browsers"
@@ -70,6 +74,7 @@ const sectionMeta: Array<{
   description: string
   icon: typeof Activity
 }> = [
+  { key: "appearance", label: "外观主题", description: "亮色与深色显示", icon: Sun },
   { key: "overview", label: "运行概览", description: "运行时与服务状态", icon: Activity },
   { key: "models", label: "模型接入", description: "图片、视频和语音模型", icon: Activity },
   { key: "browsers", label: "浏览器管理", description: "运行时与浏览器资源", icon: Globe },
@@ -177,6 +182,7 @@ function getErrorMessage(error: unknown) {
 
 export default function SettingsPage() {
   const { toast } = useToast()
+  const { resolvedTheme, setTheme } = useTheme()
   const {
     appInfo,
     status,
@@ -209,7 +215,8 @@ export default function SettingsPage() {
     isElectronApp,
   } = useSettingsActions()
 
-  const [activeSection, setActiveSection] = useState<SectionKey>("overview")
+  const [activeSection, setActiveSection] = useState<SectionKey>("appearance")
+  const [themeReady, setThemeReady] = useState(false)
   const [confirmModal, setConfirmModal] = useState<ConfirmState>({
     open: false,
     title: "",
@@ -217,6 +224,24 @@ export default function SettingsPage() {
     onConfirm: () => {},
   })
   const [confirmBusy, setConfirmBusy] = useState(false)
+
+  useEffect(() => {
+    setThemeReady(true)
+  }, [])
+
+  const isLightTheme = themeReady && resolvedTheme === "light"
+
+  const updateTheme = (nextTheme: "light" | "dark") => {
+    setTheme(nextTheme)
+    const electron = (window as Window & {
+      electronAPI?: { shell?: { setTheme?: (theme: "light" | "dark") => void } }
+    }).electronAPI
+    electron?.shell?.setTheme?.(nextTheme)
+    toast({
+      title: nextTheme === "light" ? "已切换为亮色模式" : "已切换为深色模式",
+      description: "外观设置已保存，下次启动会继续使用。",
+    })
+  }
 
   const handleConfirm = async () => {
     if (confirmBusy) {
@@ -376,6 +401,71 @@ export default function SettingsPage() {
                 </>
               )}
             </Button>
+          </div>
+        </CardContent>
+      </Card>
+    </div>
+  )
+
+  const renderAppearance = () => (
+    <div className="space-y-6">
+      <Card className="border-white/10 bg-black text-white">
+        <CardHeader>
+          <CardTitle>界面外观</CardTitle>
+          <CardDescription>选择更适合当前环境的显示模式，设置会自动保存在本机。</CardDescription>
+        </CardHeader>
+        <CardContent className="space-y-5">
+          <div className="grid gap-3 sm:grid-cols-2">
+            <button
+              type="button"
+              onClick={() => updateTheme("light")}
+              className={[
+                "flex min-h-24 items-center gap-4 rounded-xl border p-4 text-left transition-colors",
+                isLightTheme
+                  ? "border-foreground/30 bg-accent"
+                  : "border-white/10 bg-black hover:bg-white/5",
+              ].join(" ")}
+            >
+              <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-lg border border-border bg-white text-slate-900 shadow-sm">
+                <Sun className="h-5 w-5" />
+              </span>
+              <span>
+                <span className="block text-sm font-semibold">亮色模式</span>
+                <span className="mt-1 block text-xs text-muted-foreground">白色背景，适合白天和明亮环境</span>
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => updateTheme("dark")}
+              className={[
+                "flex min-h-24 items-center gap-4 rounded-xl border p-4 text-left transition-colors",
+                !isLightTheme
+                  ? "border-foreground/30 bg-accent"
+                  : "border-white/10 bg-black hover:bg-white/5",
+              ].join(" ")}
+            >
+              <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-lg border border-white/10 bg-neutral-950 text-white shadow-sm">
+                <Moon className="h-5 w-5" />
+              </span>
+              <span>
+                <span className="block text-sm font-semibold">深色模式</span>
+                <span className="mt-1 block text-xs text-muted-foreground">黑色背景，适合夜间和低光环境</span>
+              </span>
+            </button>
+          </div>
+
+          <div className="flex items-center justify-between rounded-xl border border-white/10 bg-black p-4">
+            <div>
+              <div className="text-sm font-medium">使用亮色界面</div>
+              <div className="mt-1 text-xs text-muted-foreground">打开后，导航栏、页面背景、卡片和常用控件会切换为亮色。</div>
+            </div>
+            <Switch
+              checked={isLightTheme}
+              disabled={!themeReady}
+              onCheckedChange={(checked) => updateTheme(checked ? "light" : "dark")}
+              aria-label="切换亮色模式"
+            />
           </div>
         </CardContent>
       </Card>
@@ -1146,6 +1236,8 @@ export default function SettingsPage() {
 
   const renderActiveSection = () => {
     switch (activeSection) {
+      case "appearance":
+        return renderAppearance()
       case "models":
         return renderModels()
       case "browsers":

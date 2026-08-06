@@ -66,7 +66,7 @@ class SynapseApp {
     // 绛夊緟 Electron 鍑嗗灏辩华
     await app.whenReady();
     nativeTheme.themeSource = 'dark';
-    log.info('Applied default dark theme source for Electron browser surfaces');
+    log.info('Applied initial dark theme source; renderer will restore the saved appearance');
 
     this.repoRoot = path.join(__dirname, '../../../');
     this.isPackagedRuntime = this.detectPackagedRuntime();
@@ -2712,6 +2712,19 @@ class SynapseApp {
 
   setupIPC() {
     log.info('Setting up IPC handlers...');
+
+    ipcMain.handle('shell:set-theme', (_event, theme) => {
+      const normalizedTheme = theme === 'light' ? 'light' : 'dark';
+      nativeTheme.themeSource = normalizedTheme;
+      const backgroundColor = normalizedTheme === 'light' ? '#f8fafc' : '#0a0a0e';
+      for (const window of [this.mainWindow, this.launcherWindow, this.settingsWindow]) {
+        if (window && !window.isDestroyed()) {
+          window.setBackgroundColor(backgroundColor);
+        }
+      }
+      log.info(`Electron shell theme changed to ${normalizedTheme}`);
+      return { success: true, theme: normalizedTheme };
+    });
 
     // 鑾峰彇 Playwright 娴忚鍣ㄨ矾寰?
     ipcMain.handle('playwright:getBrowserPath', () => {

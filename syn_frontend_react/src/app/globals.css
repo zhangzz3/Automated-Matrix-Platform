@@ -7,33 +7,33 @@
 
 @layer base {
   :root {
-    --background: 0 0% 0%;
-    --foreground: 0 0% 100%;
+    --background: 210 20% 98%;
+    --foreground: 222 25% 12%;
 
-    --card: 0 0% 0%;
-    --card-foreground: 0 0% 100%;
+    --card: 0 0% 100%;
+    --card-foreground: 222 25% 12%;
 
-    --popover: 0 0% 0%;
-    --popover-foreground: 0 0% 100%;
+    --popover: 0 0% 100%;
+    --popover-foreground: 222 25% 12%;
 
-    --primary: 0 0% 100%;
-    --primary-foreground: 0 0% 0%;
+    --primary: 222 25% 12%;
+    --primary-foreground: 0 0% 100%;
 
-    --secondary: 0 0% 9%;
-    --secondary-foreground: 0 0% 100%;
+    --secondary: 210 18% 94%;
+    --secondary-foreground: 222 25% 16%;
 
-    --muted: 0 0% 9%;
-    --muted-foreground: 0 0% 60%;
+    --muted: 210 18% 94%;
+    --muted-foreground: 215 12% 42%;
 
-    --accent: 0 0% 12%;
-    --accent-foreground: 0 0% 100%;
+    --accent: 210 18% 91%;
+    --accent-foreground: 222 25% 12%;
 
     --destructive: 0 62.8% 30.6%;
     --destructive-foreground: 0 0% 98%;
 
-    --border: 0 0% 12%;
-    --input: 0 0% 9%;
-    --ring: 0 0% 100%;
+    --border: 214 18% 84%;
+    --input: 214 18% 88%;
+    --ring: 222 25% 28%;
 
     --radius: 1rem;
 
@@ -79,6 +79,73 @@
     --chart-4: 280 65% 60%;
     --chart-5: 340 75% 55%;
   }
+}
+
+/* The original interface used hard-coded dark Tailwind colors. Keep those
+   surfaces theme-aware while pages are migrated to semantic color tokens. */
+.light .app-theme-root .bg-black {
+  background-color: hsl(var(--card));
+}
+
+.light .app-theme-root .bg-black\/40,
+.light .app-theme-root .bg-black\/55,
+.light .app-theme-root .bg-black\/90 {
+  background-color: hsl(var(--card) / 0.92);
+}
+
+.light .app-theme-root .bg-neutral-950\/95,
+.light .app-theme-root .bg-neutral-900,
+.light .app-theme-root .bg-neutral-900\/80 {
+  background-color: hsl(var(--popover) / 0.97);
+}
+
+.light .app-theme-root .text-white {
+  color: hsl(var(--foreground));
+}
+
+.light .app-theme-root .text-white\/90 { color: hsl(var(--foreground) / 0.9); }
+.light .app-theme-root .text-white\/80 { color: hsl(var(--foreground) / 0.8); }
+.light .app-theme-root .text-white\/75 { color: hsl(var(--foreground) / 0.75); }
+.light .app-theme-root .text-white\/70 { color: hsl(var(--foreground) / 0.7); }
+.light .app-theme-root .text-white\/60 { color: hsl(var(--foreground) / 0.6); }
+.light .app-theme-root .text-white\/55 { color: hsl(var(--foreground) / 0.55); }
+.light .app-theme-root .text-white\/50 { color: hsl(var(--foreground) / 0.5); }
+.light .app-theme-root .text-white\/45 { color: hsl(var(--foreground) / 0.45); }
+.light .app-theme-root .text-white\/40 { color: hsl(var(--foreground) / 0.4); }
+.light .app-theme-root .text-white\/35 { color: hsl(var(--foreground) / 0.35); }
+.light .app-theme-root .text-white\/30 { color: hsl(var(--foreground) / 0.3); }
+
+.light .app-theme-root .border-white\/5,
+.light .app-theme-root .border-white\/10,
+.light .app-theme-root .border-white\/12,
+.light .app-theme-root .border-white\/15,
+.light .app-theme-root .border-white\/20,
+.light .app-theme-root .border-white\/30 {
+  border-color: hsl(var(--border));
+}
+
+.light .app-theme-root .bg-white\/5,
+.light .app-theme-root .bg-white\/\[0\.035\],
+.light .app-theme-root .bg-white\/\[0\.045\] {
+  background-color: hsl(var(--muted) / 0.72);
+}
+
+.light .app-theme-root .bg-white\/8,
+.light .app-theme-root .bg-white\/10 {
+  background-color: hsl(var(--accent));
+}
+
+.light .app-theme-root .hover\:bg-white\/5:hover,
+.light .app-theme-root .hover\:bg-white\/8:hover,
+.light .app-theme-root .hover\:bg-white\/10:hover {
+  background-color: hsl(var(--accent));
+}
+
+.light .app-theme-root .selection\:text-white::selection,
+.light .app-theme-root .bg-red-500.text-white,
+.light .app-theme-root .bg-blue-600.text-white,
+.light .app-theme-root .bg-destructive.text-white {
+  color: white;
 }
 
 /* Global scrollbar hiding */

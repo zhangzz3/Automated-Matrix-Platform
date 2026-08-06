@@ -61,6 +61,17 @@ DOUYIN_TITLE_INPUT_FALLBACK_CSS = [
     "div.editor-kit-root-container input.semi-input",
 ]
 
+DOUYIN_VIDEO_DESCRIPTION_SELECTORS = [
+    'textarea[placeholder*="添加作品简介"]',
+    'textarea[placeholder*="作品简介"]',
+    'textarea[placeholder*="简介"]',
+    'textarea[maxlength="1000"]',
+    "xpath=//*[normalize-space(text())='作品描述']/following::textarea[1]",
+    '[contenteditable="true"][data-placeholder*="作品简介"]',
+    '[contenteditable="true"][placeholder*="作品简介"]',
+    ".zone-container",
+]
+
 DOUYIN_COVER_REQUIRED_TOAST_TEXT = "请设置封面后再发布"
 
 
@@ -355,6 +366,10 @@ class DouyinUpload(BasePlatform):
                 # Use Chromium for Douyin publish.
                 browser_options = build_browser_args()
                 browser_options["headless"] = HEADLESS_FLAG
+                logger.info(
+                    f"[DouyinUpload] 浏览器模式: content_type={content_type}, "
+                    f"headless={browser_options['headless']}"
+                )
                 # Do not pass empty executable_path, otherwise Playwright may try to spawn '.' (ENOENT)
                 if not browser_options.get("executable_path"):
                     browser_options.pop("executable_path", None)
@@ -450,12 +465,14 @@ class DouyinUpload(BasePlatform):
 
                 if content_type == "image":
                     # 图文文案放在发布前最后写入，防止封面弹窗或上传完成状态重绘清空文案。
+                    await self._wait_cover_modal_closed(page, timeout_ms=12000)
                     await self._fill_title_and_tags(
                         page,
                         title,
                         tags,
                         enable_third_party=enable_third_party,
                         content_type=content_type,
+                        description=description,
                     )
 
                 # 设置地理位置（如果提供）
@@ -593,6 +610,18 @@ class DouyinUpload(BasePlatform):
             pass
         return False
 
+    async def _find_video_description_editor(self, page: Page):
+        """Locate the video introduction editor used below the title field."""
+        for selector in DOUYIN_VIDEO_DESCRIPTION_SELECTORS:
+            try:
+                editor = page.locator(selector).first
+                if await editor.count() > 0 and await editor.is_visible(timeout=1000):
+                    logger.info(f"[DouyinUpload] 找到视频简介框: {selector}")
+                    return editor, selector
+            except Exception:
+                continue
+        return None, None
+
     async def _pick_any_cover_in_modal(self, page: Page) -> bool:
         selectors = [
             "div.dy-creator-content-portal img",
@@ -646,7 +675,7 @@ class DouyinUpload(BasePlatform):
             try:
                 # 图文封面弹窗优先使用确定按钮（避免点到其他确定按钮）
                 img_confirm = page.locator(
-                    "div.card-gkf5WW.full-q_Xr0F button.submit-eXWVUP:has-text('确定')"
+                    "div.card-gkf5WW.full-q_Xr0F button.submit-eXWVUP"
                 ).first
                 if await img_confirm.count() and await img_confirm.is_visible() and await img_confirm.is_enabled():
                     await img_confirm.click(timeout=2000)
@@ -680,7 +709,7 @@ class DouyinUpload(BasePlatform):
             # 优先关闭图文封面弹窗（会完全阻挡发布按钮）
             try:
                 img_confirm = page.locator(
-                    "div.card-gkf5WW.full-q_Xr0F button.submit-eXWVUP:has-text('确定')"
+                    "div.card-gkf5WW.full-q_Xr0F button.submit-eXWVUP"
                 ).first
                 if await img_confirm.count() and await img_confirm.is_visible(timeout=500):
                     await img_confirm.click(timeout=2000)
@@ -833,7 +862,7 @@ class DouyinUpload(BasePlatform):
                     if is_image:
                         try:
                             await page.wait_for_selector(
-                                'div.card-gkf5WW.full-q_Xr0F:visible button.submit-eXWVUP:has-text("确定")',
+                                "div.card-gkf5WW.full-q_Xr0F button.submit-eXWVUP",
                                 timeout=5000
                             )
                             logger.info("[DouyinUpload] ✅ 图文封面弹窗已出现")
@@ -848,7 +877,7 @@ class DouyinUpload(BasePlatform):
             if is_image:
                 try:
                     confirm_btn = page.locator(
-                        'div.card-gkf5WW.full-q_Xr0F button.submit-eXWVUP:has-text("确定")'
+                        "div.card-gkf5WW.full-q_Xr0F button.submit-eXWVUP"
                     ).first
                     if await confirm_btn.count() > 0 and await confirm_btn.is_visible():
                         await confirm_btn.click(timeout=5000)
@@ -962,46 +991,115 @@ class DouyinUpload(BasePlatform):
         account_name: Optional[str] = None,
         task_title: Optional[str] = None,
     ):
-        """检查并处理短信验证码"""
+        """检查并处理短信或交互式安全验证。"""
         try:
-            if not await self._has_sms_verification_modal(page):
-                return
-            
-            logger.info("[DouyinUpload] 检测到验证码弹窗")
-            await self._wait_for_manual_sms_verification(
+            await self._handle_verification_if_present(
                 page,
                 account_id,
                 account_name=account_name,
                 task_title=task_title,
             )
-                
         except Exception as e:
             logger.error(f"[DouyinUpload] 验证码处理失败: {e}")
             raise
 
-    async def _has_sms_verification_modal(self, page: Page) -> bool:
-        """检测抖音发布时出现的短信验证码弹窗。"""
-        selectors = [
+    def _verification_scopes(self, page: Page) -> list:
+        scopes = [page]
+        try:
+            scopes.extend(frame for frame in page.frames if frame != page.main_frame)
+        except Exception:
+            pass
+        return scopes
+
+    async def _detect_verification_challenge(self, page: Page) -> Optional[Dict[str, Any]]:
+        sms_selectors = (
             "text=接收短信验证码",
             "text=请输入验证码",
             "text=获取验证码",
             "input[placeholder*='验证码']",
-            "button:has-text('验证')",
-        ]
-        for selector in selectors:
-            try:
-                loc = page.locator(selector).first
-                if await loc.count() > 0 and await loc.is_visible(timeout=500):
-                    return True
-            except Exception:
-                continue
-        return False
+            "input[aria-label*='验证码']",
+            "#uc-second-verify",
+        )
+        interactive_selectors = (
+            "text=安全验证",
+            "text=请完成验证",
+            "text=拖动滑块",
+            "text=滑块验证",
+            "text=图形验证",
+            "text=设备验证",
+            "text=验证身份",
+            "text=完成下方验证",
+            "[id*='captcha']",
+            "[class*='captcha']",
+            "[id*='verify-wrap']",
+            "[class*='verify-container']",
+            "iframe[src*='verify']",
+            "iframe[src*='captcha']",
+            "iframe[src*='challenge']",
+        )
 
-    async def _click_sms_code_button(self, page: Page) -> bool:
+        for scope in self._verification_scopes(page):
+            for selector in sms_selectors:
+                try:
+                    loc = scope.locator(selector).first
+                    if await loc.count() > 0 and await loc.is_visible(timeout=250):
+                        return {"type": "sms", "scope": scope, "selector": selector}
+                except Exception:
+                    continue
+
+        for scope in self._verification_scopes(page):
+            for selector in interactive_selectors:
+                try:
+                    loc = scope.locator(selector).first
+                    if await loc.count() > 0 and await loc.is_visible(timeout=250):
+                        return {"type": "manual", "scope": scope, "selector": selector}
+                except Exception:
+                    continue
+        return None
+
+    async def _handle_verification_if_present(
+        self,
+        page: Page,
+        account_id: str,
+        *,
+        account_name: Optional[str] = None,
+        task_title: Optional[str] = None,
+    ) -> bool:
+        challenge = await self._detect_verification_challenge(page)
+        if not challenge:
+            return False
+
+        logger.warning(
+            f"[DouyinUpload] 检测到{challenge['type']}验证: {challenge.get('selector')}"
+        )
+        if challenge["type"] == "sms":
+            await self._wait_for_manual_sms_verification(
+                page,
+                account_id,
+                account_name=account_name,
+                task_title=task_title,
+                scope=challenge.get("scope"),
+                timeout=180,
+            )
+        else:
+            await self._wait_for_manual_interactive_verification(
+                page,
+                account_id,
+                account_name=account_name,
+                task_title=task_title,
+                timeout=180,
+            )
+        return True
+
+    async def _has_sms_verification_modal(self, page: Page) -> bool:
+        challenge = await self._detect_verification_challenge(page)
+        return bool(challenge and challenge.get("type") == "sms")
+
+    async def _click_sms_code_button(self, scope) -> bool:
         """点击抖音短信弹窗里的“获取验证码”。"""
         for selector in ("button:has-text('获取验证码')", "text=获取验证码"):
             try:
-                btn = page.locator(selector).first
+                btn = scope.locator(selector).first
                 if await btn.count() > 0 and await btn.is_visible(timeout=1000):
                     if await btn.is_enabled():
                         await btn.click(timeout=2000)
@@ -1011,8 +1109,9 @@ class DouyinUpload(BasePlatform):
                 logger.warning(f"[DouyinUpload] 点击获取验证码失败（继续等待人工输入）: {e}")
         return False
 
-    async def _submit_sms_verification_code(self, page: Page, code: str) -> bool:
+    async def _submit_sms_verification_code(self, page: Page, code: str, scope=None) -> bool:
         """把前端提交的短信验证码写回抖音页面，并点击验证。"""
+        target = scope or page
         input_selectors = [
             "input[placeholder*='验证码']",
             "input[aria-label*='验证码']",
@@ -1021,12 +1120,12 @@ class DouyinUpload(BasePlatform):
         ]
         for selector in input_selectors:
             try:
-                field = page.locator(selector).first
+                field = target.locator(selector).first
                 if await field.count() > 0 and await field.is_visible(timeout=1000):
                     await field.click(timeout=2000)
                     await field.fill("")
                     await field.type(code, timeout=3000)
-                    await page.evaluate(
+                    await target.evaluate(
                         """(selector) => {
                             const input = document.querySelector(selector);
                             if (!input) return;
@@ -1049,7 +1148,7 @@ class DouyinUpload(BasePlatform):
         # 抖音二次验证弹窗的“验证”不是标准 button，而是 div.uc-ui-button。
         # 先按真实 DOM 结构点击，避免只把验证码填进去但没有提交。
         try:
-            clicked = await page.evaluate(
+            clicked = await target.evaluate(
                 """() => {
                     const visible = (el) => {
                         const style = window.getComputedStyle(el);
@@ -1088,7 +1187,7 @@ class DouyinUpload(BasePlatform):
             "button:has-text('确定')",
         ):
             try:
-                btn = page.locator(selector).first
+                btn = target.locator(selector).first
                 if await btn.count() > 0 and await btn.is_visible(timeout=1000):
                     await btn.click(timeout=3000)
                     logger.info(f"[DouyinUpload] 已点击验证码提交按钮: {selector}")
@@ -1106,7 +1205,8 @@ class DouyinUpload(BasePlatform):
         *,
         account_name: Optional[str] = None,
         task_title: Optional[str] = None,
-        timeout: int = 300,
+        timeout: int = 180,
+        scope=None,
     ) -> None:
         """
         短信验证码需要人工输入：无头浏览器自动点击获取验证码，
@@ -1120,7 +1220,7 @@ class DouyinUpload(BasePlatform):
         )
         await self._save_page_snapshot(page, "douyin_sms_verification_required")
 
-        await self._click_sms_code_button(page)
+        await self._click_sms_code_button(scope or page)
 
         verification_manager.request_verification(
             account_id=account_id,
@@ -1129,6 +1229,7 @@ class DouyinUpload(BasePlatform):
             task_title=task_title,
             message=f"抖音账号「{display_name}」发布需要短信验证码，请输入收到的 6 位验证码。",
             code_length=6,
+            verification_type="otp",
         )
 
         code = await verification_manager.wait_for_code(account_id, timeout=timeout)
@@ -1140,7 +1241,13 @@ class DouyinUpload(BasePlatform):
         if not code:
             raise TimeoutError(f"[DouyinUpload] SMS_VERIFICATION_FAILED: 账号 {display_name} 提交的短信验证码为空")
 
-        if not await self._submit_sms_verification_code(page, code):
+        current_challenge = await self._detect_verification_challenge(page)
+        current_scope = (
+            current_challenge.get("scope")
+            if current_challenge and current_challenge.get("type") == "sms"
+            else scope
+        )
+        if not await self._submit_sms_verification_code(page, code, scope=current_scope):
             await self._debug_dump(page, "douyin_sms_verification_submit_failed")
             raise RuntimeError("[DouyinUpload] SMS_VERIFICATION_FAILED: 回填短信验证码失败")
 
@@ -1163,6 +1270,71 @@ class DouyinUpload(BasePlatform):
 
         await self._debug_dump(page, "douyin_sms_verification_submit_timeout")
         raise TimeoutError("[DouyinUpload] SMS_VERIFICATION_FAILED: 短信验证码提交后弹窗仍未关闭（60s）")
+
+    async def _wait_for_manual_interactive_verification(
+        self,
+        page: Page,
+        account_id: str,
+        *,
+        account_name: Optional[str] = None,
+        task_title: Optional[str] = None,
+        timeout: int = 180,
+    ) -> None:
+        """通知系统弹窗，并等待用户在可视发布浏览器中完成安全验证。"""
+        from platforms.verification import verification_manager
+
+        display_name = account_name or account_id
+        evidence = await self._save_page_snapshot(page, "douyin_manual_verification_required")
+        try:
+            await page.bring_to_front()
+        except Exception:
+            pass
+
+        verification_manager.request_verification(
+            account_id=account_id,
+            platform=self.platform_code,
+            account_name=display_name,
+            task_title=task_title,
+            message=(
+                f"抖音账号「{display_name}」发布触发安全验证。"
+                "请切换到抖音发布浏览器，完成人工验证后返回系统。"
+            ),
+            code_length=0,
+            verification_type="manual",
+        )
+
+        started = time.monotonic()
+        try:
+            while time.monotonic() - started < timeout:
+                if self._is_publish_success_url(page.url) or await self._has_publish_success_signal(page):
+                    return
+
+                challenge = await self._detect_verification_challenge(page)
+                if not challenge:
+                    logger.info("[DouyinUpload] 人工安全验证已完成，继续发布流程")
+                    await page.wait_for_timeout(1000)
+                    return
+                if challenge.get("type") == "sms":
+                    verification_manager.clear_event(account_id)
+                    await self._wait_for_manual_sms_verification(
+                        page,
+                        account_id,
+                        account_name=account_name,
+                        task_title=task_title,
+                        timeout=max(1, timeout - int(time.monotonic() - started)),
+                        scope=challenge.get("scope"),
+                    )
+                    return
+                await page.wait_for_timeout(1000)
+        finally:
+            verification_manager.clear_event(account_id)
+
+        await self._debug_dump(page, "douyin_manual_verification_timeout")
+        screenshot = evidence.get("screenshot") or ""
+        raise TimeoutError(
+            f"[DouyinUpload] MANUAL_VERIFICATION_FAILED: 等待人工安全验证超时（{timeout}s）"
+            f"; screenshot={screenshot}"
+        )
     
     async def _wait_for_upload_page(self, page: Page):
         """等待进入视频发布页面"""
@@ -1238,6 +1410,26 @@ class DouyinUpload(BasePlatform):
             logger.warning("[DouyinUpload] 图文模式标题、正文和标签均为空，跳过文案填写")
             return True
 
+        base_caption = self._compose_image_caption(title, description, [])
+        expected_description = self._clean_video_description(title, description, tags or [])
+        clean_tags = []
+        seen = set()
+        for tag in tags or []:
+            tag_text = str(tag).strip().lstrip("#")
+            tag_key = tag_text.lower()
+            if not tag_text or tag_key in seen:
+                continue
+            seen.add(tag_key)
+            base_caption = re.sub(
+                rf"(?<!\S)#{re.escape(tag_text)}(?=\s|$)",
+                " ",
+                base_caption,
+                flags=re.IGNORECASE,
+            )
+            clean_tags.append(tag_text)
+        base_caption = re.sub(r"[ \t]+", " ", base_caption).strip()
+        base_parts = [part.strip() for part in base_caption.splitlines() if part.strip()]
+
         selectors = [
             ".zone-container",
             "[contenteditable='true'][placeholder*='描述']",
@@ -1262,7 +1454,22 @@ class DouyinUpload(BasePlatform):
                     await page.wait_for_timeout(200)
                     await page.keyboard.press("Control+KeyA")
                     await page.keyboard.press("Backspace")
-                    await page.keyboard.insert_text(caption)
+                    # 抖音图文富文本框会错误处理一次性插入的多行文本，可能在正文前生成“*”。
+                    # 按人工操作逐行输入，并通过 Enter 创建段落，避免把换行符直接写入编辑器。
+                    for part_index, part in enumerate(base_parts):
+                        if part_index > 0:
+                            await zone.press("End")
+                            await zone.press("Enter")
+                        await page.keyboard.insert_text(part)
+                    for tag_index, tag_text in enumerate(clean_tags, start=1):
+                        if base_parts or tag_index > 1:
+                            await zone.press("End")
+                            await zone.press("Enter")
+                        await page.keyboard.insert_text(f"#{tag_text}")
+                        confirm_method = await self._confirm_topic(page, tag_text)
+                        await page.keyboard.press("End")
+                        await page.keyboard.press("Space")
+                        logger.info(f"[DouyinUpload] 图文已确认标签 #{tag_text}: {confirm_method}")
                     await page.wait_for_timeout(500)
                     await zone.evaluate(
                         """el => {
@@ -1284,6 +1491,10 @@ class DouyinUpload(BasePlatform):
                         actual = await zone.text_content(timeout=2000) or ""
 
                     title_ok = (not title) or ((title or "").strip() in actual)
+                    description_ok = (
+                        not expected_description
+                        or expected_description[:20] in actual
+                    )
                     tag_ok = True
                     for tag in tags or []:
                         tag_text = str(tag).strip().lstrip("#")
@@ -1291,13 +1502,14 @@ class DouyinUpload(BasePlatform):
                             tag_ok = False
                             break
 
-                    if title_ok and tag_ok:
+                    if title_ok and description_ok and tag_ok:
                         logger.info(f"[DouyinUpload] 图文文案已填写并校验通过: selector={selector}, index={idx}")
                         return True
 
                     logger.warning(
                         f"[DouyinUpload] 图文文案写入未通过校验: selector={selector}, "
-                        f"index={idx}, actual={actual[:80]!r}"
+                        f"index={idx}, title_ok={title_ok}, description_ok={description_ok}, "
+                        f"tag_ok={tag_ok}, actual={actual[:80]!r}"
                     )
             except Exception as e:
                 logger.debug(f"[DouyinUpload] 图文文案选择器失败: {selector}, error={e}")
@@ -1316,9 +1528,9 @@ class DouyinUpload(BasePlatform):
         content_type: str = "video",
         description: str = "",
     ):
-        """填充标题和标签
+        """填充标题、文案和标签
 
-        视频模式：标题填独立标题框，标签填描述框（.zone-container）。
+        视频模式：标题填独立标题框，文案和标签填“添加作品简介”文本框。
         图文模式：抖音没有独立标题框，标题和标签都写入同一个文案/描述框。
         """
         logger.info(f"[DouyinUpload] 填充标题和标签... content_type={content_type}")
@@ -1355,60 +1567,115 @@ class DouyinUpload(BasePlatform):
                 await self._enable_third_party_sync(page)
             return
 
-        # ---------------- 视频模式：标题填独立框，标签填描述框 ----------------
+        # ---------------- 视频模式：标题填独立框，文案和话题填同一个描述框 ----------------
         await self._fill_title_best_effort(page, desired_title)
 
-        # 添加话题标签 (在描述框中)
-        css_selector = ".zone-container"
+        description_value = self._clean_video_description(
+            desired_title,
+            description,
+            normalized_tags,
+        )
+
         try:
-            zone = page.locator(css_selector).first
-            if await zone.count() > 0 and await zone.is_visible():
-                await zone.click()
+            editor, editor_selector = await self._find_video_description_editor(page)
+            if editor is not None:
+                await editor.scroll_into_view_if_needed(timeout=3000)
+                await editor.click(timeout=3000)
                 await page.wait_for_timeout(200)
 
-                # ⚠️ 先清空旧内容
+                # 先清空旧内容，再按“文案 -> 标签”写入同一个简介框。
                 await page.keyboard.press("Control+KeyA")
-                await page.keyboard.press("Delete")
+                await page.keyboard.press("Backspace")
                 await page.wait_for_timeout(100)
 
-                # ⚠️ 逐个输入标签，触发抖音的补全下拉框
+                if description_value:
+                    await page.keyboard.insert_text(description_value)
+                    await page.keyboard.press("End")
+                    await page.keyboard.press("Enter")
+
+                # 逐个输入标签并点击第一条平台联想，确保保存为正式话题。
                 for idx, tag in enumerate(normalized_tags):
-                    # 输入 #标签名
-                    await page.keyboard.type(f"#{tag}")
-                    await page.wait_for_timeout(500)  # 等待补全下拉框出现
+                    await page.keyboard.insert_text(f"#{tag}")
+                    confirm_method = await self._confirm_topic(page, tag)
+                    await page.keyboard.press("End")
+                    await page.keyboard.press("Space")
+                    await page.wait_for_timeout(150)
 
-                    # 检查是否有补全下拉框
-                    try:
-                        # 抖音标签补全下拉框的选择器（通常是 .topic-item 或类似）
-                        suggestion = page.locator('.topic-item, .topic-list-item').first
-                        if await suggestion.count() > 0:
-                            await page.keyboard.press("ArrowDown")  # 选中第一个补全项
-                            await page.wait_for_timeout(100)
-                            await page.keyboard.press("Enter")  # 确认选择
-                            await page.wait_for_timeout(200)
-                        else:
-                            # 没有补全，直接按空格继续
-                            await page.keyboard.press("Space")
-                            await page.wait_for_timeout(100)
-                    except:
-                        # 补全失败，按空格继续
-                        await page.keyboard.press("Space")
-                        await page.wait_for_timeout(100)
+                    logger.info(
+                        f"[DouyinUpload] 已添加标签 {idx+1}/{len(normalized_tags)}: "
+                        f"#{tag} ({confirm_method})"
+                    )
 
-                    logger.info(f"[DouyinUpload] 已添加标签 {idx+1}/{len(normalized_tags)}: #{tag}")
-
-                logger.info(f"[DouyinUpload] 已添加 {len(normalized_tags)} 个标签")
+                logger.info(
+                    f"[DouyinUpload] 文案和标签已写入同一描述框: "
+                    f"selector={editor_selector}, description={bool(description_value)}, "
+                    f"tags={len(normalized_tags)}"
+                )
+            else:
+                await self._debug_dump(page, "douyin_video_description_missing")
+                raise RuntimeError("抖音视频描述框未找到")
         except Exception as e:
             logger.error(f"[DouyinUpload] 填充标签失败: {e}")
+            raise
 
         # 🆕 第三方平台同步（头条/西瓜）（从旧版迁移）
         if enable_third_party:
             await self._enable_third_party_sync(page)
 
-        # 🆕 第三方平台同步（头条/西瓜）（从旧版迁移）
-        if enable_third_party:
-            await self._enable_third_party_sync(page)
-    
+    @staticmethod
+    def _clean_video_description(title: str, description: str, tags: list) -> str:
+        """移除旧任务中已嵌入的标题/话题，避免再次组合造成重复。"""
+        value = str(description or "").strip()
+        title_value = str(title or "").strip()
+        if title_value:
+            while value.startswith(title_value):
+                value = value[len(title_value):].lstrip(" \t\r\n")
+        for tag in tags or []:
+            tag_value = str(tag).strip().lstrip("#")
+            if tag_value:
+                value = re.sub(
+                    rf"(?<!\S)#{re.escape(tag_value)}(?=\s|$)",
+                    " ",
+                    value,
+                    flags=re.IGNORECASE,
+                )
+        return re.sub(r"[ \t]+", " ", value).strip()
+
+    async def _click_first_topic_suggestion(self, page: Page, timeout_ms: int = 3000) -> bool:
+        selectors = (
+            ".topic-item",
+            ".topic-list-item",
+            "[class*='topic-item']",
+            "[class*='topicItem']",
+            "[class*='suggest'] [role='option']",
+            "[role='listbox'] [role='option']",
+        )
+        deadline = time.monotonic() + timeout_ms / 1000
+        while time.monotonic() < deadline:
+            for selector in selectors:
+                try:
+                    candidates = page.locator(selector)
+                    for index in range(min(await candidates.count(), 5)):
+                        candidate = candidates.nth(index)
+                        if await candidate.is_visible(timeout=200):
+                            await candidate.click(timeout=1500)
+                            await page.wait_for_timeout(250)
+                            return True
+                except Exception:
+                    continue
+            await page.wait_for_timeout(150)
+        return False
+
+    async def _confirm_topic(self, page: Page, tag: str, timeout_ms: int = 1200) -> str:
+        """Confirm a typed topic; current creator UI also accepts Enter."""
+        await page.wait_for_timeout(350)
+        if await self._click_first_topic_suggestion(page, timeout_ms=timeout_ms):
+            return "suggestion"
+        await page.keyboard.press("Enter")
+        await page.wait_for_timeout(350)
+        logger.info(f"[DouyinUpload] 标签 #{tag} 未检测到可点联想，已按 Enter 确认")
+        return "enter"
+
     async def _wait_for_video_upload(self, page: Page):
         """等待视频上传完成"""
         start = time.monotonic()
@@ -1610,16 +1877,12 @@ class DouyinUpload(BasePlatform):
 
         while time.monotonic() - start < max_wait:
             try:
-                if await self._has_sms_verification_modal(page):
-                    try:
-                        await self._wait_for_manual_sms_verification(
-                            page,
-                            account_id,
-                            account_name=account_name,
-                            task_title=task_title,
-                        )
-                    except Exception:
-                        raise
+                if await self._handle_verification_if_present(
+                    page,
+                    account_id,
+                    account_name=account_name,
+                    task_title=task_title,
+                ):
                     start = time.monotonic()
                     continue
 
@@ -1631,55 +1894,70 @@ class DouyinUpload(BasePlatform):
                             await publish_button.click(timeout=5000)
                             logger.info("[DouyinUpload] 已点击发布按钮，等待跳转...")
 
-                            # 等待跳转到管理页面
-                            try:
-                                await page.wait_for_url("**/creator-micro/content/manage**", timeout=15000)
-                                logger.info("[DouyinUpload] ✅ 视频发布成功")
-                                evidence = await self._save_page_snapshot(page, "douyin_publish_success")
-                                evidence["confirmation"] = "manage_url"
-                                return evidence
-                            except Exception:
-                                if await self._has_sms_verification_modal(page):
-                                    try:
-                                        await self._wait_for_manual_sms_verification(
-                                            page,
-                                            account_id,
-                                            account_name=account_name,
-                                            task_title=task_title,
-                                        )
-                                    except Exception:
-                                        raise
+                            verification_handled = False
+                            post_click_deadline = time.monotonic() + 15
+                            while time.monotonic() < post_click_deadline:
+                                if self._is_publish_success_url(page.url):
+                                    logger.info("[DouyinUpload] ✅ 视频发布成功")
+                                    evidence = await self._save_page_snapshot(page, "douyin_publish_success")
+                                    evidence["confirmation"] = "manage_url"
+                                    return evidence
+
+                                if await self._handle_verification_if_present(
+                                    page,
+                                    account_id,
+                                    account_name=account_name,
+                                    task_title=task_title,
+                                ):
+                                    verification_handled = True
                                     if self._is_publish_success_url(page.url):
                                         logger.info("[DouyinUpload] ✅ 验证后视频发布成功")
                                         evidence = await self._save_page_snapshot(page, "douyin_publish_success")
-                                        evidence["confirmation"] = "sms_then_manage_url"
+                                        evidence["confirmation"] = "verification_then_manage_url"
                                         return evidence
                                     start = time.monotonic()
-                                    continue
+                                    break
+                                await page.wait_for_timeout(500)
 
-                                # 可能已经发布成功但URL不匹配，检查页面内容
-                                await asyncio.sleep(2)
-                                if self._is_publish_success_url(page.url):
-                                    logger.info("[DouyinUpload] ✅ 视频发布成功（通过URL检测）")
-                                    evidence = await self._save_page_snapshot(page, "douyin_publish_success")
-                                    evidence["confirmation"] = "success_url"
-                                    return evidence
-                                if await self._has_publish_success_signal(page):
-                                    logger.info("[DouyinUpload] ✅ 视频发布成功（通过页面文本检测）")
-                                    evidence = await self._save_page_snapshot(page, "douyin_publish_success")
-                                    evidence["confirmation"] = "success_text"
-                                    return evidence
-                                logger.warning("[DouyinUpload] 发布后未检测到跳转，继续等待...")
+                            if verification_handled:
+                                continue
+
+                            # 可能已经发布成功但URL不匹配，检查页面内容
+                            if self._is_publish_success_url(page.url):
+                                logger.info("[DouyinUpload] ✅ 视频发布成功（通过URL检测）")
+                                evidence = await self._save_page_snapshot(page, "douyin_publish_success")
+                                evidence["confirmation"] = "success_url"
+                                return evidence
+                            if await self._has_publish_success_signal(page):
+                                logger.info("[DouyinUpload] ✅ 视频发布成功（通过页面文本检测）")
+                                evidence = await self._save_page_snapshot(page, "douyin_publish_success")
+                                evidence["confirmation"] = "success_text"
+                                return evidence
+                            logger.warning("[DouyinUpload] 发布后未检测到跳转，继续等待...")
                     except Exception as e:
                         message = str(e) or repr(e)
-                        if "SMS_VERIFICATION_FAILED" in message or "短信验证码" in message or "验证码" in message:
+                        if any(marker in message for marker in (
+                            "SMS_VERIFICATION_FAILED",
+                            "MANUAL_VERIFICATION_FAILED",
+                            "VERIFICATION_EVENT_DELIVERY_FAILED",
+                            "短信验证码",
+                            "安全验证",
+                            "验证码",
+                        )):
                             raise
                         logger.debug(f"[DouyinUpload] 发布按钮不可用: {e}")
 
                 await asyncio.sleep(1)
             except Exception as e:
                 message = str(e) or repr(e)
-                if "短信验证码" in message or "验证码" in message:
+                if any(marker in message for marker in (
+                    "SMS_VERIFICATION_FAILED",
+                    "MANUAL_VERIFICATION_FAILED",
+                    "VERIFICATION_EVENT_DELIVERY_FAILED",
+                    "短信验证码",
+                    "安全验证",
+                    "验证码",
+                )):
                     raise
                 logger.debug(f"[DouyinUpload] 等待发布按钮: {e}")
                 await asyncio.sleep(1)

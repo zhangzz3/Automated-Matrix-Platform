@@ -518,27 +518,29 @@ ${userInput}
                                 />
                             </div>
 
-                            {/* <div className="grid gap-2">
+                            <div className="grid gap-2">
                                 <div className="flex justify-between items-center">
-                                    <Label>描述</Label>
-                                    <Button
-                                        size="sm"
-                                        variant="ghost"
-                                        className="h-6 text-xs text-purple-400 hover:text-purple-300 hover:bg-purple-500/10"
-                                        onClick={() => handleAIGenerate('desc')}
-                                        disabled={!!aiGenerating}
-                                    >
-                                        {aiGenerating === 'desc' ? <Loader2 className="w-3 h-3 animate-spin mr-1" /> : <Wand2 className="w-3 h-3 mr-1" />}
-                                        AI 润色
-                                    </Button>
+                                    <Label>文案内容</Label>
+                                    {SHOW_MATERIAL_AI_FEATURES && (
+                                        <Button
+                                            size="sm"
+                                            variant="ghost"
+                                            className="h-6 text-xs text-purple-400 hover:text-purple-300 hover:bg-purple-500/10"
+                                            onClick={() => handleAIGenerate('desc')}
+                                            disabled={!!aiGenerating}
+                                        >
+                                            {aiGenerating === 'desc' ? <Loader2 className="w-3 h-3 animate-spin mr-1" /> : <Wand2 className="w-3 h-3 mr-1" />}
+                                            AI 润色
+                                        </Button>
+                                    )}
                                 </div>
                                 <Textarea
                                     value={editForm.description}
                                     onChange={e => setEditForm(prev => ({ ...prev, description: e.target.value }))}
-                                    className="bg-white/5 border-white/10 min-h-[100px]"
-                                    placeholder="输入视频描述或脚本..."
+                                    className="bg-black border-white/10 min-h-[110px] resize-none"
+                                    placeholder="输入发布时使用的文案内容"
                                 />
-                            </div> */}
+                            </div>
 
                             <div className="grid gap-2">
                                 <div className="flex justify-between items-center">

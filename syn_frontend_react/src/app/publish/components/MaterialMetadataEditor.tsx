@@ -377,6 +377,20 @@ export function MaterialMetadataEditor({
                             />
                         </div>
 
+                        {/* 文案内容 */}
+                        <div className="space-y-2">
+                            <Label className="text-sm text-white/80">文案内容</Label>
+                            <Textarea
+                                value={localMetadata.description || ""}
+                                onChange={(e) => {
+                                    setDirty(true)
+                                    setLocalMetadata({ ...localMetadata, description: e.target.value })
+                                }}
+                                placeholder="输入发布时使用的文案内容"
+                                className="min-h-[110px] resize-none bg-black border-black text-white"
+                            />
+                        </div>
+
                         {/* 标签 */}
                         <div className="space-y-2">
                             <Label className="text-sm text-white/80">标签</Label>

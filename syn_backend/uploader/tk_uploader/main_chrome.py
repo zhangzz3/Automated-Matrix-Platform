@@ -1416,13 +1416,39 @@ class TiktokVideo(object):
         for index, tag in enumerate(self.tags, start=1):
             tiktok_logger.info("Setting the %s tag" % index)
             await page.keyboard.press("End")
-            await page.wait_for_timeout(1000)  # 等待1秒
-            await page.keyboard.insert_text("#" + tag + " ")
-            await page.keyboard.press("Space")
-            await page.wait_for_timeout(1000)  # 等待1秒
-
-            await page.keyboard.press("Backspace")
+            await page.keyboard.press("Enter")
+            await page.keyboard.insert_text("#" + str(tag).strip().lstrip("#"))
+            if not await self._click_first_topic_suggestion(page):
+                screenshot = await self.save_debug_screenshot(page, "topic_suggestion_missing")
+                raise RuntimeError(
+                    f"TikTok tag #{tag} has no selectable topic suggestion; screenshot={screenshot}"
+                )
             await page.keyboard.press("End")
+            await page.keyboard.press("Space")
+
+    async def _click_first_topic_suggestion(self, page, timeout_ms: int = 3000) -> bool:
+        selectors = (
+            "[role='listbox'] [role='option']",
+            "[data-e2e*='hashtag']",
+            "[data-e2e*='mention'] [role='option']",
+            "[class*='mention'] [class*='item']",
+            "[class*='suggest'] [class*='item']",
+        )
+        deadline = asyncio.get_running_loop().time() + timeout_ms / 1000
+        while asyncio.get_running_loop().time() < deadline:
+            for selector in selectors:
+                try:
+                    items = page.locator(selector)
+                    for index in range(min(await items.count(), 5)):
+                        item = items.nth(index)
+                        if await item.is_visible(timeout=200):
+                            await item.click(timeout=1500)
+                            await page.wait_for_timeout(250)
+                            return True
+                except Exception:
+                    continue
+            await page.wait_for_timeout(150)
+        return False
 
     async def upload_thumbnails(self, page):
         await self.locator_base.locator(".cover-container").click()

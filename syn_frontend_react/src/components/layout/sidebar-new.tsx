@@ -217,7 +217,7 @@ export function SidebarNew({
               title="系统设置"
               aria-label="系统设置"
               onClick={openDesktopSettings}
-              className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-white/10 bg-[#0c0c0eef] text-white/70 shadow-[0_12px_26px_rgba(0,0,0,0.32)] transition hover:-translate-y-0.5 hover:border-cyan-300/30 hover:text-cyan-200"
+              className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-border bg-card text-muted-foreground shadow-sm transition hover:-translate-y-0.5 hover:border-foreground/25 hover:bg-accent hover:text-foreground dark:shadow-[0_12px_26px_rgba(0,0,0,0.32)]"
             >
               <SlidersHorizontal className="h-[17px] w-[17px]" />
             </button>

@@ -37,7 +37,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
     })
   },
   shell: {
-    openSettings: () => ipcRenderer.sendToHost('OPEN_SETTINGS_PANEL')
+    openSettings: () => ipcRenderer.sendToHost('OPEN_SETTINGS_PANEL'),
+    setTheme: (theme) => ipcRenderer.sendToHost('SHELL_THEME_CHANGED', { theme })
   },
   settings: {
     get: () => invoke('settings:get'),

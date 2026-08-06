@@ -115,6 +115,7 @@ class XiaohongshuUpload(BasePlatform):
                 account_file=account_file,
                 thumbnail_path=thumbnail_path,
                 proxy=kwargs.get("proxy"),
+                description=description or "",
             )
         await uploader.main()
 

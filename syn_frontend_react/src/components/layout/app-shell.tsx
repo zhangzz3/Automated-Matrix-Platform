@@ -13,13 +13,13 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
   return (
     <AuthGate>
-      <div className="relative flex h-screen w-screen overflow-hidden bg-black text-foreground selection:bg-white/20 selection:text-white md:min-h-screen md:w-full">
+      <div className="app-theme-root relative flex h-screen w-screen overflow-hidden bg-background text-foreground selection:bg-foreground/20 selection:text-foreground md:min-h-screen md:w-full">
       {/* Animated Background */}
       <div className="fixed inset-0 z-0">
         {/* Grid Pattern */}
-        <div className="absolute inset-0 bg-[linear-gradient(to_right,#80808012_1px,transparent_1px),linear-gradient(to_bottom,#80808012_1px,transparent_1px)] bg-[size:24px_24px]" />
+        <div className="absolute inset-0 bg-[linear-gradient(to_right,hsl(var(--foreground)/0.07)_1px,transparent_1px),linear-gradient(to_bottom,hsl(var(--foreground)/0.07)_1px,transparent_1px)] bg-[size:24px_24px]" />
         {/* Radial Gradient (White/Silver) */}
-        <div className="absolute inset-0 bg-[radial-gradient(circle_800px_at_50%_-30%,#ffffff10,transparent)]" />
+        <div className="absolute inset-0 bg-[radial-gradient(circle_800px_at_50%_-30%,hsl(var(--foreground)/0.07),transparent)]" />
       </div>
 
       {/* Desktop sidebar */}

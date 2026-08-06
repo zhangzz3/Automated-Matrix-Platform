@@ -568,8 +568,11 @@ class TabManager {
             } else if (e.channel === 'AUTH_STATE_CHANGED' && pinned) {
                 const payload = e.args?.[0] || {};
                 setSettingsVisibility(payload.authenticated === true);
+            } else if (e.channel === 'SHELL_THEME_CHANGED' && pinned) {
+                const payload = e.args?.[0] || {};
+                applyShellTheme(payload.theme);
             } else if (e.channel === 'OPEN_SETTINGS_PANEL' && pinned) {
-                toggleSettingsPanel();
+                void toggleSettingsPanel();
             }
         });
 
@@ -590,6 +593,7 @@ class TabManager {
             this.clearInternalRetry(id);
             if (pinned) {
                 refreshSettingsVisibility();
+                void syncShellThemeFromHome();
             }
         });
         webview.addEventListener('did-navigate', updateInfo);
@@ -719,7 +723,36 @@ async function hydrateSystemApiBase() {
 
 void hydrateSystemApiBase();
 
-function toggleSettingsPanel() {
+function applyShellTheme(theme) {
+    const normalizedTheme = theme === 'light' ? 'light' : 'dark';
+    document.documentElement.dataset.theme = normalizedTheme;
+    const nativeThemeUpdate = window.electronAPI?.shell?.setTheme?.(normalizedTheme);
+    nativeThemeUpdate?.catch((error) => {
+        console.warn('[Shell] Failed to update native theme:', error);
+    });
+    return normalizedTheme;
+}
+
+async function syncShellThemeFromHome() {
+    const webview = getHomeWebview();
+    if (!webview?.executeJavaScript) return applyShellTheme('dark');
+
+    try {
+        const theme = await webview.executeJavaScript(`
+            (() => {
+                const storedTheme = window.localStorage.getItem('synapse-theme');
+                if (storedTheme === 'light' || storedTheme === 'dark') return storedTheme;
+                return document.documentElement.classList.contains('light') ? 'light' : 'dark';
+            })();
+        `, true);
+        return applyShellTheme(theme);
+    } catch (error) {
+        console.warn('[Shell] Failed to read theme from home webview:', error);
+        return applyShellTheme('dark');
+    }
+}
+
+async function toggleSettingsPanel() {
     const panel = document.getElementById('settings-panel');
     const overlay = document.getElementById('settings-overlay');
     if (!panel || !overlay) return;
@@ -727,6 +760,7 @@ function toggleSettingsPanel() {
     if (panel.classList.contains('open')) {
         closeSettingsPanel();
     } else {
+        await syncShellThemeFromHome();
         document.body.classList.add('settings-open');
         panel.classList.add('open');
         overlay.classList.add('open');
@@ -1224,6 +1258,7 @@ function bootstrapShell() {
         setupShellConfirmDialog();
     const manager = new TabManager();
     window.__tabManagerInstance = manager;
+    void syncShellThemeFromHome();
     return manager;
 }
 

@@ -303,33 +303,68 @@ async def _debug_dump(page, prefix: str) -> None:
         pass
 
 
-async def _fill_title_and_topics(page, title: str, topics: list) -> bool:
-    """
-    快手填充逻辑：只有一个描述输入框
-    - 第一行：标题
-    - 换行后：#标签1 #标签2 #标签3
+async def _click_first_topic_suggestion(page, timeout_ms: int = 3000) -> bool:
+    selectors = (
+        ".ant-select-item-option",
+        "[role='listbox'] [role='option']",
+        "[class*='topic-item']",
+        "[class*='topicItem']",
+        "[class*='suggest'] [role='option']",
+        "[class*='suggest-item']",
+    )
+    deadline = asyncio.get_running_loop().time() + timeout_ms / 1000
+    while asyncio.get_running_loop().time() < deadline:
+        for selector in selectors:
+            try:
+                items = page.locator(selector)
+                for index in range(min(await items.count(), 5)):
+                    item = items.nth(index)
+                    if await item.is_visible(timeout=200):
+                        await item.click(timeout=1500)
+                        await page.wait_for_timeout(250)
+                        return True
+            except Exception:
+                continue
+        await page.wait_for_timeout(150)
+    return False
 
-    Returns:
-        bool: True 表示填充成功，False 表示失败
-    """
+
+async def _confirm_topic(page, topic: str, timeout_ms: int = 1200) -> str:
+    """Apply a typed topic using the platform's Enter-to-confirm behavior."""
+    await page.wait_for_timeout(350)
+    if await _click_first_topic_suggestion(page, timeout_ms=timeout_ms):
+        return "suggestion"
+    await page.keyboard.press("Enter")
+    await page.wait_for_timeout(350)
+    kuaishou_logger.info(f"[快手] 话题 #{topic} 未检测到可点联想，已按 Enter 确认")
+    return "enter"
+
+
+async def _fill_title_and_topics(page, title: str, description: str, topics: list) -> bool:
+    """快手视频只有一个作品描述编辑器，标题、文案和正式话题按行写入。"""
     title_value = (title or "").strip()
-    if not title_value:
-        kuaishou_logger.warning("标题为空，跳过填充")
+    description_value = (description or "").strip()
+
+    cleaned_topics = [str(t).strip().lstrip("#") for t in (topics or []) if str(t).strip()]
+    cleaned_topics = list(dict.fromkeys(cleaned_topics))[:3]
+
+    if title_value:
+        while description_value.startswith(title_value):
+            description_value = description_value[len(title_value):].lstrip(" \t\r\n")
+    for topic in cleaned_topics:
+        description_value = re.sub(
+            rf"(?<!\S)#{re.escape(topic)}(?=\s|$)",
+            " ",
+            description_value,
+            flags=re.IGNORECASE,
+        )
+    description_value = re.sub(r"[ \t]+", " ", description_value).strip()
+    base_content = "\n".join(part for part in (title_value, description_value) if part)
+
+    if not base_content and not cleaned_topics:
+        kuaishou_logger.warning("[快手] 标题、文案和标签均为空，跳过填充")
         return False
 
-    # 清理标签（去重、去#、限制3个）
-    cleaned_topics = [str(t).strip().lstrip("#") for t in (topics or []) if str(t).strip()]
-    cleaned_topics = list(dict.fromkeys(cleaned_topics))[:3]  # 去重 + 限制3个
-
-    # 组合内容：标题 + 换行 + 标签
-    combined_content = title_value
-    if cleaned_topics:
-        tags_line = " ".join([f"#{tag}" for tag in cleaned_topics])
-        combined_content = f"{title_value}\n{tags_line}"
-
-    kuaishou_logger.info(f"[快手] 准备填充内容:\n{combined_content}")
-
-    # 快手描述框选择器（优先级从高到低）
     candidates = [
         page.locator("textarea[placeholder*='作品']"),
         page.locator("textarea[placeholder*='描述']"),
@@ -351,45 +386,25 @@ async def _fill_title_and_topics(page, title: str, topics: list) -> bool:
 
             kuaishou_logger.debug(f"[快手] 尝试候选项 {idx+1}/{len(candidates)}")
             await el.click(timeout=3000)
+            await page.keyboard.press("Control+KeyA")
+            await page.keyboard.press("Delete")
+            if base_content:
+                await page.keyboard.insert_text(base_content)
 
-            # 方法1: 使用 JavaScript 直接设置（快速）
-            try:
-                # 转义单引号
-                safe_content = combined_content.replace("'", "\\'").replace("\n", "\\n")
-                await el.evaluate(f"""
-                    el => {{
-                        el.value = '{safe_content}';
-                        el.textContent = '{safe_content}';
-                        el.innerText = '{safe_content}';
-                        el.dispatchEvent(new Event('input', {{ bubbles: true }}));
-                        el.dispatchEvent(new Event('change', {{ bubbles: true }}));
-                    }}
-                """)
-                kuaishou_logger.success(f"✅ [快手] 内容填充成功（JavaScript 方式）")
-                await asyncio.sleep(0.5)
-                return True
-            except Exception as e:
-                kuaishou_logger.debug(f"[快手] JavaScript 填充失败: {e}")
+            for topic_index, topic in enumerate(cleaned_topics, start=1):
+                if base_content or topic_index > 1:
+                    await page.keyboard.press("End")
+                    await page.keyboard.press("Enter")
+                await page.keyboard.insert_text(f"#{topic}")
+                confirm_method = await _confirm_topic(page, topic)
+                await page.keyboard.press("End")
+                await page.keyboard.press("Space")
+                kuaishou_logger.info(f"[快手] 已确认话题 #{topic}: {confirm_method}")
 
-            # 方法2: fill() 方法
-            try:
-                await el.fill(combined_content)
-                kuaishou_logger.success(f"✅ [快手] 内容填充成功（fill 方式）")
-                await asyncio.sleep(0.5)
-                return True
-            except Exception as e:
-                kuaishou_logger.debug(f"[快手] fill() 失败: {e}")
-
-            # 方法3: keyboard.type（慢但可靠）
-            try:
-                await page.keyboard.press("Control+KeyA")
-                await page.keyboard.press("Delete")
-                await page.keyboard.type(combined_content)
-                kuaishou_logger.success(f"✅ [快手] 内容填充成功（keyboard 方式）")
-                await asyncio.sleep(0.5)
-                return True
-            except Exception as e:
-                kuaishou_logger.debug(f"[快手] keyboard.type() 失败: {e}")
+            kuaishou_logger.success(
+                f"✅ [快手] 标题、文案和 {len(cleaned_topics)} 个正式话题填充成功"
+            )
+            return True
 
         except Exception as e:
             kuaishou_logger.debug(f"[快手] 候选项 {idx+1} 失败: {e}")
@@ -423,11 +438,8 @@ async def _fill_image_description(page, title: str, description: str, topics: li
         )
     description_value = re.sub(r"\s+", " ", description_value).strip()
 
-    parts = [part for part in (title_value, description_value) if part]
-    if cleaned_topics:
-        parts.append(" ".join(f"#{topic}" for topic in cleaned_topics))
-    content = "\n".join(parts).strip()
-    if not content:
+    base_content = "\n".join(part for part in (title_value, description_value) if part)
+    if not base_content and not cleaned_topics:
         kuaishou_logger.warning("[快手图文] 标题、描述和话题均为空，跳过填充")
         return False
 
@@ -443,28 +455,30 @@ async def _fill_image_description(page, title: str, description: str, topics: li
                 continue
             editor = editor.first
 
-            # 快手的 contenteditable 编辑器可能把 fill() 触发的 input 事件
-            # 当作追加操作。先清空，再写入，并校验最终文本，避免标题/话题重复。
+            # 快手的 contenteditable 编辑器需要逐个确认话题，单次粘贴不会稳定转成话题。
             await editor.click()
             await editor.press("Control+A")
             await editor.press("Backspace")
-            await editor.fill(content)
+            if base_content:
+                await page.keyboard.insert_text(base_content)
+            for topic_index, topic in enumerate(cleaned_topics, start=1):
+                if base_content or topic_index > 1:
+                    await page.keyboard.press("End")
+                    await page.keyboard.press("Enter")
+                await page.keyboard.insert_text(f"#{topic}")
+                confirm_method = await _confirm_topic(page, topic)
+                await page.keyboard.press("End")
+                await page.keyboard.press("Space")
+                kuaishou_logger.info(f"[快手图文] 已确认话题 #{topic}: {confirm_method}")
             actual = (await editor.inner_text()).strip()
-            if actual != content:
-                kuaishou_logger.warning(
-                    f"[快手图文] 编辑器内容校验不一致，执行一次键盘重写: "
-                    f"expected={content!r}, actual={actual!r}"
-                )
-                await editor.press("Control+A")
-                await editor.press("Backspace")
-                await editor.type(content)
-                actual = (await editor.inner_text()).strip()
-
-            if actual == content:
+            title_ok = not title_value or title_value in actual
+            desc_ok = not description_value or description_value[:20] in actual
+            topics_ok = all(topic in actual for topic in cleaned_topics)
+            if title_ok and desc_ok and topics_ok:
                 kuaishou_logger.success(f"[快手图文] 作品描述填充成功: {selector}")
                 return True
             kuaishou_logger.warning(
-                f"[快手图文] 作品描述校验失败: expected={content!r}, actual={actual!r}"
+                f"[快手图文] 作品描述校验失败: actual={actual!r}"
             )
         except Exception as exc:
             kuaishou_logger.debug(f"[快手图文] 描述选择器失败 {selector}: {exc}")
@@ -737,7 +751,9 @@ class KSVideo(object):
                     page, self.title, self.description, self.tags
                 )
             else:
-                fill_success = await _fill_title_and_topics(page, self.title, self.tags)
+                fill_success = await _fill_title_and_topics(
+                    page, self.title, self.description, self.tags
+                )
             if not fill_success:
                 kuaishou_logger.error(
                     "❌ 图文描述填充失败，终止发布" if is_image else "❌ 标题/话题填充失败，终止发布"

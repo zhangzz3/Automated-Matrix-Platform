@@ -74,6 +74,10 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // 窗口管理
   window: {
     openSettings: () => invoke('window:openSettings')
+  },
+
+  shell: {
+    setTheme: (theme) => invoke('shell:set-theme', theme)
   }
 });
 

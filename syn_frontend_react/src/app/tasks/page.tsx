@@ -1,9 +1,10 @@
 "use client"
 
 import { useEffect, useMemo, useState } from "react"
+import Image from "next/image"
 
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query"
-import { CheckCircle2, Clock3, RefreshCcw, XCircle, AlertCircle, Play, Trash2, Trash, Ban } from "lucide-react"
+import { CheckCircle2, Clock3, RefreshCcw, XCircle, AlertCircle, Play, Trash2, Trash, Ban, ImageIcon, Video } from "lucide-react"
 
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -32,6 +33,80 @@ const statusTabs = [
 type StatusFilter = (typeof statusTabs)[number]["value"]
 
 const ITEMS_PER_PAGE = 10
+
+type TaskMaterialPreviewProps = {
+  materialId?: string
+  materialType?: "video" | "image"
+  previewPath?: string
+  materialName: string
+}
+
+const toMaterialUrl = (path: string) => {
+  const raw = path.trim()
+  if (!raw) return ""
+  if (/^https?:\/\//i.test(raw)) return raw
+  if (raw.startsWith("/getFile")) return `${backendBaseUrl}${raw}`
+  return `${backendBaseUrl}/getFile?filename=${encodeURIComponent(raw)}`
+}
+
+function TaskMaterialPreview({ materialId, materialType = "video", previewPath, materialName }: TaskMaterialPreviewProps) {
+  const directSrc = previewPath ? toMaterialUrl(previewPath) : ""
+  const [firstFrame, setFirstFrame] = useState<{ materialId: string; src: string } | null>(null)
+  const [failedSrc, setFailedSrc] = useState("")
+  const generatedSrc = firstFrame?.materialId === materialId ? firstFrame.src : ""
+  const candidateSrc = directSrc || generatedSrc
+  const src = candidateSrc === failedSrc ? "" : candidateSrc
+
+  useEffect(() => {
+    let cancelled = false
+
+    if (previewPath || materialType !== "video" || !materialId || !/^\d+$/.test(materialId)) {
+      return () => { cancelled = true }
+    }
+
+    const loadFirstFrame = async () => {
+      try {
+        const response = await fetch(`${backendBaseUrl}/api/v1/files/${encodeURIComponent(materialId)}/first-frame`)
+        if (!response.ok) return
+        const payload = await response.json().catch(() => ({}))
+        const path = payload?.data?.url || payload?.data?.first_frame_path
+        if (!cancelled && path) {
+          setFirstFrame({ materialId, src: toMaterialUrl(String(path)) })
+        }
+      } catch {
+        // Keep the stable fallback icon when a deleted/legacy material has no preview.
+      }
+    }
+
+    loadFirstFrame()
+    return () => { cancelled = true }
+  }, [materialId, materialType, previewPath])
+
+  const PreviewIcon = materialType === "image" ? ImageIcon : Video
+
+  return (
+    <div className="flex min-w-0 items-center gap-3">
+      <div className="relative h-14 w-11 shrink-0 overflow-hidden rounded border border-white/10 bg-white/5">
+        {src ? (
+          <Image
+            src={src}
+            alt={`${materialName} 预览`}
+            fill
+            sizes="44px"
+            unoptimized
+            className="object-cover"
+            onError={() => setFailedSrc(src)}
+          />
+        ) : (
+          <div className="flex h-full w-full items-center justify-center text-white/30">
+            <PreviewIcon className="h-4 w-4" />
+          </div>
+        )}
+      </div>
+      <span className="max-w-[220px] truncate" title={materialName}>{materialName}</span>
+    </div>
+  )
+}
 
 export default function TasksPage() {
   const { toast } = useToast()
@@ -705,7 +780,14 @@ export default function TasksPage() {
                             <Badge className="border-white/10 bg-white/10">{task.platform}</Badge>
                           </TableCell>
                           <TableCell>{task.account}</TableCell>
-                          <TableCell>{task.material}</TableCell>
+                          <TableCell>
+                            <TaskMaterialPreview
+                              materialId={task.materialId}
+                              materialType={task.materialType}
+                              previewPath={task.previewPath}
+                              materialName={task.material}
+                            />
+                          </TableCell>
                           <TableCell>
                             {task.scheduledAt ? (
                               <span className="text-xs text-white/70">定时 · {task.scheduledAt}</span>

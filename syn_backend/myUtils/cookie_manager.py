@@ -9,6 +9,8 @@ import sys
 import os
 from loguru import logger
 
+from myUtils.cookie_persistence import atomic_write_json, restore_json_backup
+
 # 添加父目录到 Python 路径
 sys_path = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if sys_path not in sys.path:
@@ -177,7 +179,9 @@ class CookieManager:
 
         cookie_path = self._resolve_cookie_path(str(cookie_file))
         if not cookie_path.exists():
-            return account
+            if not restore_json_backup(cookie_path):
+                return account
+            logger.warning(f"[CookieManager] Cookie 文件缺失，已从本地备份恢复: {cookie_path}")
 
         account["cookie_file"] = cookie_path.name
         if account.get("filePath") is not None:
@@ -363,14 +367,10 @@ class CookieManager:
         data = payload
         if isinstance(payload, str):
             try:
-                json.loads(payload)
+                data = json.loads(payload)
             except json.JSONDecodeError:
                 data = {"raw": payload}
-        with target.open("w", encoding="utf-8") as fp:
-            if isinstance(data, str):
-                fp.write(data)
-            else:
-                json.dump(data, fp, ensure_ascii=False, indent=2)
+        atomic_write_json(target, data)
 
     def _read_cookie_file(self, cookie_file: str) -> Dict[str, Any]:
         target = self._resolve_cookie_path(cookie_file)

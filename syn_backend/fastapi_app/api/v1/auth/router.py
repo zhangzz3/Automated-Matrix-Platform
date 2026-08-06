@@ -6,6 +6,8 @@ import asyncio
 import uuid
 import json
 from pathlib import Path
+
+from myUtils.cookie_persistence import atomic_write_json
 from typing import Dict, Optional, Tuple
 from fastapi import APIRouter, HTTPException, Query, Body
 from fastapi_app.core.config import settings
@@ -656,17 +658,8 @@ async def _save_xiaohongshu_login(session: dict, login_data: dict):
         else:
             final_file = account_file
 
-        with open(account_file, 'w', encoding='utf-8') as f:
-            json.dump(cookie_data, f, ensure_ascii=False, indent=2)
-
-        if final_file != account_file:
-            try:
-                if final_file.exists():
-                    final_file.unlink()
-                account_file.replace(final_file)
-            except Exception:
-                pass
-            account_file = final_file
+        atomic_write_json(final_file, cookie_data)
+        account_file = final_file
 
         logger.info(f"灏忕孩涔︾櫥褰曟垚鍔燂紝Cookie宸蹭繚瀛? {account_file}")
 

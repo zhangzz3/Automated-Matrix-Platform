@@ -9,6 +9,9 @@ export interface TaskRecord {
   platform: string
   account: string
   material: string
+  materialId?: string
+  materialType?: "video" | "image"
+  previewPath?: string
   status: TaskStatus
   createdAt: string
   scheduledAt?: string

@@ -10,6 +10,7 @@ from utils.playwright_provider import Playwright, async_playwright
 import os
 import asyncio
 import socket
+import re
 from pathlib import Path
 
 from config.conf import LOCAL_CHROME_PATH
@@ -18,6 +19,72 @@ from myUtils.browser_context import build_context_options, build_browser_args, b
 from myUtils.close_guide import try_close_guide
 from utils.files_times import get_absolute_path
 from utils.log import tencent_logger
+
+
+CHANNELS_CLICK_PUBLISH_ENTRY_JS = """() => {
+    const seen = new Set();
+    function walk(root) {
+        if (!root || seen.has(root)) return false;
+        seen.add(root);
+        for (const element of root.querySelectorAll('*')) {
+            const rect = element.getBoundingClientRect();
+            const text = (element.innerText || element.textContent || '').trim();
+            if (element.tagName === 'BUTTON' && text === '发表视频' && rect.width > 0 && rect.height > 0) {
+                element.click();
+                return true;
+            }
+            if (element.shadowRoot && walk(element.shadowRoot)) return true;
+        }
+        return false;
+    }
+    return walk(document);
+}"""
+
+CHANNELS_HAS_FILE_INPUT_JS = """() => {
+    const seen = new Set();
+    function walk(root) {
+        if (!root || seen.has(root)) return false;
+        seen.add(root);
+        for (const element of root.querySelectorAll('*')) {
+            if (element.tagName === 'INPUT' && element.type === 'file') return true;
+            if (element.shadowRoot && walk(element.shadowRoot)) return true;
+        }
+        return false;
+    }
+    return walk(document);
+}"""
+
+CHANNELS_CLICK_FILE_INPUT_JS = """() => {
+    const seen = new Set();
+    function walk(root) {
+        if (!root || seen.has(root)) return false;
+        seen.add(root);
+        for (const element of root.querySelectorAll('*')) {
+            if (element.tagName === 'INPUT' && element.type === 'file') {
+                element.click();
+                return true;
+            }
+            if (element.shadowRoot && walk(element.shadowRoot)) return true;
+        }
+        return false;
+    }
+    return walk(document);
+}"""
+
+
+async def _channels_has_file_input(page) -> bool:
+    try:
+        if await page.evaluate(CHANNELS_HAS_FILE_INPUT_JS):
+            return True
+    except Exception:
+        pass
+    for frame in page.frames:
+        try:
+            if await frame.locator("input[type='file']").count() > 0:
+                return True
+        except Exception:
+            continue
+    return False
 
 
 def build_channels_browser_args(proxy=None):
@@ -41,31 +108,34 @@ def build_channels_browser_args(proxy=None):
 
 async def ensure_channels_post_create(page):
     """Open the current video publish page even when Channels redirects to home."""
-    try:
-        if await page.locator("input[type='file']").count() > 0:
+    if await _channels_has_file_input(page):
+        return
+
+    clicked = False
+    deadline = asyncio.get_running_loop().time() + 45
+    while asyncio.get_running_loop().time() < deadline:
+        try:
+            clicked = bool(await page.evaluate(CHANNELS_CLICK_PUBLISH_ENTRY_JS))
+        except Exception:
+            clicked = False
+        if clicked:
+            tencent_logger.info("[+] 已在视频号微前端中点击发表视频")
+            break
+        await page.wait_for_timeout(500)
+
+    if not clicked:
+        await page.screenshot(path='logs/channels_publish_entry_missing.png', full_page=True)
+        raise TimeoutError("视频号首页已打开，但45秒内未找到可点击的发表视频按钮")
+
+    deadline = asyncio.get_running_loop().time() + 30
+    while asyncio.get_running_loop().time() < deadline:
+        if await _channels_has_file_input(page):
+            tencent_logger.success("[+] 视频号发布页上传控件已就绪")
             return
-        publish_entries = [
-            page.locator('button:has-text("发表视频")'),
-            page.get_by_text("发表视频"),
-        ]
-        for publish_entry in publish_entries:
-            try:
-                if await publish_entry.count() > 0:
-                    tencent_logger.info("[+] 检测到视频号首页，点击发表视频进入发布页")
-                    await publish_entry.first.click(timeout=10000)
-                    await page.wait_for_url("**/platform/post/create**", timeout=15000)
-                    await page.wait_for_timeout(1000)
-                    return
-            except Exception as e:
-                tencent_logger.debug(f"[+] 发表视频入口定位失败: {e}")
-        if "channels.weixin.qq.com/platform" in page.url and await page.locator("input[type='file']").count() == 0:
-            viewport = page.viewport_size or {"width": 1280, "height": 720}
-            tencent_logger.info("[+] 文本定位未命中，使用坐标兜底点击发表视频")
-            await page.mouse.click(max(0, viewport["width"] - 60), int(viewport["height"] * 0.70))
-            await page.wait_for_url("**/platform/post/create**", timeout=15000)
-            await page.wait_for_timeout(1000)
-    except Exception as e:
-        tencent_logger.warning(f"[+] 尝试进入视频号发布页失败，继续兜底检测: {e}")
+        await page.wait_for_timeout(500)
+
+    await page.screenshot(path='logs/channels_publish_form_timeout.png', full_page=True)
+    raise TimeoutError("点击发表视频后30秒内未加载文件上传控件")
 
 
 async def open_channels_publish_page(context, attempts: int = 5):
@@ -76,7 +146,6 @@ async def open_channels_publish_page(context, attempts: int = 5):
         page.set_default_navigation_timeout(30000)
         try:
             await page.goto("https://channels.weixin.qq.com/platform", timeout=30000, wait_until="commit")
-            await page.wait_for_timeout(8000)
             await ensure_channels_post_create(page)
             return page
         except Exception as e:
@@ -104,8 +173,8 @@ def format_str_for_short_title(origin_title: str) -> str:
         # 截断字符串
         formatted_string = formatted_string[:16]
     elif len(formatted_string) < 6:
-        # 使用空格来填充字符串
-        formatted_string += ' ' * (6 - len(formatted_string))
+        # 平台会 trim 空格，使用可见文本补足最少 6 个字。
+        formatted_string = (formatted_string + '视频分享')[:6]
 
     return formatted_string
 
@@ -209,7 +278,7 @@ async def weixin_setup(account_file, handle=False):
 
 
 class TencentVideo(object):
-    def __init__(self, title, file_path, tags, publish_date: datetime, account_file, category=None, thumbnail_path=None, proxy=None):
+    def __init__(self, title, file_path, tags, publish_date: datetime, account_file, category=None, thumbnail_path=None, proxy=None, description=""):
         self.title = title  # 视频标题
         self.file_path = file_path
         self.tags = tags
@@ -219,6 +288,7 @@ class TencentVideo(object):
         self.thumbnail_path = thumbnail_path
         self.local_executable_path = LOCAL_CHROME_PATH
         self.proxy = proxy
+        self.description = description or ""
 
     async def set_schedule_time_tencent(self, page, publish_date):
         label_element = page.locator("label").filter(has_text="定时").nth(1)
@@ -422,10 +492,26 @@ class TencentVideo(object):
             return None, None, None, 0
 
         file_input, scope_name, matched_selector, count = await _find_file_input()
+        file_selected = False
         if file_input:
             tencent_logger.info(f'[+]找到文件上传元素({scope_name}): {matched_selector} (共{count}个)')
 
         if not file_input:
+            try:
+                if await page.evaluate(CHANNELS_HAS_FILE_INPUT_JS):
+                    tencent_logger.info('[+]检测到视频号微前端隔离层文件输入，使用文件选择事件上传')
+                    async with page.expect_file_chooser(timeout=10000) as chooser_info:
+                        clicked = await page.evaluate(CHANNELS_CLICK_FILE_INPUT_JS)
+                        if not clicked:
+                            raise RuntimeError("视频号文件输入已出现但无法触发选择")
+                    chooser = await chooser_info.value
+                    await chooser.set_files(self.file_path)
+                    file_selected = True
+                    tencent_logger.success('[+]已通过文件选择事件选择视频')
+            except Exception as e:
+                tencent_logger.warning(f'[+]微前端文件选择失败，继续普通选择器兜底: {e}')
+
+        if not file_input and not file_selected:
             tencent_logger.warning('[+]未找到隐藏的文件上传input，尝试点击上传按钮触发')
 
             # 尝试点击上传按钮/区域来触发文件选择器
@@ -488,7 +574,8 @@ class TencentVideo(object):
 
                 raise Exception("未找到文件上传元素，请检查视频号页面是否改版")
 
-        await file_input.set_input_files(self.file_path)
+        if not file_selected:
+            await file_input.set_input_files(self.file_path)
         tencent_logger.success('[+]文件已选择，等待上传确认...')
 
         # 2025 Fix: 文件选择后，需要点击"确认上传"或类似按钮来真正触发上传
@@ -566,7 +653,8 @@ class TencentVideo(object):
             await short_title_element.fill(short_title)
 
     async def click_publish(self, page):
-        while True:
+        deadline = asyncio.get_running_loop().time() + 90
+        while asyncio.get_running_loop().time() < deadline:
             try:
                 # 2025修正：优先使用 primary class 按钮
                 publish_button = page.locator('button.weui-desktop-btn_primary:has-text("发表")')
@@ -585,7 +673,7 @@ class TencentVideo(object):
                 try:
                     await page.wait_for_url("**/platform/post/list", timeout=3000)
                     tencent_logger.success("  [-]视频发布成功")
-                    break
+                    return
                 except:
                     pass
                 
@@ -593,19 +681,34 @@ class TencentVideo(object):
                 current_url = page.url
                 if "platform/post/list" in current_url:
                     tencent_logger.success("  [-]视频发布成功")
-                    break
+                    return
                 else:
+                    for selector in (
+                        '.weui-desktop-form__tips_error:visible',
+                        '.weui-desktop-form__error:visible',
+                        'text=短标题至少6个字',
+                        'text=标题至少6个字',
+                    ):
+                        error_locator = page.locator(selector).first
+                        if await error_locator.count() > 0 and await error_locator.is_visible():
+                            error_text = (await error_locator.inner_text()).strip()
+                            raise RuntimeError(f"视频号发布表单校验失败: {error_text}")
                     tencent_logger.info("  [-] 视频目前 URL: " + current_url)
                     await asyncio.sleep(0.5)
             except Exception as e:
                 current_url = page.url
+                if "视频号发布表单校验失败" in str(e):
+                    raise
                 if "https://channels.weixin.qq.com/platform/post/list" in current_url:
                     tencent_logger.success("  [-]视频发布成功")
-                    break
+                    return
                 else:
                     tencent_logger.exception(f"  [-] Exception: {e}")
                     tencent_logger.info("  [-] 视频正在发布中...")
                     await asyncio.sleep(0.5)
+
+        await page.screenshot(path='logs/channels_publish_timeout.png', full_page=True)
+        raise TimeoutError("视频号点击发表后90秒内未检测到发布成功")
 
     async def detect_upload_status(self, page):
         """检测视频上传状态（优化版：缩短轮询间隔，增加进度反馈）"""
@@ -669,15 +772,78 @@ class TencentVideo(object):
                 tencent_logger.debug(f"  [-] 状态检查异常: {e}")
                 await asyncio.sleep(0.5)
 
-    async def add_title_tags(self, page):
-        # 2025: selector updated to .input-editor
-        await page.locator(".input-editor").click()
-        await page.keyboard.type(self.title)
+    async def _click_first_topic_suggestion(self, page, timeout_ms: int = 3000) -> bool:
+        selectors = (
+            "[role='listbox'] [role='option']",
+            ".weui-desktop-dropdown__list-ele",
+            "[class*='topic'] [class*='item']",
+            "[class*='suggest'] [class*='item']",
+        )
+        deadline = asyncio.get_running_loop().time() + timeout_ms / 1000
+        while asyncio.get_running_loop().time() < deadline:
+            for selector in selectors:
+                try:
+                    items = page.locator(selector)
+                    for index in range(min(await items.count(), 5)):
+                        item = items.nth(index)
+                        if await item.is_visible(timeout=200):
+                            await item.click(timeout=1500)
+                            await page.wait_for_timeout(250)
+                            return True
+                except Exception:
+                    continue
+            await page.wait_for_timeout(150)
+        return False
+
+    async def _confirm_topic(self, page, tag: str, timeout_ms: int = 1200) -> str:
+        await page.wait_for_timeout(350)
+        if await self._click_first_topic_suggestion(page, timeout_ms=timeout_ms):
+            return "suggestion"
         await page.keyboard.press("Enter")
-        for index, tag in enumerate(self.tags, start=1):
-            await page.keyboard.type("#" + tag)
+        await page.wait_for_timeout(350)
+        tencent_logger.info(f"视频号标签 #{tag} 未检测到可点联想，已按 Enter 确认")
+        return "enter"
+
+    async def add_title_tags(self, page):
+        editor = page.locator(".input-editor").first
+        await editor.click()
+        await page.keyboard.press("Control+A")
+        await page.keyboard.press("Delete")
+
+        title_value = str(self.title or "").strip()
+        description_value = str(self.description or "").strip()
+        cleaned_tags = list(dict.fromkeys(
+            str(tag).strip().lstrip("#")
+            for tag in (self.tags or [])
+            if str(tag).strip()
+        ))
+        if title_value:
+            while description_value.startswith(title_value):
+                description_value = description_value[len(title_value):].lstrip(" \t\r\n")
+        for tag in cleaned_tags:
+            description_value = re.sub(
+                rf"(?<!\S)#{re.escape(tag)}(?=\s|$)",
+                " ",
+                description_value,
+                flags=re.IGNORECASE,
+            )
+        description_value = re.sub(r"[ \t]+", " ", description_value).strip()
+
+        base_content = "\n".join(part for part in (title_value, description_value) if part)
+        if base_content:
+            await page.keyboard.insert_text(base_content)
+
+        for index, tag in enumerate(cleaned_tags, start=1):
+            if base_content or index > 1:
+                await page.keyboard.press("End")
+                await page.keyboard.press("Enter")
+            await page.keyboard.insert_text("#" + tag)
+            confirm_method = await self._confirm_topic(page, tag)
+            await page.keyboard.press("End")
             await page.keyboard.press("Space")
-        tencent_logger.info(f"成功添加hashtag: {len(self.tags)}")
+            tencent_logger.info(f"视频号已确认标签 #{tag}: {confirm_method}")
+
+        tencent_logger.info(f"成功填写文案并应用话题: {len(cleaned_tags)}")
 
     async def add_collection(self, page):
         collection_elements = page.get_by_text("添加到合集").locator("xpath=following-sibling::div").locator(

@@ -60,6 +60,14 @@ class PublishService:
         self.preset_manager = PresetManager()
         self.executor = ThreadPoolExecutor(max_workers=3)
 
+    @staticmethod
+    def _resolve_description(item_description: Any, global_description: Any, stored_description: Any) -> str:
+        """Return the first non-empty description, preserving item-level priority."""
+        for value in (item_description, global_description, stored_description):
+            if value is not None and str(value).strip():
+                return str(value)
+        return ""
+
     def _parse_datetime_value(self, value: Any) -> Optional[datetime]:
         if not value:
             return None
@@ -675,7 +683,7 @@ class PublishService:
                     if hasattr(item_config, 'title'):
                         # Pydantic 模型
                         final_title = item_config.title if item_config.title else (title or stored_title or Path(file_record['file_path']).stem)
-                        final_desc = item_config.description if item_config.description is not None else (description or stored_desc or "")
+                        final_desc = self._resolve_description(item_config.description, description, stored_desc)
                         final_topics = item_config.topics if item_config.topics is not None else (topics or stored_tags or [])
                         final_cover = item_config.cover_path if item_config.cover_path else (cover_path or stored_cover or "")
                         platform_titles = getattr(item_config, "platform_titles", None)
@@ -684,7 +692,7 @@ class PublishService:
                     else:
                         # 字典格式
                         final_title = item_config.get('title') if item_config.get('title') else (title or stored_title or Path(file_record['file_path']).stem)
-                        final_desc = item_config.get('description') if item_config.get('description') is not None else (description or stored_desc or "")
+                        final_desc = self._resolve_description(item_config.get('description'), description, stored_desc)
                         final_topics = item_config.get('topics') if item_config.get('topics') is not None else (topics or stored_tags or [])
                         final_cover = item_config.get('cover_path') if item_config.get('cover_path') else (cover_path or stored_cover or "")
                         platform_titles = item_config.get("platform_titles")

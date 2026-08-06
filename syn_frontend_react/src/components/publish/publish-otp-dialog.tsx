@@ -1,7 +1,7 @@
 "use client"
 
 import { useEffect, useState } from "react"
-import { Loader2 } from "lucide-react"
+import { Loader2, ShieldAlert } from "lucide-react"
 
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
@@ -16,6 +16,7 @@ type OtpEvent = {
   message?: string
   code_length?: number
   task_title?: string
+  verification_type?: "otp" | "manual"
 }
 
 export function PublishOtpDialog() {
@@ -24,13 +25,14 @@ export function PublishOtpDialog() {
   const [code, setCode] = useState("")
   const [submitting, setSubmitting] = useState(false)
   const expectedLength = event?.code_length || 6
+  const isManualVerification = event?.verification_type === "manual"
 
   useEffect(() => {
     let alive = true
     let polling = false
 
     const poll = async () => {
-      if (open || submitting || polling) return
+      if (submitting || polling) return
       polling = true
       try {
         const res = await fetch("/api/v1/verification/otp-events", { cache: "no-store" })
@@ -39,6 +41,9 @@ export function PublishOtpDialog() {
         if (alive && rows.length) {
           setEvent(rows[0])
           setOpen(true)
+        } else if (alive) {
+          setOpen(false)
+          setEvent(null)
           setCode("")
         }
       } catch (error) {
@@ -51,12 +56,12 @@ export function PublishOtpDialog() {
     poll()
     const timer = setInterval(async () => {
       await poll()
-    }, 5000)
+    }, 2000)
     return () => {
       alive = false
       clearInterval(timer)
     }
-  }, [open, submitting])
+  }, [submitting])
 
   const handleSubmit = async () => {
     if (!event?.id || code.length !== expectedLength) return
@@ -85,7 +90,7 @@ export function PublishOtpDialog() {
     <Dialog open={open} onOpenChange={setOpen}>
       <DialogContent className=" border-white/10 max-w-md">
         <DialogHeader>
-          <DialogTitle>短信验证</DialogTitle>
+          <DialogTitle>{isManualVerification ? "安全验证" : "短信验证"}</DialogTitle>
           <p className="text-sm text-white/60">
             {event?.message || "发布需要短信验证，请输入 6 位验证码"}
           </p>
@@ -98,35 +103,48 @@ export function PublishOtpDialog() {
             <p className="truncate text-xs text-white/50">任务：{event.task_title}</p>
           ) : null}
         </DialogHeader>
-        <div className="flex flex-col items-center gap-4 py-4">
-          <InputOTP maxLength={expectedLength} value={code} onChange={setCode}>
-            <InputOTPGroup>
-              <InputOTPSlot index={0} className="h-12 w-10 rounded-xl border-white/10 bg-neutral-900 text-white" />
-              <InputOTPSlot index={1} className="h-12 w-10 rounded-xl border-white/10 bg-neutral-900 text-white" />
-              <InputOTPSlot index={2} className="h-12 w-10 rounded-xl border-white/10 bg-neutral-900 text-white" />
-            </InputOTPGroup>
-            <InputOTPSeparator />
-            <InputOTPGroup>
-              <InputOTPSlot index={3} className="h-12 w-10 rounded-xl border-white/10 bg-neutral-900 text-white" />
-              <InputOTPSlot index={4} className="h-12 w-10 rounded-xl border-white/10 bg-neutral-900 text-white" />
-              <InputOTPSlot index={5} className="h-12 w-10 rounded-xl border-white/10 bg-neutral-900 text-white" />
-            </InputOTPGroup>
-          </InputOTP>
-        </div>
+        {isManualVerification ? (
+          <div className="flex items-start gap-3 rounded border border-amber-400/20 bg-amber-400/10 p-4 text-sm text-amber-100">
+            <ShieldAlert className="mt-0.5 h-5 w-5 shrink-0" />
+            <p>请在抖音发布浏览器中完成滑块、图形或设备安全验证。验证消失后任务会自动继续。</p>
+          </div>
+        ) : (
+          <div className="flex flex-col items-center gap-4 py-4">
+            <InputOTP maxLength={expectedLength} value={code} onChange={setCode}>
+              <InputOTPGroup>
+                <InputOTPSlot index={0} className="h-12 w-10 rounded-xl border-white/10 bg-neutral-900 text-white" />
+                <InputOTPSlot index={1} className="h-12 w-10 rounded-xl border-white/10 bg-neutral-900 text-white" />
+                <InputOTPSlot index={2} className="h-12 w-10 rounded-xl border-white/10 bg-neutral-900 text-white" />
+              </InputOTPGroup>
+              <InputOTPSeparator />
+              <InputOTPGroup>
+                <InputOTPSlot index={3} className="h-12 w-10 rounded-xl border-white/10 bg-neutral-900 text-white" />
+                <InputOTPSlot index={4} className="h-12 w-10 rounded-xl border-white/10 bg-neutral-900 text-white" />
+                <InputOTPSlot index={5} className="h-12 w-10 rounded-xl border-white/10 bg-neutral-900 text-white" />
+              </InputOTPGroup>
+            </InputOTP>
+          </div>
+        )}
         <DialogFooter className="gap-2">
-          <Button variant="ghost" className="rounded-xl" onClick={() => setOpen(false)}>
-            取消
-          </Button>
-          <Button className="rounded-xl" disabled={code.length !== expectedLength || submitting} onClick={handleSubmit}>
-            {submitting ? (
-              <>
-                <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-                提交中...
-              </>
-            ) : (
-              "提交验证码"
-            )}
-          </Button>
+          {isManualVerification ? (
+            <Button className="rounded" onClick={() => setOpen(false)}>我已完成</Button>
+          ) : (
+            <>
+              <Button variant="ghost" className="rounded" onClick={() => setOpen(false)}>
+                取消
+              </Button>
+              <Button className="rounded" disabled={code.length !== expectedLength || submitting} onClick={handleSubmit}>
+                {submitting ? (
+                  <>
+                    <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                    提交中...
+                  </>
+                ) : (
+                  "提交验证码"
+                )}
+              </Button>
+            </>
+          )}
         </DialogFooter>
       </DialogContent>
     </Dialog>

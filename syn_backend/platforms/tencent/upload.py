@@ -70,6 +70,7 @@ class TencentUpload(BasePlatform):
             account_file=account_file,
             category=category or TencentZoneTypes.LIFESTYLE.value,
             thumbnail_path=thumbnail_path,
+            description=description or "",
         )
 
         # 旧实现内部使用 async_playwright；这里直接 await

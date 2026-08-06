@@ -78,9 +78,15 @@ class CallbackTask(Task):
         # ✅ 同时写入 SQLite 任务历史
         self._save_to_publish_tasks(task_id, kwargs.get('task_data', {}), status="failed", error_message=error_msg)
 
-        # 检查是否需要短信验证（转入人工任务）
-        if "SMS_VERIFICATION_REQUIRED" in str(exc):
-            self._handle_sms_verification(task_id, kwargs.get('task_data', {}))
+        # 验证未完成或事件无法送达时转入人工任务，避免只显示普通发布失败。
+        verification_markers = (
+            "SMS_VERIFICATION_REQUIRED",
+            "SMS_VERIFICATION_FAILED",
+            "MANUAL_VERIFICATION_FAILED",
+            "VERIFICATION_EVENT_DELIVERY_FAILED",
+        )
+        if any(marker in str(exc) for marker in verification_markers):
+            self._handle_sms_verification(task_id, kwargs.get('task_data', {}), str(exc))
 
     def on_retry(self, exc, task_id, args, kwargs, einfo):
         """任务重试回调"""
@@ -90,8 +96,8 @@ class CallbackTask(Task):
             status="retry"
         )
 
-    def _handle_sms_verification(self, task_id: str, task_data: Dict):
-        """处理短信验证异常 - 转入人工任务库"""
+    def _handle_sms_verification(self, task_id: str, task_data: Dict, error_message: str = ""):
+        """处理发布验证异常 - 转入人工任务库"""
         try:
             from fastapi_app.services.manual_task_manager import manual_task_manager
 
@@ -102,6 +108,10 @@ class CallbackTask(Task):
             title = task_data.get('title', '')
             description = task_data.get('description', '')
 
+            reason = "需要人工安全验证" if "MANUAL_VERIFICATION" in error_message else "需要短信验证码"
+            if "VERIFICATION_EVENT_DELIVERY_FAILED" in error_message:
+                reason = "验证码弹窗通信失败"
+
             manual_task_manager.add_task(
                 task_id=task_id,
                 task_type="publish",
@@ -111,7 +121,7 @@ class CallbackTask(Task):
                 material_id=material_id,
                 title=title,
                 description=description,
-                reason="需要短信验证码",
+                reason=reason,
                 metadata=task_data
             )
             logger.info(f"[Celery] Task {task_id} saved to manual tasks")

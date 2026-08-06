@@ -6,11 +6,13 @@ import os
 import asyncio
 import socket
 import re
+import time
 
 from config.conf import LOCAL_CHROME_PATH
 from utils.base_social_media import set_init_script, HEADLESS_FLAG
 from myUtils.browser_context import build_context_options
 from myUtils.close_guide import try_close_guide
+from myUtils.cookie_persistence import save_storage_state_atomically
 from utils.log import xiaohongshu_logger
 
 XHS_TOUR_CONTAINERS = [
@@ -681,11 +683,11 @@ async def xiaohongshu_cookie_gen(account_file):
             except Exception as exc:
                 xiaohongshu_logger.warning(f"[!] 小红书登录态预热失败: {url}，原因: {exc}")
         # 保存cookie
-        await context.storage_state(path=account_file)
+        await save_storage_state_atomically(context, account_file)
 
 
 class XiaoHongShuVideo(object):
-    def __init__(self, title, file_path, tags, publish_date: datetime, account_file, thumbnail_path=None, proxy=None):
+    def __init__(self, title, file_path, tags, publish_date: datetime, account_file, thumbnail_path=None, proxy=None, description=""):
         self.title = title  # 视频标题
         self.file_path = file_path
         self.tags = tags
@@ -695,6 +697,58 @@ class XiaoHongShuVideo(object):
         self.local_executable_path = LOCAL_CHROME_PATH
         self.thumbnail_path = thumbnail_path
         self.proxy = proxy
+        self.description = description or ""
+
+    def _clean_video_description(self) -> str:
+        value = str(self.description or "").strip()
+        title_value = str(self.title or "").strip()
+        if title_value:
+            while value.startswith(title_value):
+                value = value[len(title_value):].lstrip(" \t\r\n")
+        for tag in self.tags or []:
+            tag_value = str(tag).strip().lstrip("#")
+            if tag_value:
+                value = re.sub(
+                    rf"(?<!\S)#{re.escape(tag_value)}(?=\s|$)",
+                    " ",
+                    value,
+                    flags=re.IGNORECASE,
+                )
+        return re.sub(r"[ \t]+", " ", value).strip()
+
+    async def _click_first_video_topic_suggestion(self, page: Page, timeout_ms: int = 3000) -> bool:
+        selectors = (
+            ".suggestion",
+            "[class*='suggestion']",
+            "[data-decoration-id]",
+            "[role='listbox'] [role='option']",
+            "[role='option']",
+        )
+        deadline = time.monotonic() + timeout_ms / 1000
+        while time.monotonic() < deadline:
+            for selector in selectors:
+                try:
+                    items = page.locator(selector)
+                    for index in range(min(await items.count(), 5)):
+                        item = items.nth(index)
+                        if await item.is_visible(timeout=200):
+                            await item.click(timeout=1500)
+                            await page.wait_for_timeout(250)
+                            return True
+                except Exception:
+                    continue
+            await page.wait_for_timeout(150)
+        return False
+
+    async def _confirm_topic(self, page: Page, tag: str, timeout_ms: int = 1200) -> str:
+        """Confirm a typed XHS topic; the editor accepts Enter after #topic."""
+        await page.wait_for_timeout(350)
+        if await self._click_first_video_topic_suggestion(page, timeout_ms=timeout_ms):
+            return "suggestion"
+        await page.keyboard.press("Enter")
+        await page.wait_for_timeout(350)
+        xiaohongshu_logger.info(f"  [-] 标签 #{tag} 未检测到可点联想，已按 Enter 确认")
+        return "enter"
 
     async def set_schedule_time_xiaohongshu(self, page, publish_date):
         xiaohongshu_logger.info("  [-] 正在设置定时发布时间...")
@@ -924,29 +978,27 @@ class XiaoHongShuVideo(object):
                     await content_box.click()
                     await asyncio.sleep(0.3)
 
+                    await page.keyboard.press("Control+A")
+                    await page.keyboard.press("Backspace")
+                    description_value = self._clean_video_description()
+                    if description_value:
+                        await page.keyboard.insert_text(description_value)
+                        await page.keyboard.press("End")
+                        await page.keyboard.press("Enter")
+
                     # 填写标签 - 小红书标签流程：
                     # 1. 输入 #标签 → 触发 API 获取推荐
-                    # 2. 等待下拉列表出现 (.suggestion)
-                    # 3. 按 Enter 选中 → 转换为 <a class="tiptap-topic">
+                    # 2. 点击推荐列表第一条 → 转换为正式话题
                     for index, tag in enumerate(self.tags, start=1):
                         xiaohongshu_logger.info(f'  [-] 正在添加标签 {index}/{len(self.tags)}: #{tag}')
 
-                        # 输入标签
-                        await page.type(selector, "#" + tag)
-                        await asyncio.sleep(0.3)
-
-                        # 等待下拉列表出现（小红书会请求 API 获取推荐标签）
-                        try:
-                            # 等待建议列表出现
-                            await page.wait_for_selector('.suggestion, [class*="suggestion"], [data-decoration-id]', timeout=2000, state='visible')
-                            await asyncio.sleep(0.2)
-                            xiaohongshu_logger.debug(f'  [+] 标签 #{tag} 的推荐列表已出现')
-                        except Exception as e:
-                            xiaohongshu_logger.warning(f'  [!] 标签 #{tag} 未找到推荐列表，直接确认: {str(e)[:50]}')
-
-                        # 按 Enter 选择第一个推荐项（将 <span class="suggestion"> 转换为 <a class="tiptap-topic">）
-                        await page.press(selector, "Enter")
-                        await asyncio.sleep(0.3)
+                        tag_text = str(tag).strip().lstrip("#")
+                        await page.keyboard.insert_text("#" + tag_text)
+                        confirm_method = await self._confirm_topic(page, tag_text)
+                        await page.keyboard.press("End")
+                        await page.keyboard.press("Space")
+                        await asyncio.sleep(0.2)
+                        xiaohongshu_logger.info(f"  [-] 已确认标签 #{tag_text}: {confirm_method}")
 
                         # 验证标签是否成功转换为链接
                         try:
@@ -958,15 +1010,21 @@ class XiaoHongShuVideo(object):
                         except Exception:
                             pass
 
-                    xiaohongshu_logger.info(f'  [+] 使用选择器 {selector} 成功添加{len(self.tags)}个话题')
+                    xiaohongshu_logger.info(
+                        f'  [+] 使用选择器 {selector} 成功填写文案并添加{len(self.tags)}个话题'
+                    )
                     content_filled = True
                     break
             except Exception as e:
+                if "未出现可应用的话题联想" in str(e):
+                    raise
                 xiaohongshu_logger.debug(f'  [-] 内容选择器 {selector} 失败: {str(e)}')
                 continue
 
         if not content_filled:
             xiaohongshu_logger.error('  [-] 所有内容选择器失败，标签未能添加')
+            await dump_xhs_debug(page, "xhs_video_caption_fill_failed")
+            raise RuntimeError("小红书视频文案/标签填写失败，已停止发布")
 
         # while True:
         #     # 判断重新上传按钮是否存在，如果不存在，代表视频正在上传，则等待
@@ -1039,7 +1097,7 @@ class XiaoHongShuVideo(object):
 
         await wait_xhs_publish_result(page)
 
-        await context.storage_state(path=self.account_file)  # 保存cookie
+        await save_storage_state_atomically(context, self.account_file)
         xiaohongshu_logger.success('  [-]cookie更新完毕！')
         await asyncio.sleep(0.5)  # 减少延迟：2秒 → 0.5秒
         # 关闭浏览器上下文和浏览器实例
@@ -1190,6 +1248,68 @@ class XiaoHongShuImage(object):
         self.local_executable_path = LOCAL_CHROME_PATH
         self.proxy = proxy
 
+    async def _click_first_topic_suggestion(self, page: Page, timeout_ms: int = 3000) -> bool:
+        selectors = (
+            ".suggestion",
+            "[class*='suggestion']",
+            "[data-decoration-id]",
+            "[role='listbox'] [role='option']",
+            "[role='option']",
+        )
+        deadline = time.monotonic() + timeout_ms / 1000
+        while time.monotonic() < deadline:
+            for selector in selectors:
+                try:
+                    items = page.locator(selector)
+                    for index in range(min(await items.count(), 5)):
+                        item = items.nth(index)
+                        if await item.is_visible(timeout=200):
+                            await item.click(timeout=1500)
+                            await page.wait_for_timeout(250)
+                            return True
+                except Exception:
+                    continue
+            await page.wait_for_timeout(150)
+        return False
+
+    async def _confirmed_topic_count(self, page: Page, tag: str) -> int:
+        editors = page.locator("div.tiptap.ProseMirror[contenteditable='true'][role='textbox']")
+        if await editors.count() > 0:
+            topic_links = editors.first.locator("a.tiptap-topic")
+        else:
+            topic_links = page.locator("a.tiptap-topic")
+        confirmed = 0
+        for index in range(await topic_links.count()):
+            item = topic_links.nth(index)
+            try:
+                topic_data = await item.get_attribute("data-topic") or ""
+                topic_text = (await item.inner_text(timeout=500) or "").replace("[话题]#", "")
+                if f'"name":"{tag}"' in topic_data.replace(" ", "") or topic_text.strip().lstrip("#") == tag:
+                    confirmed += 1
+            except Exception:
+                continue
+        return confirmed
+
+    async def _confirm_topic(self, page: Page, editor, tag: str, previous_count: int) -> str:
+        # 小红书当前 Tiptap 编辑器会在按 Enter 后把 #标签转换为 a.tiptap-topic。
+        # 点击通用“第一条联想”可能只替换部分文本，留下类似“#818 18”的残片。
+        await page.wait_for_timeout(350)
+        await editor.press("Enter")
+        await page.wait_for_timeout(500)
+        confirmed_count = await self._confirmed_topic_count(page, tag)
+        if confirmed_count > previous_count:
+            return "enter"
+
+        suggestions = editor.locator(".suggestion")
+        if await suggestions.count() > 0:
+            await suggestions.first.click(timeout=2000)
+            await page.wait_for_timeout(500)
+            confirmed_count = await self._confirmed_topic_count(page, tag)
+            if confirmed_count > previous_count:
+                return "suggestion"
+
+        raise RuntimeError(f"小红书图文标签 #{tag} 未转换为正式话题")
+
     def _caption_text(self) -> str:
         parts = []
         clean_desc = (self.description or "").strip()
@@ -1245,7 +1365,25 @@ class XiaoHongShuImage(object):
         if not caption:
             return True
 
+        clean_desc = (self.description or "").strip()
+        clean_tags = []
+        seen = set()
+        for tag in self.tags:
+            tag_text = str(tag).strip().lstrip("#")
+            if not tag_text or tag_text in seen:
+                continue
+            seen.add(tag_text)
+            clean_desc = re.sub(
+                rf"(?<!\S)#{re.escape(tag_text)}(?=\s|$)",
+                " ",
+                clean_desc,
+                flags=re.IGNORECASE,
+            )
+            clean_tags.append(tag_text)
+        clean_desc = re.sub(r"\s+", " ", clean_desc).strip()
+
         selectors = [
+            "div.tiptap.ProseMirror[contenteditable='true'][role='textbox']",
             ".ql-editor",
             ".publish-editor .ql-editor",
             "div.ql-container .ql-editor",
@@ -1264,7 +1402,16 @@ class XiaoHongShuImage(object):
                 await page.wait_for_timeout(300)
                 await page.keyboard.press("Control+A")
                 await page.keyboard.press("Backspace")
-                await page.keyboard.insert_text(caption)
+                if clean_desc:
+                    await page.keyboard.insert_text(clean_desc)
+                for index, tag in enumerate(clean_tags, start=1):
+                    if clean_desc or index > 1:
+                        await page.keyboard.press("End")
+                        await page.keyboard.press("Enter")
+                    previous_count = await self._confirmed_topic_count(page, tag)
+                    await editor.type("#" + tag)
+                    confirm_method = await self._confirm_topic(page, editor, tag, previous_count)
+                    xiaohongshu_logger.info(f"  [-] 小红书图文已确认标签 #{tag}: {confirm_method}")
                 await page.wait_for_timeout(500)
                 await editor.evaluate(
                     """el => {
@@ -1285,13 +1432,25 @@ class XiaoHongShuImage(object):
                 except Exception:
                     actual = await editor.text_content(timeout=2000) or ""
 
-                desc_ok = (not self.description.strip()) or self.description.strip()[:20] in actual
+                desc_ok = (not clean_desc) or clean_desc[:20] in actual
                 tags_ok = True
-                for tag in self.tags:
-                    tag_text = str(tag).strip().lstrip("#")
-                    if tag_text and tag_text not in actual:
+                for tag in clean_tags:
+                    if await self._confirmed_topic_count(page, tag) != 1:
                         tags_ok = False
                         break
+                if tags_ok and clean_tags:
+                    topic_residue = await editor.evaluate(
+                        """(el) => Array.from(el.querySelectorAll('a.tiptap-topic')).map((topic) => {
+                            let trailing = '';
+                            let node = topic.nextSibling;
+                            while (node) {
+                                trailing += node.textContent || '';
+                                node = node.nextSibling;
+                            }
+                            return trailing.replace(/[\u00a0\u200b]/g, '').trim();
+                        })"""
+                    )
+                    tags_ok = all(not residue for residue in topic_residue)
                 if desc_ok and tags_ok:
                     xiaohongshu_logger.info(f"  [+] 小红书图文正文/标签已填写: {selector}")
                     return True
@@ -1374,7 +1533,7 @@ class XiaoHongShuImage(object):
             await wait_xhs_image_upload_ready(page)
             await self._fill_metadata(page)
             await self._click_publish(page)
-            await context.storage_state(path=self.account_file)
+            await save_storage_state_atomically(context, self.account_file)
             xiaohongshu_logger.success("  [-] 小红书图文发布成功，cookie 已更新")
         finally:
             await context.close()

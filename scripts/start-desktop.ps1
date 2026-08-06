@@ -130,8 +130,12 @@ function Ensure-PlaywrightWorker {
 $env:PYTHONUTF8 = "1"
 $env:PYTHONIOENCODING = "utf-8"
 $env:SYNAPSE_APP_ROOT = $root
+if (-not $env:SYNAPSE_DATA_DIR) {
+  $env:SYNAPSE_DATA_DIR = Join-Path $env:APPDATA "数智自动化平台\data"
+}
 $env:PLAYWRIGHT_BROWSERS_PATH = Join-Path $root "browsers"
 $env:PLAYWRIGHT_AUTO_INSTALL = "0"
+$env:PLAYWRIGHT_HEADLESS = "true"
 $env:PLAYWRIGHT_WORKER_PORT = "7001"
 $env:BACKEND_PORT = "7000"
 $env:SYN_BACKEND_PORT = "7000"
