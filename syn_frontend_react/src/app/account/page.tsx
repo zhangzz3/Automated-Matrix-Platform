@@ -333,10 +333,15 @@ function AccountPageContent() {
         throw new Error(msg || "生成二维码失败")
       }
 
-      // Step 2: 显示二维码
-      setQrImage(qrData.qr_image)
+      // Step 2: 显示二维码；快手走有头浏览器登录，不再把二维码塞进弹窗里。
+      const isKuaishou = formState.platform === "kuaishou"
+      setQrImage(isKuaishou ? null : qrData.qr_image)
       setBindingStatus("code")
-      setLoginMessage("请使用手机扫码，并在手机端确认登录")
+      setLoginMessage(
+        isKuaishou
+          ? "快手已打开有头浏览器，请在弹出的浏览器窗口完成扫码登录"
+          : "请使用手机扫码，并在手机端确认登录"
+      )
 
       // Step 3: Poll login status
       const sessionId = qrData.qr_id
@@ -771,7 +776,7 @@ function AccountPageContent() {
               <DialogContent>
                 <DialogHeader>
                   <DialogTitle>{formState.id ? "编辑账号" : "扫码绑定账号"}</DialogTitle>
-                  <DialogDescription>支持选择平台、昵称并通过扫码绑定</DialogDescription>
+                  <DialogDescription>支持选择平台、昵称并通过扫码或浏览器完成绑定</DialogDescription>
                 </DialogHeader>
                 <div className="space-y-4">
                   <div className="space-y-2">
@@ -808,8 +813,12 @@ function AccountPageContent() {
                   </div>
                   {!formState.id && (
                     <div className="rounded-2xl border border-white/10 bg-black p-4">
-                      <p className="text-sm font-semibold">二维码登录</p>
-                      <p className="text-xs text-white/60">点击按钮获取二维码</p>
+                      <p className="text-sm font-semibold">
+                        {formState.platform === "kuaishou" ? "浏览器登录" : "二维码登录"}
+                      </p>
+                      <p className="text-xs text-white/60">
+                        {formState.platform === "kuaishou" ? "点击按钮打开快手有头浏览器" : "点击按钮获取二维码"}
+                      </p>
                       <div className="mt-4 flex flex-col items-center justify-center gap-3 py-4">
                         {bindingStatus === "idle" && (
                           <Button variant="secondary" onClick={startBinding}>
@@ -826,7 +835,7 @@ function AccountPageContent() {
                         )}
                         {bindingStatus === "code" && (
                           <div className="flex flex-col items-center gap-3">
-                            {qrImage ? (
+                            {formState.platform !== "kuaishou" && qrImage ? (
                               <img
                                 src={qrImage}
                                 alt="登录二维码"
@@ -837,10 +846,16 @@ function AccountPageContent() {
                               />
                             ) : (
                               <div className="flex h-40 w-40 items-center justify-center rounded-2xl border border-white/10 bg-black p-3 text-center text-xs text-white/60">
-                                登录浏览器已打开，请在弹出的窗口完成扫码确认
+                                {formState.platform === "kuaishou"
+                                  ? "快手浏览器已打开，请在弹出的窗口完成扫码确认"
+                                  : "登录浏览器已打开，请在弹出的窗口完成扫码确认"}
                               </div>
                             )}
-                            <p className="text-xs text-white/60">请使用 {platformLabelMap[formState.platform]} App 扫码</p>
+                            <p className="text-xs text-white/60">
+                              {formState.platform === "kuaishou"
+                                ? "请在快手浏览器窗口中完成扫码"
+                                : `请使用 ${platformLabelMap[formState.platform]} App 扫码`}
+                            </p>
                             {loginMessage && (
                               <p className="max-w-xs text-center text-xs text-amber-200">{loginMessage}</p>
                             )}

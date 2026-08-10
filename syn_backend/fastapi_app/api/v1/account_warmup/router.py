@@ -22,6 +22,7 @@ from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 
 from ....core import logger, settings
+from fastapi_app.api.v1.accounts.services import _is_persisted_login_account
 from myUtils.cookie_manager import cookie_manager
 from myUtils.playwright_context_factory import create_context_with_policy
 from platforms.path_utils import resolve_cookie_file
@@ -294,6 +295,8 @@ DEFAULT_RULES["rule_sets"] = {
     "douyin_4_7": deepcopy(DEFAULT_STAGE_RULE),
     "xiaohongshu_1_3": deepcopy(DEFAULT_STAGE_RULE),
     "xiaohongshu_4_7": deepcopy(DEFAULT_STAGE_RULE),
+    "kuaishou_1_3": deepcopy(DEFAULT_STAGE_RULE),
+    "kuaishou_4_7": deepcopy(DEFAULT_STAGE_RULE),
 }
 DEFAULT_RULES["active_stage"] = "1_3"
 
@@ -503,6 +506,11 @@ def _update_record_fields(record_id: str, **updates: Any) -> Optional[Dict[str, 
     return record
 
 
+def _persist_action_counts(record_id: str, counts: Dict[str, int]) -> None:
+    if record_id:
+        _update_record_fields(record_id, action_counts=counts)
+
+
 def _account_display_name(account: Dict[str, Any]) -> str:
     for key in ("original_name", "name", "user_id", "account_id"):
         value = account.get(key)
@@ -511,18 +519,21 @@ def _account_display_name(account: Dict[str, Any]) -> str:
     return "未命名账号"
 
 
-SUPPORTED_WARMUP_PLATFORMS = {"douyin", "xiaohongshu"}
+SUPPORTED_WARMUP_PLATFORMS = {"douyin", "xiaohongshu", "kuaishou"}
 PLATFORM_LABELS = {
     "douyin": "抖音",
     "xiaohongshu": "小红书",
+    "kuaishou": "快手",
 }
 PLATFORM_SEARCH_URLS = {
     "douyin": "https://www.douyin.com/search/{keyword}?type=video",
     "xiaohongshu": "https://www.xiaohongshu.com/search_result?keyword={keyword}&source=web_search_result_notes",
+    "kuaishou": "https://www.kuaishou.com/search/video?searchKey={keyword}",
 }
 PLATFORM_HOME_URLS = {
     "douyin": "https://creator.douyin.com/creator-micro/home",
     "xiaohongshu": "https://creator.xiaohongshu.com",
+    "kuaishou": "https://www.kuaishou.com/new-reco",
 }
 
 
@@ -530,6 +541,8 @@ def _platform_accounts(platforms: Optional[set[str]] = None) -> List[Dict[str, A
     rows = cookie_manager.list_flat_accounts()
     accounts = []
     for row in rows:
+        if not _is_persisted_login_account(row):
+            continue
         platform = str(row.get("platform") or "").strip().lower()
         if platforms is not None and platform not in platforms:
             continue
@@ -2401,7 +2414,7 @@ async def _browse_xiaohongshu_comments(page: Any) -> bool:
         return False
 
 
-async def _assist_xiaohongshu_actions(page: Any, rules: Dict[str, Any], counts: Dict[str, int]) -> None:
+async def _assist_xiaohongshu_actions(page: Any, rules: Dict[str, Any], counts: Dict[str, int], record_id: str = "") -> None:
     active_stage = str(rules.get("active_stage") or "1_3")
     stage_rule = _stage_rule_for_platform(rules, "xiaohongshu", active_stage)
     suggestions = stage_rule.get("suggestions") or rules.get("suggestions") or {}
@@ -2410,27 +2423,1060 @@ async def _assist_xiaohongshu_actions(page: Any, rules: Dict[str, Any], counts: 
     if suggestions.get("like") and _should_act(probabilities.get("like")):
         if await _click_xiaohongshu_action(page, "like"):
             counts["like"] = counts.get("like", 0) + 1
+            _persist_action_counts(record_id, counts)
 
     if suggestions.get("favorite") and _should_act(probabilities.get("favorite")):
         if await _click_xiaohongshu_action(page, "favorite"):
             counts["favorite"] = counts.get("favorite", 0) + 1
+            _persist_action_counts(record_id, counts)
 
     if suggestions.get("follow") and _should_act(probabilities.get("follow")):
         if await _click_xiaohongshu_action(page, "follow"):
             counts["follow"] = counts.get("follow", 0) + 1
+            _persist_action_counts(record_id, counts)
 
     comment_text = _choose_comment(rules)
     commented = False
     if comment_text and suggestions.get("comment") and _should_act(probabilities.get("comment")):
         if await _send_xiaohongshu_comment(page, comment_text):
             counts["comment"] = counts.get("comment", 0) + 1
+            _persist_action_counts(record_id, counts)
             commented = True
 
     if not commented and suggestions.get("browse_comment") and _should_act(probabilities.get("browse_comment")):
         await _browse_xiaohongshu_comments(page)
 
 
-async def _assist_actions(page: Any, rules: Dict[str, Any], counts: Dict[str, int]) -> None:
+async def _search_kuaishou_keyword(page: Any, keyword: str, record_id: str = "") -> bool:
+    search_url = PLATFORM_SEARCH_URLS["kuaishou"].format(keyword=quote(keyword))
+    try:
+        await _goto_with_retry(page, search_url, record_id=record_id, wait_until="domcontentloaded", timeout=60000, attempts=3)
+    except Exception as exc:
+        if "kuaishou.com" not in str(getattr(page, "url", "")):
+            logger.warning(f"[AccountWarmup] kuaishou search failed, fallback to home record={record_id}: {exc}")
+            await _goto_with_retry(
+                page,
+                PLATFORM_HOME_URLS["kuaishou"],
+                record_id=record_id,
+                wait_until="domcontentloaded",
+                timeout=60000,
+                attempts=2,
+            )
+        else:
+            logger.warning(f"[AccountWarmup] kuaishou search goto aborted but page is alive record={record_id}: {exc}")
+    await _human_delay(page, 3500, 7200)
+    if await _kuaishou_abnormal_page_reason(page):
+        return False
+    return "kuaishou.com" in str(getattr(page, "url", ""))
+
+
+async def _is_kuaishou_login_required(page: Any) -> bool:
+    try:
+        url = str(getattr(page, "url", "") or "").lower()
+        if "login" in url and "kuaishou.com" in url:
+            return True
+        body = await page.locator("body").inner_text(timeout=2500)
+        markers = [
+            "登录即可享受",
+            "登录后查看更多",
+            "扫码登录",
+            "验证码登录",
+            "立即登录",
+            "请先登录",
+            "登录",
+        ]
+        return any(marker in body for marker in markers)
+    except Exception:
+        return False
+
+
+async def _kuaishou_abnormal_page_reason(page: Any) -> str:
+    try:
+        url = str(getattr(page, "url", "") or "")
+        if "kuaishou.com" not in url:
+            return f"快手页面跳转到非快手地址：{url}"
+        if "login" in url.lower():
+            return "快手页面跳转到登录地址，登录状态可能已失效"
+        body = await page.locator("body").inner_text(timeout=2500)
+        compact = " ".join(str(body or "").split())
+        if "404 Not Found" in compact and "nginx" in compact:
+            return "快手返回 nginx 404 页面，当前入口或页面路径不可用"
+        if "<h1>404 Not Found</h1>" in compact:
+            return "快手返回 404 页面，当前入口或页面路径不可用"
+        if any(marker in compact for marker in ("登录即可享受", "登录后查看更多", "扫码登录", "验证码登录", "立即登录", "请先登录")):
+            return "快手页面要求重新登录，登录状态可能已失效"
+        if "访问过于频繁" in compact or "操作过于频繁" in compact or "安全验证" in compact:
+            return "快手触发访问限制或安全验证，需要人工检查"
+    except Exception:
+        return ""
+    return ""
+
+
+async def _confirm_kuaishou_login_ready(page: Any, keyword: str, record_id: str = "") -> bool:
+    if not await _kuaishou_abnormal_page_reason(page):
+        return True
+    logger.warning(f"[AccountWarmup] kuaishou login prompt detected, retrying main-site hydrate record={record_id}")
+    for attempt in range(2):
+        try:
+            await page.wait_for_timeout(5000 + attempt * 3000)
+            if not await _kuaishou_abnormal_page_reason(page):
+                return True
+            await _search_kuaishou_keyword(page, keyword, record_id=record_id)
+            await page.wait_for_timeout(6000)
+            if not await _kuaishou_abnormal_page_reason(page):
+                return True
+        except Exception as exc:
+            logger.warning(f"[AccountWarmup] kuaishou login recheck failed record={record_id} attempt={attempt + 1}: {exc}")
+    return False
+
+
+async def _kuaishou_video_signature(page: Any) -> str:
+    try:
+        return str(await page.evaluate(
+            """() => {
+                const video = document.querySelector('video');
+                const src = video ? (video.currentSrc || video.src || '') : '';
+                const poster = video ? (video.poster || '') : '';
+                const title = document.title || '';
+                const canonical = document.querySelector('link[rel="canonical"]')?.href || '';
+                return [location.href.split('#')[0], canonical, src, poster, title].join('|');
+            }"""
+        ) or "")
+    except Exception:
+        return str(getattr(page, "url", "") or "")
+
+
+async def _kuaishou_video_playback_info(page: Any) -> Dict[str, Any]:
+    try:
+        info = await page.evaluate(
+            """() => {
+                const video = document.querySelector('video');
+                if (!video) return {};
+                const finite = (value) => Number.isFinite(value) && value >= 0 ? Math.round(value * 10) / 10 : 0;
+                return {
+                    current_time: finite(video.currentTime),
+                    duration: finite(video.duration),
+                    paused: Boolean(video.paused),
+                    ended: Boolean(video.ended),
+                    src: video.currentSrc || video.src || ''
+                };
+            }"""
+        )
+        return info if isinstance(info, dict) else {}
+    except Exception:
+        return {}
+
+
+async def _disable_kuaishou_continuous_play(page: Any) -> bool:
+    try:
+        state = await page.evaluate(
+            """() => {
+                const width = window.innerWidth || document.documentElement.clientWidth || 1280;
+                const height = window.innerHeight || document.documentElement.clientHeight || 720;
+                const visible = (el) => {
+                    const style = window.getComputedStyle(el);
+                    const rect = el.getBoundingClientRect();
+                    return style.visibility !== 'hidden' && style.display !== 'none' &&
+                        Number(style.opacity || 1) > 0 && rect.width >= 12 && rect.height >= 12 &&
+                        rect.bottom > 0 && rect.right > 0 && rect.top < height && rect.left < width;
+                };
+                const containers = Array.from(document.querySelectorAll('.auto-play-btn, .hover-tip.autoPlay, div, span'))
+                    .filter(visible)
+                    .map((element) => {
+                        const rect = element.getBoundingClientRect();
+                        const text = (element.innerText || element.textContent || '').trim();
+                        const switchEl = element.matches('.toggle-switch') ? element : element.querySelector('.toggle-switch');
+                        const className = String((switchEl || element).className || '');
+                        return { element, switchEl, rect, text, className };
+                    })
+                    .filter((item) => item.text === '连播' && item.rect.left > width * 0.50 && item.rect.top > height * 0.70)
+                    .sort((a, b) => a.rect.left - b.rect.left);
+                const target = containers[0];
+                if (!target) return { found: false, active: false, disabled: false };
+                const active = /is-active|active|checked|on/i.test(target.className);
+                const disabled = /is-disabled|disabled/i.test(target.className);
+                const rect = (target.switchEl || target.element).getBoundingClientRect();
+                return {
+                    found: true,
+                    active,
+                    disabled,
+                    x: rect.left + rect.width / 2,
+                    y: rect.top + rect.height / 2
+                };
+            }"""
+        )
+        if not isinstance(state, dict) or not state.get("found") or not state.get("active"):
+            return False
+        if state.get("disabled"):
+            logger.info("[AccountWarmup] kuaishou continuous play is active but switch is disabled")
+            return False
+        await page.mouse.click(float(state.get("x") or 0), float(state.get("y") or 0))
+        await _human_delay(page, 500, 1200)
+        return True
+    except Exception:
+        return False
+
+
+async def _kuaishou_current_video_seen(page: Any, seen_signatures: set[str]) -> bool:
+    signature = await _kuaishou_video_signature(page)
+    if not signature:
+        signature = str(getattr(page, "url", "") or "")
+    return bool(signature and signature in seen_signatures)
+
+
+async def _record_kuaishou_current_view(
+    page: Any,
+    record_id: str,
+    counts: Dict[str, int],
+    seen_signatures: set[str],
+    *,
+    content_note: str,
+) -> bool:
+    signature = await _kuaishou_video_signature(page)
+    if not signature:
+        signature = str(getattr(page, "url", "") or "")
+    playback = await _kuaishou_video_playback_info(page)
+    return _record_kuaishou_view_signature(
+        record_id,
+        counts,
+        seen_signatures,
+        signature,
+        content_note=content_note,
+        playback=playback,
+    )
+
+
+def _record_kuaishou_view_signature(
+    record_id: str,
+    counts: Dict[str, int],
+    seen_signatures: set[str],
+    signature: str,
+    *,
+    content_note: str,
+    playback: Optional[Dict[str, Any]] = None,
+) -> bool:
+    if not signature:
+        return False
+    if signature in seen_signatures:
+        return False
+    seen_signatures.add(signature)
+    counts["view"] = counts.get("view", 0) + 1
+    _update_record_fields(record_id, action_counts=counts, content_note=content_note)
+    playback = playback or {}
+    logger.info(
+        f"[AccountWarmup] kuaishou view counted record={record_id} "
+        f"view={counts.get('view', 0)} duration={playback.get('duration', 0)} "
+        f"current={playback.get('current_time', 0)}"
+    )
+    return True
+
+
+async def _watch_kuaishou_with_view_tracking(
+    page: Any,
+    *,
+    seconds: int,
+    record_id: str,
+    counts: Dict[str, int],
+    seen_signatures: set[str],
+    qualified_watch_seconds: int,
+    keyword: str,
+    blocked_keyword: str = "",
+) -> int:
+    await _disable_kuaishou_continuous_play(page)
+    current_signature = await _kuaishou_video_signature(page)
+    current_playback = await _kuaishou_video_playback_info(page)
+    current_watched = 0
+    counted_views = 0
+
+    async def finish_segment(signature: str, watched: int, playback: Dict[str, Any]) -> None:
+        nonlocal counted_views
+        if not signature:
+            return
+        duration = playback.get("duration", 0)
+        if watched < qualified_watch_seconds:
+            _update_record_fields(
+                record_id,
+                content_note=f"当前快手视频仅停留 {watched} 秒，低于有效门槛 {qualified_watch_seconds} 秒，未计入浏览",
+            )
+            return
+        prefix = f"命中黑名单「{blocked_keyword}」，" if blocked_keyword else f"关键词「{keyword}」，"
+        counted = _record_kuaishou_view_signature(
+            record_id,
+            counts,
+            seen_signatures,
+            signature,
+            content_note=(
+                f"{prefix}已观看 {watched} 秒"
+                f"{f'，视频时长约 {duration} 秒' if duration else ''}，"
+                f"计入第 {counts.get('view', 0) + 1} 个快手浏览"
+            ),
+            playback=playback,
+        )
+        if counted:
+            counted_views += 1
+
+    for elapsed in range(max(0, seconds)):
+        await page.wait_for_timeout(1000)
+        current_watched += 1
+        if elapsed == max(0, seconds) // 2:
+            try:
+                size = page.viewport_size or {"width": 1280, "height": 720}
+                await page.mouse.move(
+                    random.randint(int(size["width"] * 0.25), int(size["width"] * 0.78)),
+                    random.randint(int(size["height"] * 0.22), int(size["height"] * 0.78)),
+                    steps=random.randint(4, 12),
+                )
+            except Exception:
+                pass
+        next_signature = await _kuaishou_video_signature(page)
+        if next_signature and current_signature and next_signature != current_signature:
+            await finish_segment(current_signature, current_watched, current_playback)
+            current_signature = next_signature
+            current_playback = await _kuaishou_video_playback_info(page)
+            current_watched = 0
+        elif next_signature and not current_signature:
+            current_signature = next_signature
+            current_playback = await _kuaishou_video_playback_info(page)
+            current_watched = 0
+
+    latest_playback = await _kuaishou_video_playback_info(page)
+    await finish_segment(current_signature, current_watched, latest_playback or current_playback)
+    return counted_views
+
+
+async def _close_kuaishou_comment_panel(page: Any) -> None:
+    """Close Kuaishou's side comment panel so next-video actions target the video."""
+    try:
+        panel_open = bool(await page.evaluate(
+            """() => {
+                const width = window.innerWidth || document.documentElement.clientWidth || 1280;
+                const visible = (el) => {
+                    const style = window.getComputedStyle(el);
+                    const rect = el.getBoundingClientRect();
+                    return style.visibility !== 'hidden' && style.display !== 'none' &&
+                        Number(style.opacity || 1) > 0 && rect.width >= 20 && rect.height >= 20 &&
+                        rect.bottom > 0 && rect.right > 0;
+                };
+                return Array.from(document.querySelectorAll(
+                    '.sidebar.isExpand .comment-side, .comment-side, [class*="comment"] input[placeholder*="说点什么"], input[placeholder*="说点什么"]'
+                )).some((element) => {
+                    if (!visible(element)) return false;
+                    const rect = element.getBoundingClientRect();
+                    return rect.left > width * 0.48 || rect.width > width * 0.24;
+                });
+            }"""
+        ))
+        if not panel_open:
+            return
+        close_point = await page.evaluate(
+            """() => {
+                const width = window.innerWidth || document.documentElement.clientWidth || 1280;
+                const height = window.innerHeight || document.documentElement.clientHeight || 720;
+                const visible = (el) => {
+                    const style = window.getComputedStyle(el);
+                    const rect = el.getBoundingClientRect();
+                    return style.visibility !== 'hidden' && style.display !== 'none' &&
+                        Number(style.opacity || 1) > 0 && rect.width >= 10 && rect.height >= 10 &&
+                        rect.bottom > 0 && rect.right > 0 && rect.top < height && rect.left < width;
+                };
+                const textMatches = /关闭|收起|返回|×|X/;
+                const candidates = Array.from(document.querySelectorAll('button, [role="button"], svg, span, div'))
+                    .filter(visible)
+                    .map((element) => {
+                        const rect = element.getBoundingClientRect();
+                        const text = [
+                            element.getAttribute('aria-label') || '',
+                            element.getAttribute('title') || '',
+                            element.innerText || element.textContent || '',
+                            String(element.className || '')
+                        ].join(' ');
+                        return { element, rect, text };
+                    })
+                    .filter(({ rect, text }) => {
+                        if (rect.left < width * 0.56 || rect.top > height * 0.35) return false;
+                        return textMatches.test(text) || /close|collapse|back/i.test(text);
+                    })
+                    .sort((a, b) => a.rect.top - b.rect.top || b.rect.right - a.rect.right);
+                const target = candidates[0]?.element;
+                if (!target) return null;
+                const rect = target.getBoundingClientRect();
+                return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+            }"""
+        )
+        if isinstance(close_point, dict) and close_point.get("x") is not None and close_point.get("y") is not None:
+            await page.mouse.click(float(close_point["x"]), float(close_point["y"]))
+            await _human_delay(page, 500, 1200)
+        await page.keyboard.press("Escape")
+        await _human_delay(page, 300, 900)
+    except Exception:
+        pass
+
+
+async def _is_kuaishou_video_page(page: Any) -> bool:
+    try:
+        url = str(getattr(page, "url", "") or "")
+        if any(fragment in url for fragment in ("/short-video/", "/photo/", "/detail/", "photoId=", "/video/")):
+            return True
+        return bool(await page.evaluate(
+            """() => {
+                const width = window.innerWidth || document.documentElement.clientWidth || 1280;
+                const height = window.innerHeight || document.documentElement.clientHeight || 720;
+                const video = document.querySelector('video');
+                if (video) {
+                    const rect = video.getBoundingClientRect();
+                    if (rect.width > width * 0.20 && rect.height > height * 0.35) return true;
+                }
+                return false;
+            }"""
+        ))
+    except Exception:
+        return False
+
+
+async def _collect_kuaishou_video_links(page: Any) -> List[str]:
+    try:
+        links = await page.evaluate(
+            """() => {
+                const isVideoUrl = (raw) => /\/(short-video|photo|video|detail)\//.test(raw || '') || /[?&]photoId=/.test(raw || '');
+                const normalize = (raw) => {
+                    try { return new URL(raw, location.origin).toString(); } catch (_) { return ''; }
+                };
+                const urls = [];
+                const seen = new Set();
+                const add = (raw) => {
+                    if (!isVideoUrl(raw)) return;
+                    const url = normalize(raw);
+                    if (!url || seen.has(url)) return;
+                    seen.add(url);
+                    urls.push(url);
+                };
+                for (const a of Array.from(document.querySelectorAll('a[href]'))) {
+                    const rect = a.getBoundingClientRect();
+                    if (rect.width <= 0 || rect.height <= 0) continue;
+                    const href = a.getAttribute('href') || '';
+                    add(href);
+                }
+                if (urls.length > 0) return urls;
+                for (const video of Array.from(document.querySelectorAll('video'))) {
+                    let node = video;
+                    for (let depth = 0; node && depth < 8; depth += 1, node = node.parentElement) {
+                        if (node.tagName === 'A') {
+                            add(node.getAttribute('href') || '');
+                            break;
+                        }
+                    }
+                }
+                return urls;
+            }"""
+        )
+        return [str(item) for item in links if str(item).startswith("http")]
+    except Exception:
+        return []
+
+
+async def _open_kuaishou_video_from_search(page: Any, offset: int = 0, record_id: str = "") -> bool:
+    try:
+        links = await _collect_kuaishou_video_links(page)
+        if links:
+            target = links[min(max(offset, 0), len(links) - 1)]
+            await _goto_with_retry(page, target, record_id=record_id, wait_until="domcontentloaded", timeout=45000, attempts=2)
+            await _human_delay(page, 2600, 5600)
+            if await _is_kuaishou_video_page(page):
+                return True
+    except Exception:
+        pass
+
+    try:
+        targets = await page.evaluate(
+            """() => {
+                const width = window.innerWidth || document.documentElement.clientWidth || 1280;
+                const height = window.innerHeight || document.documentElement.clientHeight || 720;
+                const visible = (el) => {
+                    const style = window.getComputedStyle(el);
+                    const rect = el.getBoundingClientRect();
+                    return style.visibility !== 'hidden' && style.display !== 'none' &&
+                        Number(style.opacity || 1) > 0 && rect.width > 80 && rect.height > 80;
+                };
+                const items = Array.from(document.querySelectorAll('a, div, section, li'))
+                    .map((element) => {
+                        const rect = element.getBoundingClientRect();
+                        const text = (element.innerText || element.textContent || '').trim();
+                        const href = element.getAttribute && (element.getAttribute('href') || '');
+                        const media = element.querySelector && element.querySelector('video, img[src], canvas');
+                        return { element, rect, text, href, hasMedia: Boolean(media) };
+                    })
+                    .filter((item) => {
+                        const { element, rect, text, href, hasMedia } = item;
+                        if (!visible(element)) return false;
+                        if (rect.left < width * 0.06 || rect.left > width * 0.88) return false;
+                        if (rect.top < height * 0.14 || rect.top > height * 0.94) return false;
+                        const looksLikeVideo = /\/(short-video|photo|video|detail)\//.test(href) ||
+                            /[?&]photoId=/.test(href) || hasMedia || /\d{1,2}:\d{2}/.test(text);
+                        return looksLikeVideo;
+                    })
+                    .sort((a, b) => (a.rect.top - b.rect.top) || (a.rect.left - b.rect.left));
+                return items.slice(0, 10).map((item) => {
+                    const rect = item.rect;
+                    return {
+                        x: Math.max(8, Math.min(width - 8, rect.left + Math.min(rect.width * 0.5, 180))),
+                        y: Math.max(8, Math.min(height - 8, rect.top + Math.min(rect.height * 0.42, 150))),
+                    };
+                });
+            }"""
+        )
+        targets = targets or []
+        start_index = min(max(offset, 0), max(0, len(targets) - 1))
+        for point in targets[start_index:]:
+            await _human_delay(page, 350, 1100)
+            await page.mouse.move(float(point["x"]), float(point["y"]))
+            await _human_delay(page, 150, 500)
+            await page.mouse.click(float(point["x"]), float(point["y"]))
+            await _human_delay(page, 2600, 5600)
+            if await _is_kuaishou_video_page(page):
+                return True
+    except Exception:
+        pass
+    return await _is_kuaishou_video_page(page)
+
+
+async def _advance_kuaishou_video(page: Any) -> bool:
+    before = await _kuaishou_video_signature(page)
+    await _close_kuaishou_comment_panel(page)
+
+    async def changed() -> bool:
+        await _human_delay(page, 1200, 2600)
+        after = await _kuaishou_video_signature(page)
+        return bool(after and after != before)
+
+    try:
+        next_point = await page.evaluate(
+            """() => {
+                const width = window.innerWidth || document.documentElement.clientWidth || 1280;
+                const height = window.innerHeight || document.documentElement.clientHeight || 720;
+                const visible = (el) => {
+                    const style = window.getComputedStyle(el);
+                    const rect = el.getBoundingClientRect();
+                    return style.visibility !== 'hidden' && style.display !== 'none' &&
+                        Number(style.opacity || 1) > 0 && rect.width >= 10 && rect.height >= 10 &&
+                        rect.bottom > 0 && rect.right > 0 && rect.top < height && rect.left < width;
+                };
+                const selectors = [
+                    '.hover-tip.nextVideo .next',
+                    '.hover-tip.nextVideo',
+                    '.next-btn .next',
+                    '.next-btn [class*="next"]'
+                ];
+                for (const selector of selectors) {
+                    const candidates = Array.from(document.querySelectorAll(selector))
+                        .filter(visible)
+                        .filter((element) => {
+                            const rect = element.getBoundingClientRect();
+                            return rect.left > width * 0.60 && rect.top > height * 0.20 && rect.top < height * 0.55;
+                        })
+                        .sort((a, b) => {
+                            const ar = a.getBoundingClientRect();
+                            const br = b.getBoundingClientRect();
+                            return ar.top - br.top || br.left - ar.left;
+                        });
+                    const target = candidates[0];
+                    if (target) {
+                        const rect = target.getBoundingClientRect();
+                        return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+                    }
+                }
+                return null;
+            }"""
+        )
+        if isinstance(next_point, dict) and next_point.get("x") is not None and next_point.get("y") is not None:
+            await page.mouse.move(float(next_point["x"]), float(next_point["y"]))
+            await _human_delay(page, 120, 400)
+            await page.mouse.click(float(next_point["x"]), float(next_point["y"]))
+            if await changed():
+                return True
+    except Exception:
+        pass
+
+    try:
+        video_point = await page.evaluate(
+            """() => {
+                const width = window.innerWidth || document.documentElement.clientWidth || 1280;
+                const height = window.innerHeight || document.documentElement.clientHeight || 720;
+                const videos = Array.from(document.querySelectorAll('video'))
+                    .map((element) => ({ element, rect: element.getBoundingClientRect() }))
+                    .filter(({ rect }) => rect.width > width * 0.18 && rect.height > height * 0.30)
+                    .sort((a, b) => (b.rect.width * b.rect.height) - (a.rect.width * a.rect.height));
+                const target = videos[0]?.element;
+                if (!target) return { x: width * 0.42, y: height * 0.52 };
+                const rect = target.getBoundingClientRect();
+                return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+            }"""
+        )
+        if isinstance(video_point, dict):
+            await page.mouse.move(float(video_point.get("x") or 480), float(video_point.get("y") or 360))
+            await page.mouse.click(float(video_point.get("x") or 480), float(video_point.get("y") or 360))
+            await _human_delay(page, 250, 700)
+    except Exception:
+        pass
+    for action in ("ArrowDown", "PageDown"):
+        try:
+            await page.keyboard.press(action)
+            if await changed():
+                return True
+        except Exception:
+            pass
+    try:
+        for _ in range(2):
+            await _close_kuaishou_comment_panel(page)
+            await page.mouse.wheel(0, random.randint(900, 1500))
+            if await changed():
+                return True
+        return False
+    except Exception:
+        return False
+
+
+async def _find_kuaishou_follow_point(page: Any) -> Optional[Dict[str, float]]:
+    try:
+        point = await page.evaluate(
+            """() => {
+                const width = window.innerWidth || document.documentElement.clientWidth || 1280;
+                const height = window.innerHeight || document.documentElement.clientHeight || 720;
+                const visible = (el) => {
+                    const style = window.getComputedStyle(el);
+                    const rect = el.getBoundingClientRect();
+                    return style.visibility !== 'hidden' && style.display !== 'none' &&
+                        Number(style.opacity || 1) > 0 && rect.width >= 6 && rect.height >= 6 &&
+                        rect.bottom > 0 && rect.right > 0 && rect.top < height && rect.left < width;
+                };
+                const candidates = Array.from(document.querySelectorAll(
+                    '.video-interact-panel .header .btn, .video-interact-panel .hover-tip.openPhotoSide .btn, .header .btn, .hover-tip.openPhotoSide .btn'
+                ))
+                    .filter(visible)
+                    .map((element) => {
+                        const rect = element.getBoundingClientRect();
+                        const style = window.getComputedStyle(element);
+                        const root = element.closest('.header, .hover-tip.openPhotoSide') || element;
+                        const text = [
+                            root.innerText || root.textContent || '',
+                            element.getAttribute('aria-label') || '',
+                            element.getAttribute('title') || '',
+                            element.getAttribute('class') || '',
+                            style.backgroundColor || '',
+                            style.color || '',
+                        ].join(' ');
+                        return { element, rect, text };
+                    })
+                    .filter(({ rect, text }) => {
+                        const inAvatarArea = rect.left > width * 0.60 &&
+                            rect.top > height * 0.30 &&
+                            rect.top < height * 0.55 &&
+                            rect.width <= 60 &&
+                            rect.height <= 40;
+                        const looksLikeFollow = /关注|follow|rgb\\(254,\\s*54,\\s*102\\)|rgb\\(255,\\s*36,\\s*66\\)|#fe3666|#ff2442/i.test(text);
+                        return inAvatarArea && looksLikeFollow;
+                    })
+                    .sort((a, b) => {
+                        const ar = a.rect;
+                        const br = b.rect;
+                        return ar.top - br.top || br.left - ar.left;
+                    });
+                const target = candidates[0]?.element;
+                if (!target) return null;
+                const rect = target.getBoundingClientRect();
+                return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+            }"""
+        )
+        if isinstance(point, dict) and point.get("x") is not None and point.get("y") is not None:
+            return {"x": float(point["x"]), "y": float(point["y"])}
+    except Exception:
+        pass
+    return None
+
+
+async def _find_kuaishou_action_point(page: Any, action: str) -> Optional[Dict[str, float]]:
+    if action == "follow":
+        point = await _find_kuaishou_follow_point(page)
+        if point:
+            return point
+
+    selector_map = {
+        "like": [
+            ".video-interact-panel .hover-tip.like .like-btn",
+            ".video-interact-panel .hover-tip.like",
+            ".video-interact-panel .photo-btns .like-btn",
+        ],
+        "favorite": [
+            ".video-interact-panel .hover-tip.favorite .star",
+            ".video-interact-panel .hover-tip.favorite",
+            ".video-interact-panel .photo-btns .star",
+        ],
+        "comment": [
+            ".video-interact-panel .hover-tip.commentPanel .comment",
+            ".video-interact-panel .hover-tip.commentPanel",
+            ".video-interact-panel .photo-btns .comment",
+        ],
+        "follow": [
+            ".video-interact-panel .hover-tip.follow .btn",
+            ".video-interact-panel .hover-tip.follow",
+        ],
+    }
+    selectors = selector_map.get(action) or []
+    try:
+        point = await page.evaluate(
+            """({ selectors }) => {
+                const width = window.innerWidth || document.documentElement.clientWidth || 1280;
+                const height = window.innerHeight || document.documentElement.clientHeight || 720;
+                const visible = (el) => {
+                    const style = window.getComputedStyle(el);
+                    const rect = el.getBoundingClientRect();
+                    return style.visibility !== 'hidden' && style.display !== 'none' &&
+                        Number(style.opacity || 1) > 0 && rect.width >= 12 && rect.height >= 12 &&
+                        rect.bottom > 0 && rect.right > 0 && rect.top < height && rect.left < width;
+                };
+                for (const selector of selectors) {
+                    const candidates = Array.from(document.querySelectorAll(selector))
+                        .filter(visible)
+                        .filter((element) => {
+                            const rect = element.getBoundingClientRect();
+                            return rect.left > width * 0.65 && rect.top > height * 0.18;
+                        })
+                        .sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top);
+                    const target = candidates[0];
+                    if (target) {
+                        const icon = Array.from(target.querySelectorAll('svg'))
+                            .filter(visible)
+                            .sort((a, b) => b.getBoundingClientRect().width * b.getBoundingClientRect().height -
+                                a.getBoundingClientRect().width * a.getBoundingClientRect().height)[0];
+                        const rect = (icon || target).getBoundingClientRect();
+                        return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+                    }
+                }
+                return null;
+            }""",
+            {"selectors": selectors},
+        )
+        if isinstance(point, dict) and point.get("x") is not None and point.get("y") is not None:
+            return {"x": float(point["x"]), "y": float(point["y"])}
+    except Exception:
+        pass
+    return None
+
+
+async def _kuaishou_action_state(page: Any, action: str) -> Dict[str, Any]:
+    if action == "follow":
+        try:
+            state = await page.evaluate(
+                """() => {
+                    const width = window.innerWidth || document.documentElement.clientWidth || 1280;
+                    const height = window.innerHeight || document.documentElement.clientHeight || 720;
+                    const visible = (el) => {
+                        const style = window.getComputedStyle(el);
+                        const rect = el.getBoundingClientRect();
+                        return style.visibility !== 'hidden' && style.display !== 'none' &&
+                            Number(style.opacity || 1) > 0 && rect.width >= 6 && rect.height >= 6 &&
+                            rect.bottom > 0 && rect.right > 0 && rect.top < height && rect.left < width;
+                    };
+                    const followButtons = Array.from(document.querySelectorAll(
+                        '.video-interact-panel .header .btn, .video-interact-panel .hover-tip.openPhotoSide .btn, .header .btn, .hover-tip.openPhotoSide .btn'
+                    ))
+                        .filter(visible)
+                        .map((element) => {
+                            const rect = element.getBoundingClientRect();
+                            const style = window.getComputedStyle(element);
+                            const root = element.closest('.header, .hover-tip.openPhotoSide') || element;
+                            const text = [
+                                root.innerText || root.textContent || '',
+                                element.getAttribute('aria-label') || '',
+                                element.getAttribute('title') || '',
+                                element.getAttribute('class') || '',
+                                style.backgroundColor || '',
+                                style.color || '',
+                            ].join(' ');
+                            const inAvatarArea = rect.left > width * 0.60 &&
+                                rect.top > height * 0.30 &&
+                                rect.top < height * 0.55 &&
+                                rect.width <= 60 &&
+                                rect.height <= 40;
+                            const looksLikeFollow = /关注|follow|rgb\\(254,\\s*54,\\s*102\\)|rgb\\(255,\\s*36,\\s*66\\)|#fe3666|#ff2442/i.test(text);
+                            return {
+                                visible: inAvatarArea && looksLikeFollow,
+                                x: rect.left + rect.width / 2,
+                                y: rect.top + rect.height / 2,
+                                text,
+                                className: element.getAttribute('class') || '',
+                            };
+                        })
+                        .filter((item) => item.visible);
+                    if (followButtons[0]) {
+                        return { found: true, active: false, x: followButtons[0].x, y: followButtons[0].y, info: followButtons[0].text };
+                    }
+                    const bodyText = document.body.innerText || '';
+                    const followedText = /已关注|互相关注|取消关注/.test(bodyText);
+                    return { found: followedText, active: true, info: followedText ? '已关注' : '未发现关注按钮，按已关注或不可关注处理' };
+                }"""
+            )
+            return state if isinstance(state, dict) else {"found": False, "active": False}
+        except Exception:
+            return {"found": False, "active": False}
+
+    selector_map = {
+        "like": [
+            ".video-interact-panel .hover-tip.like .like-btn",
+            ".video-interact-panel .hover-tip.like",
+            ".video-interact-panel .photo-btns .like-btn",
+        ],
+        "favorite": [
+            ".video-interact-panel .hover-tip.favorite .star",
+            ".video-interact-panel .hover-tip.favorite",
+            ".video-interact-panel .photo-btns .star",
+        ],
+        "comment": [
+            ".video-interact-panel .hover-tip.commentPanel .comment",
+            ".video-interact-panel .hover-tip.commentPanel",
+            ".video-interact-panel .photo-btns .comment",
+        ],
+        "follow": [
+            ".video-interact-panel .hover-tip.follow .btn",
+            ".video-interact-panel .hover-tip.follow",
+        ],
+    }
+    selectors = selector_map.get(action) or []
+    try:
+        state = await page.evaluate(
+            """({ action, selectors }) => {
+                const width = window.innerWidth || document.documentElement.clientWidth || 1280;
+                const height = window.innerHeight || document.documentElement.clientHeight || 720;
+                const visible = (el) => {
+                    const style = window.getComputedStyle(el);
+                    const rect = el.getBoundingClientRect();
+                    return style.visibility !== 'hidden' && style.display !== 'none' &&
+                        Number(style.opacity || 1) > 0 && rect.width >= 8 && rect.height >= 8 &&
+                        rect.bottom > 0 && rect.right > 0 && rect.top < height && rect.left < width;
+                };
+                const pick = () => {
+                    for (const selector of selectors) {
+                        const candidates = Array.from(document.querySelectorAll(selector))
+                            .filter(visible)
+                            .filter((element) => {
+                                const rect = element.getBoundingClientRect();
+                                return rect.left > width * 0.65 && rect.top > height * 0.18;
+                            })
+                            .sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top);
+                        if (candidates[0]) return candidates[0];
+                    }
+                    return null;
+                };
+                const element = pick();
+                const commentOpen = Boolean(document.querySelector(
+                    '.sidebar.isExpand .comment-side, .comment-side input[placeholder*="说点什么"], input[placeholder*="说点什么"]'
+                ));
+                const panelText = Array.from(document.querySelectorAll('.video-interact-panel'))
+                    .map((node) => (node.innerText || ''))
+                    .join(' ');
+                if (!element) {
+                    return {
+                        found: false,
+                        active: action === 'comment' ? commentOpen : action === 'follow' && /已关注|互相关注|取消关注/.test(panelText),
+                        commentOpen,
+                    };
+                }
+                const root = element.closest('.hover-tip') || element;
+                const rect = element.getBoundingClientRect();
+                const svg = root.querySelector('svg');
+                const path = root.querySelector('path');
+                const svgStyle = svg ? window.getComputedStyle(svg) : null;
+                const pathStyle = path ? window.getComputedStyle(path) : null;
+                const info = [
+                    root.getAttribute('class') || '',
+                    root.innerText || '',
+                    svg ? svg.getAttribute('class') || '' : '',
+                    path ? path.getAttribute('fill') || '' : '',
+                    window.getComputedStyle(root).color || '',
+                    svgStyle ? svgStyle.color || '' : '',
+                    svgStyle ? svgStyle.fill || '' : '',
+                    pathStyle ? pathStyle.color || '' : '',
+                    pathStyle ? pathStyle.fill || '' : '',
+                ].join(' ');
+                let active = false;
+                if (action === 'like') {
+                    active = /已赞|已点赞|取消点赞|liked|active|selected|rgb\\(254,\\s*54,\\s*102\\)|rgb\\(255,\\s*36,\\s*66\\)|#fe3666|#ff2442/i.test(info);
+                } else if (action === 'favorite') {
+                    active = /收藏成功|已收藏|取消收藏|collected|active|selected|rgb\\(254,\\s*192,\\s*67\\)|rgb\\(255,\\s*198,\\s*10\\)|rgb\\(255,\\s*193,\\s*7\\)|#fec043|#ffc60a|#ffc107/i.test(info);
+                } else if (action === 'follow') {
+                    active = /已关注|互相关注|取消关注/.test(info) || /已关注|互相关注|取消关注/.test(panelText);
+                } else if (action === 'comment') {
+                    active = commentOpen;
+                }
+                return {
+                    found: true,
+                    active,
+                    commentOpen,
+                    x: rect.left + rect.width / 2,
+                    y: rect.top + rect.height / 2,
+                    text: (root.innerText || '').replace(/\\s+/g, ' ').trim(),
+                    className: root.getAttribute('class') || '',
+                    info,
+                };
+            }""",
+            {"action": action, "selectors": selectors},
+        )
+        return state if isinstance(state, dict) else {"found": False, "active": False}
+    except Exception:
+        return {"found": False, "active": False}
+
+
+async def _click_kuaishou_action(page: Any, action: str) -> bool:
+    before = await _kuaishou_action_state(page, action)
+    if before.get("active"):
+        return False
+    point = await _find_kuaishou_action_point(page, action)
+    if not point:
+        return False
+    await _human_delay(page, 250, 1100)
+    try:
+        await page.mouse.click(point["x"], point["y"])
+        await _human_delay(page, 900, 2200)
+        after = await _kuaishou_action_state(page, action)
+        if action == "follow":
+            return bool(after.get("active"))
+        return bool(after.get("active"))
+    except Exception:
+        return False
+
+
+async def _browse_kuaishou_comments(page: Any) -> bool:
+    try:
+        if not (await _kuaishou_action_state(page, "comment")).get("commentOpen"):
+            if not await _click_kuaishou_action(page, "comment"):
+                return False
+        for _ in range(random.randint(1, 3)):
+            await page.mouse.wheel(0, random.randint(260, 760))
+            await _human_delay(page, 900, 2200)
+        return True
+    except Exception:
+        return False
+
+
+async def _send_kuaishou_comment(page: Any, text: str) -> bool:
+    try:
+        if not (await _kuaishou_action_state(page, "comment")).get("commentOpen"):
+            if not await _click_kuaishou_action(page, "comment"):
+                return False
+            await _human_delay(page, 700, 1600)
+        input_point = await page.evaluate(
+            """() => {
+                const selectors = [
+                    '.comment-input input[placeholder*="说点什么"]',
+                    '.comment-input input[placeholder*="评论"]',
+                    '.input-area input[placeholder*="说点什么"]',
+                    'textarea[placeholder*="评论"]',
+                    'input[placeholder*="评论"]',
+                    'textarea[placeholder*="说点什么"]',
+                    'input[placeholder*="说点什么"]',
+                    '[contenteditable="true"]'
+                ];
+                const candidates = selectors
+                    .flatMap((selector) => Array.from(document.querySelectorAll(selector)))
+                    .map((element) => {
+                        const rect = element.getBoundingClientRect();
+                        const text = [
+                            element.getAttribute('placeholder') || '',
+                            element.getAttribute('aria-label') || '',
+                            element.textContent || ''
+                        ].join(' ');
+                        return { element, rect, text };
+                    })
+                    .filter(({ rect, text }) => rect.width > 20 && rect.height > 12 && /评论|说点什么/.test(text))
+                    .sort((a, b) => b.rect.bottom - a.rect.bottom || b.rect.width - a.rect.width);
+                const target = candidates[0]?.element;
+                if (!target) return null;
+                const rect = target.getBoundingClientRect();
+                return { x: rect.left + Math.min(rect.width / 2, 90), y: rect.top + rect.height / 2 };
+            }"""
+        )
+        if not input_point:
+            return False
+        await _human_delay(page, 250, 1000)
+        await page.mouse.click(float(input_point["x"]), float(input_point["y"]))
+        await _human_delay(page, 450, 1300)
+        await page.keyboard.type(text, delay=_typing_delay())
+        await _human_delay(page, 500, 1500)
+        sent = bool(await page.evaluate(
+            """() => {
+                const visible = (el) => {
+                    const style = window.getComputedStyle(el);
+                    const rect = el.getBoundingClientRect();
+                    return style.visibility !== 'hidden' && style.display !== 'none' &&
+                        Number(style.opacity || 1) > 0 && rect.width > 8 && rect.height > 8;
+                };
+                const selectors = [
+                    '.comment-input .send-btn',
+                    '.input-area .send-btn',
+                    '.send-btn',
+                    'button',
+                    '[role="button"]',
+                    'div',
+                    'span'
+                ];
+                const candidates = selectors.flatMap((selector) => Array.from(document.querySelectorAll(selector)))
+                    .filter(visible)
+                    .map((element) => {
+                        const rect = element.getBoundingClientRect();
+                        const text = (element.innerText || element.textContent || '').trim();
+                        const cls = String(element.className || '');
+                        return { element, rect, text, cls };
+                    })
+                    .filter(({ rect, text, cls }) => {
+                        if (rect.left < window.innerWidth * 0.65 || rect.top < window.innerHeight * 0.70) return false;
+                        return text === '发送' || /send-btn/i.test(cls);
+                    })
+                    .sort((a, b) => b.rect.left - a.rect.left || b.rect.bottom - a.rect.bottom);
+                const target = candidates[0]?.element;
+                if (!target) return false;
+                target.click();
+                return true;
+            }"""
+        ))
+        await _human_delay(page, 1200, 2600)
+        return bool(sent)
+    except Exception:
+        return False
+
+
+async def _assist_kuaishou_actions(page: Any, rules: Dict[str, Any], counts: Dict[str, int], record_id: str = "") -> None:
+    active_stage = str(rules.get("active_stage") or "1_3")
+    stage_rule = _stage_rule_for_platform(rules, "kuaishou", active_stage)
+    suggestions = stage_rule.get("suggestions") or rules.get("suggestions") or {}
+    probabilities = stage_rule.get("probabilities") or rules.get("probabilities") or {}
+
+    if suggestions.get("like") and _should_act(probabilities.get("like")):
+        if await _click_kuaishou_action(page, "like"):
+            counts["like"] = counts.get("like", 0) + 1
+            _persist_action_counts(record_id, counts)
+
+    if suggestions.get("favorite") and _should_act(probabilities.get("favorite")):
+        if await _click_kuaishou_action(page, "favorite"):
+            counts["favorite"] = counts.get("favorite", 0) + 1
+            _persist_action_counts(record_id, counts)
+
+    if suggestions.get("follow") and _should_act(probabilities.get("follow")):
+        if await _click_kuaishou_action(page, "follow"):
+            counts["follow"] = counts.get("follow", 0) + 1
+            _persist_action_counts(record_id, counts)
+
+    comment_text = _choose_comment(rules)
+    commented = False
+    if comment_text and suggestions.get("comment") and _should_act(probabilities.get("comment")):
+        if await _send_kuaishou_comment(page, comment_text):
+            counts["comment"] = counts.get("comment", 0) + 1
+            _persist_action_counts(record_id, counts)
+            commented = True
+
+    if not commented and suggestions.get("browse_comment") and _should_act(probabilities.get("browse_comment")):
+        await _browse_kuaishou_comments(page)
+
+
+async def _assist_actions(page: Any, rules: Dict[str, Any], counts: Dict[str, int], record_id: str = "") -> None:
     active_stage = str(rules.get("active_stage") or "1_3")
     stage_rule = _stage_rule_for_platform(rules, "douyin", active_stage)
     suggestions = stage_rule.get("suggestions") or rules.get("suggestions") or {}
@@ -2441,16 +3487,19 @@ async def _assist_actions(page: Any, rules: Dict[str, Any], counts: Dict[str, in
         clicked = await _click_action_and_confirm(page, "like", 0.490)
         if clicked:
             counts["like"] = counts.get("like", 0) + 1
+            _persist_action_counts(record_id, counts)
 
     if suggestions.get("favorite") and _should_act(probabilities.get("favorite")):
         clicked = await _click_action_and_confirm(page, "favorite", 0.687)
         if clicked:
             counts["favorite"] = counts.get("favorite", 0) + 1
+            _persist_action_counts(record_id, counts)
 
     if suggestions.get("follow") and _should_act(probabilities.get("follow")):
         clicked = await _click_action_and_confirm(page, "follow", 0.417)
         if clicked:
             counts["follow"] = counts.get("follow", 0) + 1
+            _persist_action_counts(record_id, counts)
 
     comment_text = _choose_comment(rules)
     commented = False
@@ -2458,6 +3507,7 @@ async def _assist_actions(page: Any, rules: Dict[str, Any], counts: Dict[str, in
         opened = await _open_comment_panel(page)
         if opened and await _send_comment_in_panel(page, comment_text):
             counts["comment"] = counts.get("comment", 0) + 1
+            _persist_action_counts(record_id, counts)
             commented = True
 
     if not commented and suggestions.get("browse_comment") and _should_act(probabilities.get("browse_comment")):
@@ -2564,6 +3614,166 @@ async def _check_and_handle_verification(
         raise RuntimeError("手机验证等待超时，养号已停止")
 
 
+async def _execute_kuaishou_warmup(
+    *,
+    page: Any,
+    record_id: str,
+    rules: Dict[str, Any],
+    keyword_list: List[str],
+    keyword: str,
+    deadline: float,
+    counts: Dict[str, int],
+    min_watch: int,
+    max_watch: int,
+    min_switch_swipes: int,
+    max_switch_swipes: int,
+    timing: Dict[str, Any],
+) -> None:
+    keyword_index = max(0, keyword_list.index(keyword)) if keyword in keyword_list else 0
+    videos_in_keyword = 0
+    switch_after = random.randint(min_switch_swipes, max_switch_swipes)
+    seen_video_signatures: set[str] = set()
+    qualified_watch_seconds = max(0, _safe_int(timing.get("qualified_watch_seconds"), 0))
+
+    _update_record_fields(record_id, content_note=f"已进入快手，正在搜索：{keyword}")
+    search_done = await _search_kuaishou_keyword(page, keyword, record_id=record_id)
+    if not search_done:
+        raise RuntimeError("未能打开快手主站，请检查账号登录状态或页面是否正常加载")
+    if not await _confirm_kuaishou_login_ready(page, keyword, record_id=record_id):
+        raise RuntimeError("快手主站未登录，请重新添加账号并完成主站扫码")
+    await _human_delay(page, 1200, 2600)
+
+    opened_first = await _open_kuaishou_video_from_search(page, 0, record_id=record_id)
+    if not opened_first:
+        _update_record_fields(record_id, content_note="快手搜索页暂未打开视频，正在切换到推荐页重试")
+        await _goto_with_retry(
+            page,
+            PLATFORM_HOME_URLS["kuaishou"],
+            record_id=record_id,
+            wait_until="domcontentloaded",
+            timeout=45000,
+            attempts=2,
+        )
+        await _human_delay(page, 3000, 6500)
+        opened_first = await _open_kuaishou_video_from_search(page, 0, record_id=record_id) or await _is_kuaishou_video_page(page)
+    if not opened_first:
+        raise RuntimeError("已打开快手页面，但未能进入具体视频播放页")
+
+    while time.monotonic() < deadline:
+        if _record_status(record_id) == "cancelled":
+            _update_record_fields(record_id, status="cancelled", summary="用户已停止自动辅助执行", finished_at=_now())
+            return
+        abnormal_reason = await _kuaishou_abnormal_page_reason(page)
+        if abnormal_reason:
+            raise RuntimeError(abnormal_reason)
+        if not await _is_kuaishou_video_page(page):
+            reopened = await _open_kuaishou_video_from_search(page, videos_in_keyword, record_id=record_id)
+            if not reopened:
+                await _goto_with_retry(
+                    page,
+                    PLATFORM_HOME_URLS["kuaishou"],
+                    record_id=record_id,
+                    wait_until="domcontentloaded",
+                    timeout=45000,
+                    attempts=2,
+                )
+                await _human_delay(page, 2600, 5600)
+                reopened = await _open_kuaishou_video_from_search(page, 0, record_id=record_id) or await _is_kuaishou_video_page(page)
+            if not reopened:
+                raise RuntimeError("当前停留在快手列表页，未进入视频播放页，已停止防止假刷")
+            abnormal_reason = await _kuaishou_abnormal_page_reason(page)
+            if abnormal_reason:
+                raise RuntimeError(abnormal_reason)
+
+        blocked_keyword = await _page_contains_blocked_keyword(page, rules)
+        if blocked_keyword:
+            watch_seconds = _next_watch_seconds(min_watch, max_watch, deadline)
+            if watch_seconds <= 0:
+                break
+            if await _kuaishou_current_video_seen(page, seen_video_signatures):
+                _update_record_fields(record_id, content_note="当前快手视频已计入浏览，正在切换下一个视频")
+                await _advance_kuaishou_video(page)
+                continue
+            _update_record_fields(
+                record_id,
+                content_note=(
+                    f"当前快手内容命中黑名单关键词「{blocked_keyword}」，"
+                    f"按配置停留 {watch_seconds} 秒后跳过互动并切换下一个视频"
+                ),
+            )
+            counted_views = await _watch_kuaishou_with_view_tracking(
+                page,
+                seconds=watch_seconds,
+                record_id=record_id,
+                counts=counts,
+                seen_signatures=seen_video_signatures,
+                qualified_watch_seconds=qualified_watch_seconds,
+                keyword=keyword,
+                blocked_keyword=blocked_keyword,
+            )
+            await _human_delay(page, 300, 1500)
+            await _advance_kuaishou_video(page)
+            videos_in_keyword += max(1, counted_views)
+        else:
+            watch_seconds = _next_watch_seconds(min_watch, max_watch, deadline)
+            if watch_seconds <= 0:
+                break
+            if await _kuaishou_current_video_seen(page, seen_video_signatures):
+                _update_record_fields(record_id, content_note="当前快手视频已计入浏览，正在切换下一个视频")
+                await _advance_kuaishou_video(page)
+                continue
+            _update_record_fields(
+                record_id,
+                content_note=f"正在用关键词「{keyword}」辅助观看第 {counts.get('view', 0) + 1} 个快手视频，预计停留 {watch_seconds} 秒",
+            )
+            counted_views = await _watch_kuaishou_with_view_tracking(
+                page,
+                seconds=watch_seconds,
+                record_id=record_id,
+                counts=counts,
+                seen_signatures=seen_video_signatures,
+                qualified_watch_seconds=qualified_watch_seconds,
+                keyword=keyword,
+            )
+            await _human_delay(page, 300, 1500)
+            if counted_views > 0:
+                await _assist_kuaishou_actions(page, rules, counts, record_id=record_id)
+                _update_record_fields(record_id, action_counts=counts)
+            await _check_and_handle_verification(page, record_id, deadline)
+            videos_in_keyword += max(1, counted_views)
+
+        if videos_in_keyword >= switch_after and len(keyword_list) > 1 and time.monotonic() < deadline:
+            keyword_index = (keyword_index + 1) % len(keyword_list)
+            keyword = keyword_list[keyword_index]
+            videos_in_keyword = 0
+            switch_after = random.randint(min_switch_swipes, max_switch_swipes)
+            _update_record_fields(record_id, content_note=f"达到换词滑动数，正在切换快手关键词：{keyword}")
+            await _search_kuaishou_keyword(page, keyword, record_id=record_id)
+            await _human_delay(page, 1200, 2600)
+            opened = await _open_kuaishou_video_from_search(page, 0, record_id=record_id)
+            if not opened:
+                _update_record_fields(record_id, content_note=f"关键词「{keyword}」暂未打开快手视频，切换到推荐页继续")
+                await _goto_with_retry(
+                    page,
+                    PLATFORM_HOME_URLS["kuaishou"],
+                    record_id=record_id,
+                    wait_until="domcontentloaded",
+                    timeout=45000,
+                    attempts=2,
+                )
+                await _human_delay(page, 2600, 5600)
+                await _open_kuaishou_video_from_search(page, 0, record_id=record_id)
+            continue
+
+        advanced = await _advance_kuaishou_video(page)
+        if not advanced:
+            try:
+                await page.mouse.wheel(0, random.randint(650, 1300))
+            except Exception:
+                pass
+            await _human_delay(page, 900, 2400)
+
+
 async def _execute_xiaohongshu_warmup(
     *,
     page: Any,
@@ -2633,7 +3843,7 @@ async def _execute_xiaohongshu_warmup(
             except Exception:
                 pass
             await page.wait_for_timeout(max(1, watch_seconds - half_wait) * 1000)
-            await _assist_xiaohongshu_actions(page, rules, counts)
+            await _assist_xiaohongshu_actions(page, rules, counts, record_id=record_id)
             _update_record_fields(record_id, action_counts=counts)
             _update_record_fields(record_id, content_note=f"已观看小红书笔记，正在关闭详情并返回搜索结果页：关键词「{keyword}」")
             closed = await _close_xiaohongshu_note_detail(page)
@@ -2672,6 +3882,7 @@ async def _execute_warmup_record(record_id: str) -> None:
     context = None
     playwright = None
     keep_browser_for_debug = False
+    counts: Dict[str, int] = {}
     try:
         store = _load_store()
         record = _find_by_id(store["records"], record_id)
@@ -2735,14 +3946,14 @@ async def _execute_warmup_record(record_id: str) -> None:
             warmup_day=warmup_day,
             stage_label=_stage_label(active_stage, warmup_day),
             summary=summary,
-            content_note="正在打开创作者中心",
+            content_note=f"正在打开{PLATFORM_LABELS.get(platform, platform)}养号入口",
         )
 
         playwright = await async_playwright().start()
         warmup_launch_kwargs = _build_warmup_launch_kwargs()
         warmup_browser_name = "系统 Chrome" if warmup_launch_kwargs.get("executable_path") else "内置 Chromium"
         logger.info(f"[AccountWarmup] browser={warmup_browser_name} launch={warmup_launch_kwargs}")
-        _update_record_fields(record_id, content_note=f"正在使用{warmup_browser_name}打开创作者中心")
+        _update_record_fields(record_id, content_note=f"正在使用{warmup_browser_name}打开{PLATFORM_LABELS.get(platform, platform)}养号入口")
         browser, context, _, _ = await create_context_with_policy(
             playwright,
             platform=platform,
@@ -2765,6 +3976,32 @@ async def _execute_warmup_record(record_id: str) -> None:
         keyword_index = max(0, keyword_list.index(keyword)) if keyword in keyword_list else 0
         videos_in_keyword = 0
         switch_after = random.randint(min_switch_swipes, max_switch_swipes)
+
+        if platform == "kuaishou":
+            _update_record_fields(record_id, content_note="正在打开快手主站")
+            await _execute_kuaishou_warmup(
+                page=page,
+                record_id=record_id,
+                rules=rules,
+                keyword_list=keyword_list,
+                keyword=keyword,
+                deadline=deadline,
+                counts=counts,
+                min_watch=min_watch,
+                max_watch=max_watch,
+                min_switch_swipes=min_switch_swipes,
+                max_switch_swipes=max_switch_swipes,
+                timing=timing,
+            )
+            _update_record_fields(
+                record_id,
+                status="finished",
+                action_counts=counts,
+                summary="自动辅助执行完成",
+                content_note=f"完成快手浏览 {counts.get('view', 0)} 次",
+                finished_at=_now(),
+            )
+            return
 
         if platform == "xiaohongshu":
             _update_record_fields(record_id, content_note="正在打开小红书搜索页")
@@ -2871,7 +4108,7 @@ async def _execute_warmup_record(record_id: str) -> None:
             )
             await _watch_with_natural_motion(page, watch_seconds)
             await _human_delay(page, 300, 1500)
-            await _assist_actions(page, rules, counts)
+            await _assist_actions(page, rules, counts, record_id=record_id)
             _update_record_fields(record_id, action_counts=counts)
             await _check_and_handle_verification(page, record_id, deadline)
             videos_in_keyword += 1
@@ -2950,6 +4187,7 @@ async def _execute_warmup_record(record_id: str) -> None:
             record_id,
             status="failed",
             summary="自动辅助执行失败",
+            action_counts=counts,
             content_note=f"{exc}{screenshot_note}；浏览器将保留 3 分钟方便查看卡住位置",
             finished_at=_now(),
         )
@@ -3146,7 +4384,7 @@ async def create_binding(payload: BindingPayload) -> Dict[str, Any]:
 
     account = next((item for item in _warmup_accounts() if item["account_id"] == payload.account_id), None)
     if not account:
-        raise HTTPException(status_code=400, detail="只能关联已绑定的抖音或小红书账号")
+        raise HTTPException(status_code=400, detail="只能关联已成功登录的抖音、小红书或快手账号")
 
     for binding in store["bindings"]:
         if binding.get("account_id") == payload.account_id:

@@ -9,6 +9,73 @@ $redis = Join-Path $backend "Redis\redis-server.exe"
 $logs = Join-Path $root "logs\startup"
 New-Item -ItemType Directory -Force -Path $logs | Out-Null
 
+function Test-SynapseDataPayload([string]$DataDir) {
+  $database = Join-Path $DataDir "db\database.db"
+
+  if ((Test-Path $database) -and ((Get-Item $database).Length -gt 262144)) {
+    return $true
+  }
+  return $false
+}
+
+function Resolve-AppDataSynapseDataDir {
+  $candidates = @()
+  if ($env:APPDATA -and (Test-Path $env:APPDATA)) {
+    $candidates += Get-ChildItem $env:APPDATA -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+      $_.FullName
+      Join-Path $_.FullName "data"
+    }
+  }
+
+  $bestCandidate = $null
+  $bestSize = 0
+  foreach ($candidate in $candidates) {
+    if (-not $candidate) {
+      continue
+    }
+    $database = Join-Path $candidate "db\database.db"
+    if ((Test-Path $database) -and ((Get-Item $database).Length -gt $bestSize)) {
+      $bestCandidate = $candidate
+      $bestSize = (Get-Item $database).Length
+    }
+  }
+
+  if ($bestSize -gt 262144) {
+    return $bestCandidate
+  }
+  return $null
+}
+
+function Copy-SynapseDataPayloadIfNeeded([string]$SourceDir, [string]$TargetDir) {
+  if (-not (Test-Path $SourceDir)) {
+    return
+  }
+  if (-not (Test-SynapseDataPayload $SourceDir)) {
+    return
+  }
+  $sourceDatabase = Join-Path $SourceDir "db\database.db"
+  $targetDatabase = Join-Path $TargetDir "db\database.db"
+  $sourceSize = (Get-Item $sourceDatabase).Length
+  $targetSize = 0
+  if (Test-Path $targetDatabase) {
+    $targetSize = (Get-Item $targetDatabase).Length
+  }
+  if ($targetSize -ge $sourceSize) {
+    return
+  }
+
+  Write-Host "[INFO] Restoring local development data: $SourceDir -> $TargetDir"
+  foreach ($name in @("db", "cookiesFile", "fingerprints", "browser_profiles", "videoFile", "uploads")) {
+    $source = Join-Path $SourceDir $name
+    if (-not (Test-Path $source)) {
+      continue
+    }
+    $target = Join-Path $TargetDir $name
+    New-Item -ItemType Directory -Force -Path $target | Out-Null
+    Copy-Item -Path (Join-Path $source "*") -Destination $target -Recurse -Force -ErrorAction SilentlyContinue
+  }
+}
+
 function Test-ListeningPort([int]$Port) {
   return [bool](Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue)
 }
@@ -60,8 +127,12 @@ function Stop-SynapsePortOwner([int]$Port) {
 function Stop-SynapseElectron {
   $desktopLower = $desktop.ToLowerInvariant()
   $targets = Get-CimInstance Win32_Process | Where-Object {
-    $_.Name -eq "electron.exe" -and
-    ([string]$_.CommandLine).ToLowerInvariant().Contains($desktopLower)
+    $cmd = ([string]$_.CommandLine).ToLowerInvariant()
+    $exe = ([string]$_.ExecutablePath).ToLowerInvariant()
+    $inDesktop = $cmd.Contains($desktopLower) -or $exe.Contains($desktopLower)
+    $isDevElectron = $_.Name -eq "electron.exe"
+    $isPackagedRuntime = $cmd.Contains("win-unpacked") -or $exe.Contains("win-unpacked")
+    $inDesktop -and ($isDevElectron -or $isPackagedRuntime)
   } | Select-Object -ExpandProperty ProcessId -Unique
 
   foreach ($targetPid in $targets) {
@@ -131,7 +202,7 @@ $env:PYTHONUTF8 = "1"
 $env:PYTHONIOENCODING = "utf-8"
 $env:SYNAPSE_APP_ROOT = $root
 if (-not $env:SYNAPSE_DATA_DIR) {
-  $env:SYNAPSE_DATA_DIR = Join-Path $env:APPDATA "数智自动化平台\data"
+  $env:SYNAPSE_DATA_DIR = $backend
 }
 $env:PLAYWRIGHT_BROWSERS_PATH = Join-Path $root "browsers"
 $env:PLAYWRIGHT_AUTO_INSTALL = "0"
@@ -149,6 +220,11 @@ Stop-SynapsePortOwner 3000
 Stop-SynapsePortOwner 7000
 Stop-SynapsePortOwner 7001
 Start-Sleep -Seconds 1
+
+$legacyDataDir = Resolve-AppDataSynapseDataDir
+if ($legacyDataDir) {
+  Copy-SynapseDataPayloadIfNeeded $legacyDataDir $env:SYNAPSE_DATA_DIR
+}
 
 if (-not (Test-ListeningPort 6379)) {
   Start-Process -FilePath $redis -ArgumentList @("--port", "6379") -WorkingDirectory $backend -WindowStyle Hidden -RedirectStandardOutput (Join-Path $logs "redis.out.log") -RedirectStandardError (Join-Path $logs "redis.err.log")

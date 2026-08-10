@@ -160,13 +160,19 @@ async def startup_event():
             pass
 
         if not old_path.exists():
-            # If data was previously moved to LOCALAPPDATA, move it back when using project data dir.
-            alt_root = os.getenv("LOCALAPPDATA")
-            if alt_root:
-                alt_path = Path(alt_root) / "SynapseAutomation" / "data" / old_path.name
+            # If data was previously moved outside the repo, restore it when using project data dir.
+            alt_paths = []
+            local_root = os.getenv("LOCALAPPDATA")
+            if local_root:
+                alt_paths.append(Path(local_root) / "SynapseAutomation" / "data" / old_path.name)
+            appdata_root = os.getenv("APPDATA")
+            if appdata_root:
+                alt_paths.append(Path(appdata_root) / "数智自动化平台" / "data" / old_path.name)
+
+            for alt_path in alt_paths:
                 if alt_path.exists() and not new_path.exists():
                     new_path.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.move(str(alt_path), str(new_path))
+                    shutil.copytree(str(alt_path), str(new_path), dirs_exist_ok=True)
                     logger.info(f"[Data] Restored {label}: {alt_path} -> {new_path}")
                     return
             new_path.mkdir(parents=True, exist_ok=True)

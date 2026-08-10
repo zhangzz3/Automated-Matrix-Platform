@@ -98,7 +98,7 @@ type Persona = {
   updated_at: string
 }
 
-type WarmupPlatform = "douyin" | "xiaohongshu"
+type WarmupPlatform = "douyin" | "xiaohongshu" | "kuaishou"
 
 type WarmupAccount = {
   account_id: string
@@ -144,6 +144,7 @@ type WarmupRecord = {
   action_counts: Record<string, number>
   started_at: string
   finished_at?: string
+  updated_at?: string
 }
 
 type Summary = {
@@ -169,7 +170,7 @@ const warmupSectionLabels: Record<WarmupSection, { title: string; description: s
   },
   bindings: {
     title: "账号关联",
-    description: "把抖音和小红书账号绑定到不同人设，形成独立执行策略",
+    description: "把抖音、小红书和快手账号绑定到不同人设，形成独立执行策略",
   },
   operate: {
     title: "养号操作",
@@ -268,9 +269,32 @@ const stageRuleLabels = [
   { key: "douyin_4_7", group: "抖音账号养号规则", label: "4-7 天预览规则" },
   { key: "xiaohongshu_1_3", group: "小红书账号养号规则", label: "1-3 天预览规则" },
   { key: "xiaohongshu_4_7", group: "小红书账号养号规则", label: "4-7 天预览规则" },
+  { key: "kuaishou_1_3", group: "快手账号养号规则", label: "1-3 天预览规则" },
+  { key: "kuaishou_4_7", group: "快手账号养号规则", label: "4-7 天预览规则" },
 ] as const
 
 type StageRuleKey = (typeof stageRuleLabels)[number]["key"]
+
+const platformStageRuleGroups = [
+  {
+    key: "douyin",
+    title: "抖音账号养号策略",
+    description: "抖音账号执行养号任务时，只读取这里配置的两个阶段规则。",
+    stages: [stageRuleLabels[0], stageRuleLabels[1]],
+  },
+  {
+    key: "xiaohongshu",
+    title: "小红书账号养号策略",
+    description: "小红书账号执行养号任务时，只读取这里配置的两个阶段规则。",
+    stages: [stageRuleLabels[2], stageRuleLabels[3]],
+  },
+  {
+    key: "kuaishou",
+    title: "快手账号养号策略",
+    description: "快手账号执行养号任务时，只读取这里配置的两个阶段规则。",
+    stages: [stageRuleLabels[4], stageRuleLabels[5]],
+  },
+] as const
 
 function cloneDefaultStageRule(): StageRuleForm {
   return { ...defaultStageRule }
@@ -551,12 +575,21 @@ function firstText(items?: string[], fallback = "-") {
 const platformLabels: Record<WarmupPlatform, string> = {
   douyin: "抖音",
   xiaohongshu: "小红书",
+  kuaishou: "快手",
 }
 
 const recordPageSizeOptions = [10, 20, 50]
 
 function platformLabel(platform?: string) {
   return platformLabels[(platform as WarmupPlatform) || "douyin"] || platform || "未知平台"
+}
+
+function platformBadgeClass(platform?: WarmupPlatform | string) {
+  return cn(
+    "bg-cyan-500/15 text-cyan-200",
+    platform === "xiaohongshu" && "bg-rose-500/15 text-rose-200",
+    platform === "kuaishou" && "bg-amber-500/15 text-amber-200",
+  )
 }
 
 function chipList(items?: string[]) {
@@ -592,6 +625,8 @@ function AccountWarmupPageContent() {
     douyin_4_7: cloneDefaultStageRule(),
     xiaohongshu_1_3: cloneDefaultStageRule(),
     xiaohongshu_4_7: cloneDefaultStageRule(),
+    kuaishou_1_3: cloneDefaultStageRule(),
+    kuaishou_4_7: cloneDefaultStageRule(),
   })
   const [bindingAccountIds, setBindingAccountIds] = useState<string[]>([])
   const [bindingPersona, setBindingPersona] = useState("")
@@ -652,17 +687,47 @@ function AccountWarmupPageContent() {
     }
   }, [toast])
 
+  const refreshRecords = useCallback(async () => {
+    try {
+      const [summaryRes, recordRes] = await Promise.all([
+        api<{ data: Summary }>("summary"),
+        api<{ data: WarmupRecord[] }>("records"),
+      ])
+      setSummary(summaryRes.data)
+      setRecords(recordRes.data || [])
+    } catch (error) {
+      console.warn("刷新养号记录失败", error)
+    }
+  }, [])
+
   useEffect(() => {
     loadAll()
   }, [loadAll])
 
+  const runningRecordKey = useMemo(
+    () =>
+      records
+        .filter((record) => record.status === "running" || isQueuedRecord(record))
+        .map((record) => `${record.id}:${record.updated_at || record.started_at || ""}`)
+        .join("|"),
+    [records],
+  )
+
   useEffect(() => {
-    if (!records.some((record) => record.status === "running" || isQueuedRecord(record))) return
+    if (!runningRecordKey) return
     const timer = window.setInterval(() => {
-      loadAll()
-    }, 5000)
+      refreshRecords()
+    }, 1500)
     return () => window.clearInterval(timer)
-  }, [loadAll, records])
+  }, [refreshRecords, runningRecordKey])
+
+  useEffect(() => {
+    if (!detailRecord) return
+    const latest = records.find((record) => record.id === detailRecord.id)
+    if (latest && latest !== detailRecord) {
+      setDetailRecord(latest)
+    }
+  }, [detailRecord, records])
 
   const selectedStartBindings = useMemo(
     () => bindings.filter((item) => selectedStartBindingIds.includes(item.id)),
@@ -836,6 +901,7 @@ function AccountWarmupPageContent() {
       activeBindings: bindings.filter((binding) => binding.enabled).length,
       douyinBindings: bindings.filter((binding) => binding.platform === "douyin").length,
       xhsBindings: bindings.filter((binding) => binding.platform === "xiaohongshu").length,
+      kuaishouBindings: bindings.filter((binding) => binding.platform === "kuaishou").length,
       recentRecords: records.slice(0, 5),
     }
   }, [bindings, records])
@@ -856,6 +922,8 @@ function AccountWarmupPageContent() {
       douyin_4_7: cloneDefaultStageRule(),
       xiaohongshu_1_3: cloneDefaultStageRule(),
       xiaohongshu_4_7: cloneDefaultStageRule(),
+      kuaishou_1_3: cloneDefaultStageRule(),
+      kuaishou_4_7: cloneDefaultStageRule(),
     })
   }
 
@@ -1193,6 +1261,7 @@ function AccountWarmupPageContent() {
               <CardContent className="space-y-3 text-sm">
                 <RuleRow label="抖音账号">{dashboard.douyinBindings} 个关联</RuleRow>
                 <RuleRow label="小红书账号">{dashboard.xhsBindings} 个关联</RuleRow>
+                <RuleRow label="快手账号">{dashboard.kuaishouBindings} 个关联</RuleRow>
               </CardContent>
             </Card>
           </div>
@@ -1357,7 +1426,7 @@ function AccountWarmupPageContent() {
               <DialogContent className="max-h-[90vh] max-w-5xl overflow-y-auto" onInteractOutside={(event) => event.preventDefault()}>
                 <DialogHeader>
                   <DialogTitle>{editingPersona ? "编辑人设" : "增加人设"}</DialogTitle>
-                  <DialogDescription>{editingPersona ? "修改后会覆盖当前人设配置，已关联账号会继续使用这套规则。" : "填写基础信息、文案库和抖音/小红书不同阶段规则。"}</DialogDescription>
+                  <DialogDescription>{editingPersona ? "修改后会覆盖当前人设配置，已关联账号会继续使用这套规则。" : "填写基础信息、文案库和抖音/小红书/快手不同阶段规则。"}</DialogDescription>
                 </DialogHeader>
                 <PersonaFormFields form={form} setForm={setForm} stageRules={stageRules} updateStageRule={updateStageRule} />
                 <DialogFooter>
@@ -1514,12 +1583,7 @@ function AccountWarmupPageContent() {
                     {pagedBindings.map((binding) => (
                       <TableRow key={binding.id}>
                         <TableCell>
-                          <Badge
-                            className={cn(
-                              "bg-cyan-500/15 text-cyan-200",
-                              binding.platform === "xiaohongshu" && "bg-rose-500/15 text-rose-200",
-                            )}
-                          >
+                          <Badge className={platformBadgeClass(binding.platform)}>
                             {platformLabel(binding.platform)}
                           </Badge>
                         </TableCell>
@@ -1724,12 +1788,7 @@ function AccountWarmupPageContent() {
                       return (
                         <TableRow key={binding.id}>
                           <TableCell>
-                            <Badge
-                              className={cn(
-                                "bg-cyan-500/15 text-cyan-200",
-                                binding.platform === "xiaohongshu" && "bg-rose-500/15 text-rose-200",
-                              )}
-                            >
+                            <Badge className={platformBadgeClass(binding.platform)}>
                               {platformLabel(binding.platform)}
                             </Badge>
                           </TableCell>
@@ -2108,15 +2167,28 @@ function PersonaFormFields({
         <Textarea value={form.blocked} onChange={(event) => setForm({ ...form, blocked: event.target.value })} rows={3} />
       </Field>
       <div className="space-y-5">
-        {stageRuleLabels.map((stage) => (
-          <StageRuleEditor
-            key={stage.key}
-            group={stage.group}
-            label={stage.label}
-            rule={stageRules[stage.key]}
-            defaultOpen={false}
-            onChange={(updates) => updateStageRule(stage.key, updates)}
-          />
+        <div className="text-base font-semibold text-white">平台养号策略</div>
+        {platformStageRuleGroups.map((platformGroup) => (
+          <section key={platformGroup.key} className="space-y-3 rounded-lg border border-white/10 bg-white/[0.025] p-4">
+            <div className="flex flex-col gap-2 md:flex-row md:items-center md:justify-between">
+              <div>
+                <div className="text-sm font-semibold text-white">{platformGroup.title}</div>
+                <div className="mt-1 text-xs text-white/45">{platformGroup.description}</div>
+              </div>
+              <Badge className={platformBadgeClass(platformGroup.key)}>{platformLabel(platformGroup.key)}</Badge>
+            </div>
+            <div className="grid gap-3 xl:grid-cols-2">
+              {platformGroup.stages.map((stage) => (
+                <StageRuleEditor
+                  key={stage.key}
+                  label={stage.label}
+                  rule={stageRules[stage.key]}
+                  defaultOpen={false}
+                  onChange={(updates) => updateStageRule(stage.key, updates)}
+                />
+              ))}
+            </div>
+          </section>
         ))}
       </div>
     </div>
@@ -2140,29 +2212,36 @@ function PersonaDetail({ persona }: { persona: Persona }) {
       <RuleRow label="预设评论">{chipList(persona.rules?.copy_library?.comment_templates)}</RuleRow>
       <RuleRow label="搜索关键词">{chipList(persona.rules?.copy_library?.search_keywords)}</RuleRow>
       <RuleRow label="黑名单关键词">{chipList(persona.rules?.copy_library?.blocked_keywords)}</RuleRow>
-      {stageRuleLabels.map((stage) => (
-        <StageRuleSummary key={stage.key} group={stage.group} label={stage.label} rule={persona.rules?.rule_sets?.[stage.key]} />
+      {platformStageRuleGroups.map((platformGroup) => (
+        <section key={platformGroup.key} className="space-y-2 rounded-lg border border-white/10 bg-white/[0.025] p-3">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-sm font-semibold text-white">{platformGroup.title}</span>
+            <Badge className={platformBadgeClass(platformGroup.key)}>{platformLabel(platformGroup.key)}</Badge>
+          </div>
+          <div className="grid gap-2 xl:grid-cols-2">
+            {platformGroup.stages.map((stage) => (
+              <StageRuleSummary key={stage.key} label={stage.label} rule={persona.rules?.rule_sets?.[stage.key]} />
+            ))}
+          </div>
+        </section>
       ))}
     </div>
   )
 }
 
 function StageRuleEditor({
-  group,
   label,
   rule,
   defaultOpen,
   onChange,
 }: {
-  group: string
   label: string
   rule: StageRuleForm
   defaultOpen?: boolean
   onChange: (updates: Partial<StageRuleForm>) => void
 }) {
   return (
-    <section className="space-y-3">
-      <div className="text-sm font-semibold text-white">{group}</div>
+    <section>
       <details open={defaultOpen} className="rounded-lg border border-white/10 bg-white/[0.03]">
         <summary className="cursor-pointer border-b border-white/10 px-4 py-3 text-sm font-medium text-white/80">
           {label}
@@ -2211,7 +2290,7 @@ function StageRuleEditor({
   )
 }
 
-function StageRuleSummary({ group, label, rule }: { group: string; label: string; rule?: StageRule }) {
+function StageRuleSummary({ label, rule }: { label: string; rule?: StageRule }) {
   const suggestions = rule?.suggestions || {}
   const probabilities = rule?.probabilities || {}
   const timing = rule?.timing || {}
@@ -2222,7 +2301,6 @@ function StageRuleSummary({ group, label, rule }: { group: string; label: string
   return (
     <details className="group rounded-lg border border-white/10 bg-black/20">
       <summary className="flex cursor-pointer list-none flex-wrap items-center gap-2 px-3 py-3">
-        <span className="text-sm font-semibold text-white">{group}</span>
         <Badge variant="outline" className="border-white/10 text-white/60">
           {label}
         </Badge>

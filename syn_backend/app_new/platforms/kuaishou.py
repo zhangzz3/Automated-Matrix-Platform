@@ -6,7 +6,7 @@ Playwright扫码实现
 """
 import asyncio
 import uuid
-from typing import Dict, Any
+from typing import Dict, Any, Optional
 
 from loguru import logger
 from utils.playwright_provider import async_playwright, Page
@@ -18,6 +18,9 @@ from ..session_manager import kuaishou_session_manager
 
 class KuaishouAdapter(PlatformAdapter):
     """快手登录适配器 (Playwright扫码)"""
+
+    MAIN_SITE_URL = "https://www.kuaishou.com/new-reco"
+    CREATOR_PROFILE_URL = "https://cp.kuaishou.com/profile"
 
     def __init__(self, config: Dict[str, Any] = None):
         super().__init__(config)
@@ -55,14 +58,12 @@ class KuaishouAdapter(PlatformAdapter):
                 "page": page
             })
 
-            # 访问快手创作者中心
-            await page.goto("https://cp.kuaishou.com/profile", timeout=60000)
+            # 快手主站登录态可以带通创作者中心；反过来不稳定。
+            # 先在主站扫码，保存时再回验创作者中心，确保后续养号和发布共用同一份状态。
+            await page.goto(self.MAIN_SITE_URL, timeout=60000, wait_until="domcontentloaded")
 
             # 尝试点击登录按钮
-            try:
-                await page.get_by_role("link", name="立即登录").click(timeout=3000)
-            except Exception:
-                pass
+            await self._open_main_site_login_panel(page)
 
             # 切换到扫码登录
             try:
@@ -74,18 +75,13 @@ class KuaishouAdapter(PlatformAdapter):
             await asyncio.sleep(2)
 
             # 提取二维码
-            img = page.get_by_role("img", name="qrcode")
-            src = await img.get_attribute("src") if await img.count() > 0 else None
-
-            if not src:
-                await asyncio.sleep(2)
-                src = await img.get_attribute("src") if await img.count() > 0 else None
+            src = await self._extract_qr_image(page)
 
             if src:
                 logger.info(f"[Kuaishou] QR code extracted: session={session_id[:8]}")
                 return QRCodeData(
                     session_id=session_id,
-                    qr_url="https://cp.kuaishou.com/profile",
+                    qr_url=self.MAIN_SITE_URL,
                     qr_image=src,
                     expires_in=300
                 )
@@ -99,7 +95,7 @@ class KuaishouAdapter(PlatformAdapter):
             logger.warning(f"[Kuaishou] QR not found, using screenshot: session={session_id[:8]}")
             return QRCodeData(
                 session_id=session_id,
-                qr_url="https://cp.kuaishou.com/profile",
+                qr_url=self.MAIN_SITE_URL,
                 qr_image=f"data:image/png;base64,{b64}",
                 expires_in=300
             )
@@ -114,7 +110,8 @@ class KuaishouAdapter(PlatformAdapter):
         轮询快手登录状态
 
         判断标准:
-        - URL为 cp.kuaishou.com/profile 且不含 'login'
+        - 主站 www.kuaishou.com 已经不再显示登录提示
+        - 再跳转 cp.kuaishou.com/profile 确认创作者中心可用
         """
         # ✅ 使用 SessionManager 获取会话（内存优先，Redis 兜底）
         session = kuaishou_session_manager.get_session(session_id)
@@ -125,16 +122,14 @@ class KuaishouAdapter(PlatformAdapter):
         context = session["context"]
 
         try:
-            # 检查URL状态
-            if "cp.kuaishou.com" in page.url and "login" not in page.url:
-                # ⚠️ 关键修复：登录成功后主动导航到 /profile 页面，确保能看到"快手号"文本
-                if "cp.kuaishou.com/profile" not in page.url:
-                    logger.info(f"[Kuaishou] Login detected, navigating to profile page")
-                    try:
-                        await page.goto("https://cp.kuaishou.com/profile", timeout=10000, wait_until="domcontentloaded")
-                        await asyncio.sleep(2)  # 等待页面加载
-                    except Exception as e:
-                        logger.warning(f"[Kuaishou] Navigate to profile failed: {e}")
+            main_ready = await self._confirm_main_site_login(page, context)
+            if main_ready:
+                creator_ready = await self._confirm_creator_center_login(page)
+                if not creator_ready:
+                    return LoginResult(
+                        status=LoginStatus.WAITING,
+                        message="快手主站已登录，正在等待创作者中心同步登录态"
+                    )
 
                 cookies_list = await context.cookies()
                 cookies_dict = {c["name"]: c["value"] for c in cookies_list}
@@ -154,7 +149,7 @@ class KuaishouAdapter(PlatformAdapter):
 
                 return LoginResult(
                     status=LoginStatus.CONFIRMED,
-                    message="Login successful",
+                    message="Login successful on Kuaishou main site and creator center",
                     cookies=cookies_dict,
                     user_info=user_info,
                     full_state=full_state
@@ -192,6 +187,101 @@ class KuaishouAdapter(PlatformAdapter):
         return False  # 需要Playwright
 
     # ========== Helper Methods ==========
+
+    async def _open_main_site_login_panel(self, page: Page) -> None:
+        """Open the www.kuaishou.com login panel when it is present."""
+        selectors = [
+            'text="立即 登录"',
+            'text="立即登录"',
+            'text="登录"',
+            '[class*="login"]:has-text("登录")',
+            'button:has-text("登录")',
+            'a:has-text("登录")',
+        ]
+        for selector in selectors:
+            try:
+                locator = page.locator(selector).first
+                if await locator.count() > 0:
+                    await locator.click(timeout=3000)
+                    await asyncio.sleep(1)
+                    return
+            except Exception:
+                continue
+
+    async def _extract_qr_image(self, page: Page) -> Optional[str]:
+        selectors = [
+            'img[alt*="二维码"]',
+            'img[alt*="qrcode" i]',
+            'img[src*="qrcode" i]',
+            'img[src^="data:image"]',
+            '[class*="qrcode" i] img',
+            '[class*="qr" i] img',
+            'img',
+        ]
+        for _ in range(3):
+            for selector in selectors:
+                try:
+                    locator = page.locator(selector).first
+                    if await locator.count() <= 0:
+                        continue
+                    src = await locator.get_attribute("src")
+                    if src:
+                        return src
+                except Exception:
+                    continue
+            await asyncio.sleep(1)
+        return None
+
+    async def _main_site_has_login_prompt(self, page: Page) -> bool:
+        try:
+            text = await page.evaluate("""() => (document.body && document.body.innerText || '').slice(0, 3000)""")
+        except Exception:
+            return False
+        prompt_markers = (
+            "登录即可享受",
+            "立即 登录",
+            "立即登录",
+            "扫码登录",
+        )
+        return any(marker in text for marker in prompt_markers)
+
+    async def _confirm_main_site_login(self, page: Page, context: Any) -> bool:
+        if "www.kuaishou.com" not in str(page.url):
+            try:
+                await page.goto(self.MAIN_SITE_URL, timeout=15000, wait_until="domcontentloaded")
+                await asyncio.sleep(2)
+            except Exception as exc:
+                logger.warning(f"[Kuaishou] Navigate to main site failed: {exc}")
+                return False
+
+        if await self._main_site_has_login_prompt(page):
+            return False
+
+        try:
+            cookies = await context.cookies(["https://www.kuaishou.com"])
+        except Exception:
+            cookies = await context.cookies()
+        strong_names = {"userId", "bUserId", "kuaishou.web.cp.api_st", "kuaishou.web.cp.api_ph"}
+        return any(c.get("name") in strong_names and c.get("value") for c in cookies)
+
+    async def _confirm_creator_center_login(self, page: Page) -> bool:
+        try:
+            await page.goto(self.CREATOR_PROFILE_URL, timeout=15000, wait_until="domcontentloaded")
+            await asyncio.sleep(2)
+        except Exception as exc:
+            logger.warning(f"[Kuaishou] Navigate to creator profile failed: {exc}")
+            return False
+
+        url = str(page.url)
+        if "cp.kuaishou.com" not in url or "login" in url.lower():
+            return False
+        try:
+            text = await page.evaluate("""() => (document.body && document.body.innerText || '').slice(0, 3000)""")
+            if "登录" in text and "快手号" not in text and "个人主页" not in text:
+                return False
+        except Exception:
+            pass
+        return True
 
     async def _extract_user_info(self, page: Page, cookies_list: list, full_state: Dict = None) -> UserInfo:
         """从页面提取用户信息（参考fetch_user_info_service：先DOM后cookie）"""

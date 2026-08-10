@@ -656,30 +656,56 @@ class DouyinLoginService:
 
 class KuaishouLoginService:
     """快手（Playwright扫码）"""
+    MAIN_SITE_URL = "https://www.kuaishou.com/new-reco"
+    CREATOR_PROFILE_URL = "https://cp.kuaishou.com/profile"
+
     @staticmethod
     async def get_qrcode() -> Tuple[str, str, str]:
         session_id = str(uuid.uuid4())
         page = await PlaywrightLoginManager.create_browser(session_id)
         try:
-            await page.goto("https://cp.kuaishou.com/profile", timeout=60000)
+            await page.goto(KuaishouLoginService.MAIN_SITE_URL, timeout=60000, wait_until="domcontentloaded")
             try:
                 await page.get_by_role("link", name="立即登录").click(timeout=3000)
+            except Exception:
+                pass
+            try:
+                await page.get_by_text("登录").click(timeout=3000)
             except Exception:
                 pass
             try:
                 await page.get_by_text("扫码登录").click(timeout=3000)
             except Exception:
                 pass
-            img = page.get_by_role("img", name="qrcode")
-            src = await img.get_attribute("src") if await img.count() > 0 else None
-            if not src:
-                await asyncio.sleep(2)
-                src = await img.get_attribute("src") if await img.count() > 0 else None
+            src = None
+            selectors = [
+                'img[alt*="二维码"]',
+                'img[alt*="qrcode" i]',
+                'img[src*="qrcode" i]',
+                'img[src^="data:image"]',
+                '[class*="qrcode" i] img',
+                '[class*="qr" i] img',
+                'img',
+            ]
+            for _ in range(3):
+                for selector in selectors:
+                    try:
+                        img = page.locator(selector).first
+                        if await img.count() <= 0:
+                            continue
+                        src = await img.get_attribute("src")
+                        if src:
+                            break
+                    except Exception:
+                        continue
+                if src:
+                    break
+                await asyncio.sleep(1)
             if src:
-                return session_id, "https://cp.kuaishou.com/profile", src
+                return session_id, KuaishouLoginService.MAIN_SITE_URL, src
             elem = await page.query_selector("img") or await page.query_selector("body")
             png = await elem.screenshot(type="png")
-            return session_id, "https://cp.kuaishou.com/profile", _b64_png_from_buffer(png)
+            return session_id, KuaishouLoginService.MAIN_SITE_URL, _b64_png_from_buffer(png)
         except Exception as e:
             await PlaywrightLoginManager.cleanup_session(session_id)
             raise e
@@ -691,25 +717,48 @@ class KuaishouLoginService:
         session = PLAYWRIGHT_SESSIONS[session_id]
         page = session["page"]
         try:
-            if "cp.kuaishou.com/profile" in page.url and "login" not in page.url:
-                cookies_list = await session["context"].cookies()
-                cookies_dict = {c["name"]: c["value"] for c in cookies_list}
+            if "www.kuaishou.com" not in page.url:
                 try:
-                    full_state = await session["context"].storage_state()
-                except Exception as e:
-                    logger.error(f"[KS] storage_state failed: {e}")
-                    full_state = None
-                user_info = await KuaishouLoginService.get_user_info_from_page(page, cookies_list, full_state)
-                await PlaywrightLoginManager.cleanup_session(session_id)
-                return {
-                    "status": "confirmed",
-                    "data": {
-                        "cookies": cookies_dict,
-                        "user_info": user_info,
-                        "full_state": full_state
-                    }
+                    await page.goto(KuaishouLoginService.MAIN_SITE_URL, timeout=15000, wait_until="domcontentloaded")
+                    await asyncio.sleep(2)
+                except Exception:
+                    return {"status": "waiting"}
+
+            try:
+                main_text = await page.evaluate("""() => (document.body && document.body.innerText || '').slice(0, 3000)""")
+            except Exception:
+                main_text = ""
+            if any(marker in main_text for marker in ("登录即可享受", "立即 登录", "立即登录", "扫码登录")):
+                return {"status": "waiting"}
+
+            cookies_list = await session["context"].cookies()
+            cookies_dict = {c["name"]: c["value"] for c in cookies_list}
+            try:
+                full_state = await session["context"].storage_state()
+            except Exception as e:
+                logger.error(f"[KS] storage_state failed: {e}")
+                full_state = None
+
+            try:
+                await page.goto(KuaishouLoginService.CREATOR_PROFILE_URL, timeout=15000, wait_until="domcontentloaded")
+                await asyncio.sleep(2)
+            except Exception as e:
+                logger.warning(f"[KS] Navigate to creator profile failed: {e}")
+                return {"status": "waiting"}
+
+            if "cp.kuaishou.com" not in page.url or "login" in page.url.lower():
+                return {"status": "waiting"}
+
+            user_info = await KuaishouLoginService.get_user_info_from_page(page, cookies_list, full_state)
+            await PlaywrightLoginManager.cleanup_session(session_id)
+            return {
+                "status": "confirmed",
+                "data": {
+                    "cookies": cookies_dict,
+                    "user_info": user_info,
+                    "full_state": full_state
                 }
-            return {"status": "waiting"}
+            }
         except Exception as e:
             logger.error(f"快手poll失败: {e}")
             return {"status": "failed"}

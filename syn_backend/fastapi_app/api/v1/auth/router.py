@@ -177,6 +177,37 @@ def _normalize_cookie_list(cookies: Any) -> list:
     return []
 
 
+def _placeholder_identity_reason(value: Any, account_id: str = "") -> Optional[str]:
+    """Return a reason when a user identity is only a local/session placeholder."""
+    text = str(value or "").strip()
+    if not text:
+        return "missing user_id"
+    lowered = text.lower()
+    if lowered in {"-", "null", "none", "unknown", "undefined", "未检测", "未登录"}:
+        return f"placeholder user_id: {text}"
+    if account_id and text == str(account_id).strip():
+        return "user_id equals temporary account_id"
+    if lowered.startswith(("account_", "pending_", "unnamed_account", "temp_")):
+        return f"temporary user_id: {text}"
+    try:
+        uuid.UUID(text)
+        return "user_id is a session uuid"
+    except Exception:
+        return None
+
+
+def _reject_invalid_login_identity(platform_name: str, account_id: str, account_details: Dict[str, Any]) -> None:
+    """Require a real platform identity before writing an account row."""
+    reason = _placeholder_identity_reason(account_details.get("user_id"), account_id)
+    if reason:
+        name = str(account_details.get("name") or "").strip()
+        logger.warning(
+            f"[Login] Refuse to persist unconfirmed account: platform={platform_name} "
+            f"account={account_id} name={name!r} reason={reason}"
+        )
+        raise ValueError(f"{platform_name} 登录未完成，未获取到真实账号ID，已取消保存")
+
+
 def _ensure_account_persisted(platform_name: str, account_id: str, account_details: Dict[str, Any], cookie_file: Path):
     """Ensure login account is persisted to cookie_store.db even if cookie_manager fails."""
     try:
@@ -184,6 +215,13 @@ def _ensure_account_persisted(platform_name: str, account_id: str, account_detai
         if cookie_manager.get_account_by_id(account_id):
             return
         user_id = account_details.get("user_id")
+        reason = _placeholder_identity_reason(user_id, account_id)
+        if reason:
+            logger.warning(
+                f"[Login] Skip fallback DB insert for unconfirmed account: platform={platform_name} "
+                f"account={account_id} reason={reason}"
+            )
+            return
         if user_id:
             try:
                 with sqlite3.connect(cookie_manager.db_path) as conn:
@@ -602,6 +640,7 @@ async def _save_bilibili_login(session: dict, login_data: dict):
             'note': '-'
         }
         _merge_from_cookie_file(account_details, account_file, "bilibili")
+        _reject_invalid_login_identity("bilibili", account_id, account_details)
 
         try:
             from myUtils.cookie_manager import cookie_manager
@@ -675,6 +714,7 @@ async def _save_xiaohongshu_login(session: dict, login_data: dict):
         _merge_from_cookie_file(account_details, account_file, "xiaohongshu")
 
         logger.info(f"[Login] 灏忕孩涔﹁处鍙疯鎯? name={account_details['name']}, user_id={account_details['user_id']}")
+        _reject_invalid_login_identity("xiaohongshu", account_id, account_details)
 
         # 鏇存柊鍒癱ookie绠＄悊鍣?
         try:
@@ -744,6 +784,7 @@ async def _save_douyin_login(session: dict, login_data: dict):
             'note': '-'
         }
         _merge_from_cookie_file(account_details, account_file, "douyin")
+        _reject_invalid_login_identity("douyin", account_id, account_details)
 
         # Update cookie manager.
         try:
@@ -809,6 +850,7 @@ async def _save_kuaishou_login(session: dict, login_data: dict):
             'note': '-'
         }
         _merge_from_cookie_file(account_details, account_file, "kuaishou")
+        _reject_invalid_login_identity("kuaishou", account_id, account_details)
 
         # Update cookie manager.
         try:
@@ -874,6 +916,7 @@ async def _save_tiktok_login(session: dict, login_data: dict):
             "note": "-",
         }
         _merge_from_cookie_file(account_details, account_file, "tiktok")
+        _reject_invalid_login_identity("tiktok", account_id, account_details)
 
         try:
             from myUtils.cookie_manager import cookie_manager
@@ -935,6 +978,7 @@ async def _save_tencent_login(session: dict, login_data: dict):
             'note': '-'
         }
         _merge_from_cookie_file(account_details, account_file, "channels")
+        _reject_invalid_login_identity("channels", account_id, account_details)
 
         # 鏇存柊Cookie绠＄悊鍣?
         try:

@@ -9,6 +9,7 @@ import json
 from fastapi_app.db.runtime import mysql_enabled, sa_connection
 from sqlalchemy import text
 from fastapi_app.cache.redis_client import get_redis
+from fastapi_app.api.v1.accounts.services import _is_persisted_login_account
 
 router = APIRouter(prefix="/dashboard", tags=["仪表盘"])
 
@@ -24,14 +25,18 @@ async def get_dashboard_stats():
     """获取账号、素材、发布任务的统计数据"""
     try:
         r = get_redis()
-        cache_key = "dashboard:stats:v1"
+        cache_key = "dashboard:stats:v2"
         if r is not None:
             cached = r.get(cache_key)
             if cached:
                 return json.loads(cached)
 
         # 获取账号统计
-        accounts = cookie_manager.list_flat_accounts()
+        accounts = [
+            account
+            for account in cookie_manager.list_flat_accounts()
+            if _is_persisted_login_account(account)
+        ]
         total_accounts = len(accounts)
 
         # 按状态分组
@@ -347,7 +352,11 @@ async def health_check(request: Request):
 
         # 检查账号管理器
         try:
-            accounts = cookie_manager.list_flat_accounts()
+            accounts = [
+                account
+                for account in cookie_manager.list_flat_accounts()
+                if _is_persisted_login_account(account)
+            ]
             health_status["components"]["account_manager"] = "healthy"
             health_status["components"]["account_count"] = len(accounts)
         except Exception as e:

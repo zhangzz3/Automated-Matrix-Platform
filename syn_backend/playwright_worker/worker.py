@@ -1274,7 +1274,7 @@ async def generate_qrcode(platform: str, account_id: str, headless: bool | None 
 
         if headless is None:
             headless = _env_bool("PLAYWRIGHT_HEADLESS", True)
-        if platform.lower() in {"douyin", "tiktok", "tk", "tencent", "channels"} and headless:
+        if platform.lower() in {"douyin", "tiktok", "tk", "tencent", "channels", "kuaishou"} and headless:
             logger.info(f"[Worker] Forcing visible browser for {platform} QR login")
             headless = False
 

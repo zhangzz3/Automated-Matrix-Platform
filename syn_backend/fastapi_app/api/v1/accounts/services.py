@@ -17,6 +17,27 @@ from fastapi_app.core.logger import logger
 from fastapi_app.core.exceptions import NotFoundException, BadRequestException
 
 
+def _is_persisted_login_account(account: Dict[str, Any]) -> bool:
+    """Only expose accounts with a real platform identity."""
+    account_id = str(account.get("account_id") or account.get("id") or "").strip()
+    user_id = str(account.get("user_id") or "").strip()
+    if not user_id:
+        return False
+    lowered = user_id.lower()
+    if lowered in {"-", "null", "none", "unknown", "undefined", "未检测", "未登录"}:
+        return False
+    if account_id and user_id == account_id:
+        return False
+    if lowered.startswith(("account_", "pending_", "unnamed_account", "temp_")):
+        return False
+    try:
+        import uuid
+        uuid.UUID(user_id)
+        return False
+    except Exception:
+        return True
+
+
 class AccountService:
     """账号管理服务"""
 
@@ -43,7 +64,11 @@ class AccountService:
             {total: int, items: List[Dict]}
         """
         try:
-            accounts = self.manager.list_flat_accounts()
+            accounts = [
+                account
+                for account in self.manager.list_flat_accounts()
+                if _is_persisted_login_account(account)
+            ]
 
             # 过滤
             if platform:
@@ -165,7 +190,11 @@ class AccountService:
     async def get_stats(self) -> Dict[str, int]:
         """获取账号统计"""
         try:
-            accounts = self.manager.list_flat_accounts()
+            accounts = [
+                account
+                for account in self.manager.list_flat_accounts()
+                if _is_persisted_login_account(account)
+            ]
 
             stats = {
                 "total": len(accounts),
@@ -205,7 +234,11 @@ class AccountService:
         try:
             from myUtils.fast_cookie_validator import FastCookieValidator
 
-            accounts = self.manager.list_flat_accounts()
+            accounts = [
+                account
+                for account in self.manager.list_flat_accounts()
+                if _is_persisted_login_account(account)
+            ]
             if platform:
                 accounts = [a for a in accounts if a.get("platform") == platform]
             if account_ids:
