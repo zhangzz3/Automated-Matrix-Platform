@@ -2,9 +2,10 @@
 IP池管理服务
 """
 import json
+import shutil
 from pathlib import Path
 from typing import List, Optional, Dict
-from datetime import datetime
+from datetime import datetime, timedelta
 import httpx
 import time
 
@@ -12,15 +13,38 @@ from fastapi_app.models.ip_pool import (
     ProxyIP, IPStatus, IPSourceType, AddIPRequest, IPStatsResponse, IPProtocol
 )
 from fastapi_app.core.logger import logger
+from fastapi_app.core.config import settings
+from fastapi_app.services.vmess_adapter_service import vmess_adapter_service
 
 
 class IPPoolService:
     """IP池管理服务"""
     
     def __init__(self):
-        self.ip_pool_file = Path("data/ip_pool.json")
+        self.ip_pool_file = Path(settings.DATA_DIR) / "ip_pool.json"
         self.ips: Dict[str, ProxyIP] = {}
+        self._migrate_legacy_ip_pool()
         self._load_ips()
+
+    def _migrate_legacy_ip_pool(self) -> None:
+        """Copy legacy IP data once when the unified data file does not exist."""
+        if self.ip_pool_file.exists():
+            return
+
+        candidates = [
+            Path("data/ip_pool.json"),
+            Path(settings.DATA_DIR) / "data" / "ip_pool.json",
+        ]
+        target = self.ip_pool_file.resolve()
+        for candidate in candidates:
+            try:
+                if candidate.exists() and candidate.resolve() != target:
+                    self.ip_pool_file.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(candidate, self.ip_pool_file)
+                    logger.info(f"IP池数据已迁移: {candidate.resolve()} -> {target}")
+                    return
+            except Exception as e:
+                logger.warning(f"IP池旧数据迁移失败 {candidate}: {e}")
     
     def _load_ips(self):
         """从文件加载IP池"""
@@ -39,16 +63,27 @@ class IPPoolService:
     def _save_ips(self):
         """保存IP池到文件"""
         self.ip_pool_file.parent.mkdir(parents=True, exist_ok=True)
+        temp_file = self.ip_pool_file.with_suffix(".json.tmp")
         try:
             data = [ip.model_dump(mode="json") for ip in self.ips.values()]
-            with open(self.ip_pool_file, "w", encoding="utf-8") as f:
+            with open(temp_file, "w", encoding="utf-8") as f:
                 json.dump(data, f, indent=2, ensure_ascii=False)
+                f.flush()
+            temp_file.replace(self.ip_pool_file)
         except Exception as e:
             logger.error(f"保存IP池失败: {e}")
+            try:
+                temp_file.unlink(missing_ok=True)
+            except Exception:
+                pass
 
     @staticmethod
     def _is_direct(ip: ProxyIP) -> bool:
         return IPPoolService._protocol_value(ip.protocol) == IPProtocol.DIRECT.value
+
+    @staticmethod
+    def _is_vmess(ip: ProxyIP) -> bool:
+        return IPPoolService._protocol_value(ip.protocol) == IPProtocol.VMESS.value
 
     @staticmethod
     def _protocol_value(protocol) -> str:
@@ -68,13 +103,27 @@ class IPPoolService:
             proxy["password"] = ip.password
         return proxy
 
+    def get_playwright_proxy_config(
+        self,
+        ip: ProxyIP,
+        *,
+        target_host: Optional[str] = None,
+        target_port: int = 443,
+    ) -> Dict[str, str]:
+        """Return a browser-compatible proxy, starting a VMess adapter when needed."""
+        if self._is_vmess(ip):
+            if target_host:
+                return vmess_adapter_service.ensure_route(ip, target_host, target_port)
+            return vmess_adapter_service.ensure_running(ip)
+        return self._playwright_proxy_config(ip)
+
     async def _check_with_publish_browser(self, ip: ProxyIP) -> bool:
         """Use the same browser proxy path as publishing for proxy validation."""
         try:
             from playwright.async_api import async_playwright
             from config.conf import APP_ROOT
 
-            proxy = self._playwright_proxy_config(ip)
+            proxy = self.get_playwright_proxy_config(ip)
             launch_options = {"headless": True, "proxy": proxy}
             chrome_candidates = sorted((APP_ROOT / "browsers").glob("chromium*/**/chrome.exe"))
             if chrome_candidates:
@@ -102,6 +151,43 @@ class IPPoolService:
         except Exception as e:
             logger.warning(f"IP {ip.ip}:{ip.port} 发布浏览器检测失败: {e}")
             return False
+
+    async def _update_geolocation(self, ip: ProxyIP, outbound_ip: str) -> None:
+        """Update location metadata from the verified proxy egress IP."""
+        if not outbound_ip:
+            return
+
+        now = datetime.now()
+        if (
+            ip.outbound_ip == outbound_ip
+            and ip.country
+            and ip.geo_checked_at
+            and now - ip.geo_checked_at < timedelta(hours=24)
+        ):
+            return
+
+        try:
+            async with httpx.AsyncClient(timeout=5.0) as client:
+                response = await client.get(f"https://ipwho.is/{outbound_ip}")
+            if response.status_code != 200:
+                return
+
+            data = response.json()
+            if not data.get("success", True):
+                return
+
+            connection = data.get("connection") or {}
+            ip.country = data.get("country_code") or data.get("country") or ip.country
+            ip.region = data.get("region") or None
+            ip.city = data.get("city") or None
+            ip.isp = connection.get("isp") or connection.get("org") or ip.isp
+            ip.outbound_ip = outbound_ip
+            ip.geo_checked_at = now
+            logger.info(
+                f"IP {ip.ip}:{ip.port} 位置已更新: {ip.country} {ip.region or ''} {ip.city or ''}"
+            )
+        except Exception as e:
+            logger.warning(f"IP {ip.ip}:{ip.port} 位置查询失败，不影响健康检测: {e}")
     
     def add_ip(self, request: AddIPRequest) -> ProxyIP:
         """添加IP到池中"""
@@ -120,6 +206,11 @@ class IPPoolService:
             ):
                 raise ValueError(f"IP {request.ip}:{request.port} 已存在")
 
+        if protocol_value == IPProtocol.VMESS.value and not str(request.vmess_uuid or "").strip():
+            raise ValueError("VMess节点必须填写UUID")
+        if protocol_value == IPProtocol.VMESS.value and str(request.vmess_network or "tcp").lower() not in {"tcp", "ws", "grpc"}:
+            raise ValueError("VMess传输协议仅支持 tcp、ws 或 grpc")
+
         ip = ProxyIP(
             ip=request.ip,
             port=request.port,
@@ -133,7 +224,17 @@ class IPPoolService:
             isp=request.isp,
             max_bindings=request.max_bindings,
             note=request.note,
-            provider=request.provider
+            provider=request.provider,
+            vmess_uuid=request.vmess_uuid,
+            vmess_alter_id=request.vmess_alter_id,
+            vmess_security=request.vmess_security,
+            vmess_network=request.vmess_network,
+            vmess_header_type=request.vmess_header_type,
+            vmess_host=request.vmess_host,
+            vmess_path=request.vmess_path,
+            vmess_tls=request.vmess_tls,
+            vmess_sni=request.vmess_sni,
+            vmess_allow_insecure=request.vmess_allow_insecure,
         )
         if not self._is_direct(ip):
             ip.status = IPStatus.CHECKING
@@ -170,6 +271,8 @@ class IPPoolService:
         if ip_id in self.ips:
             ip = self.ips[ip_id]
             del self.ips[ip_id]
+            if self._is_vmess(ip):
+                vmess_adapter_service.stop(ip_id)
             self._save_ips()
             logger.info(f"删除IP: {ip.ip}:{ip.port}")
             return True
@@ -260,6 +363,7 @@ class IPPoolService:
     
     async def check_ip_health(self, ip: ProxyIP) -> bool:
         """检测IP健康状态"""
+        healthy = False
         try:
             ip.last_check_at = datetime.now()
 
@@ -268,7 +372,11 @@ class IPPoolService:
                 self._save_ips()
                 return True
 
-            proxy_url = ip.to_proxy_url()
+            proxy_url = None
+            if self._is_vmess(ip):
+                proxy_url = self.get_playwright_proxy_config(ip)["server"]
+            else:
+                proxy_url = ip.to_proxy_url()
             client_kwargs = {"timeout": 10.0}
             
             # 只有当proxy_url存在时才设置代理
@@ -291,7 +399,8 @@ class IPPoolService:
                         logger.info(
                             f"IP {ip.ip}:{ip.port} 健康检测通过，出口 {outbound_ip}，延迟 {latency_ms}ms"
                         )
-                        self._save_ips()
+                        await self._update_geolocation(ip, outbound_ip)
+                        healthy = True
                         return True
                     else:
                         logger.warning(f"IP {ip.ip}:{ip.port} 返回状态码 {response.status_code}")
@@ -301,18 +410,32 @@ class IPPoolService:
                     try:
                         response = await client.get("https://httpbin.org/ip")
                         if response.status_code == 200:
-                            self._save_ips()
+                            outbound_ip = str(response.json().get("origin", "")).split(",")[0].strip()
+                            await self._update_geolocation(ip, outbound_ip)
+                            logger.info(
+                                f"IP {ip.ip}:{ip.port} 备用健康检测通过，出口 {outbound_ip or '未知'}"
+                            )
+                            healthy = True
                             return True
                     except:
                         pass
                     if await self._check_with_publish_browser(ip):
-                        self._save_ips()
+                        healthy = True
                         return True
                     raise e
                     
         except Exception as e:
             logger.error(f"IP {ip.ip}:{ip.port} 健康检测失败: {e}")
             return False
+        finally:
+            if not self._is_direct(ip):
+                ip.total_used += 1
+                if healthy:
+                    ip.success_count += 1
+                else:
+                    ip.fail_count += 1
+                ip.updated_at = datetime.now()
+                self._save_ips()
     
     async def batch_check_health(self) -> Dict[str, bool]:
         """批量检测IP健康状态"""

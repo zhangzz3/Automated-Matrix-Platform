@@ -16,6 +16,8 @@ import contextlib
 import glob
 import traceback
 import json
+import ipaddress
+import re
 from datetime import datetime, timezone
 from urllib.parse import urlparse, parse_qs
 from pathlib import Path
@@ -310,6 +312,13 @@ class OpenCreatorCenterRequest(BaseModel):
     timeout_ms: int = Field(default=60000, description="页面加载超时(ms)")
     expires_in: int = Field(default=3600, description="会话保留时间(秒)")
     url: str | None = Field(default=None, description="可选，直接打开的 URL")
+    proxy: Dict[str, str] | None = Field(default=None, description="可选，显式 Playwright 代理配置")
+    disable_proxy: bool = Field(default=False, description="是否明确禁用全部代理并使用本机网络")
+    enable_fingerprint_init_script: bool = Field(default=True, description="是否注入指纹初始化脚本")
+    enable_stealth_init_script: bool = Field(default=True, description="是否注入 stealth 初始化脚本")
+    verify_outbound_ip: bool = Field(default=False, description="是否从同一浏览器进程验证公网出口")
+    expected_outbound_ip: str | None = Field(default=None, description="可选，要求匹配的公网出口IP")
+    validate_account_video: bool = Field(default=False, description="是否按账号视频页规则校验平台、登录态和目标页面")
 
 
 class CreatorSecUidRequest(BaseModel):
@@ -390,6 +399,463 @@ async def _classify_channels_login_state(page) -> tuple[str, str]:
         return "logged_in", f"Detected creator console text on page: {final_url}"
 
     return "error", f"Unable to classify channels login state: {final_url}"
+
+
+def _is_douyin_creator_auth_failure_payload(payload: Any) -> bool:
+    if not isinstance(payload, dict):
+        return False
+    status_values = {
+        str(payload.get("status_code") or "").strip(),
+        str(payload.get("error_code") or "").strip(),
+        str(payload.get("code") or "").strip(),
+    }
+    if "8" in status_values:
+        return True
+    message = str(
+        payload.get("status_msg")
+        or payload.get("message")
+        or payload.get("description")
+        or payload.get("msg")
+        or payload.get("raw")
+        or ""
+    ).lower()
+    return "未登录" in message or "login" in message or "not logged" in message
+
+
+async def _classify_douyin_creator_login_state(page) -> tuple[str, str]:
+    final_url = str(page.url or "")
+    if "login" in final_url.lower() or "passport" in final_url.lower():
+        return "session_expired", f"Redirected to login entry: {final_url}"
+
+    try:
+        probe = await page.evaluate(
+            """
+            async () => {
+                const url = "/web/api/media/user/info/";
+                try {
+                    const resp = await fetch(url, {
+                        method: "GET",
+                        credentials: "include",
+                        headers: { "accept": "application/json, text/plain, */*" },
+                    });
+                    const text = await resp.text();
+                    let body = {};
+                    try {
+                        body = text ? JSON.parse(text) : {};
+                    } catch {
+                        body = { raw: text.slice(0, 500) };
+                    }
+                    return { http_status: resp.status, body };
+                } catch (error) {
+                    return { http_status: 0, body: { error: String(error) } };
+                }
+            }
+            """
+        )
+    except Exception as exc:
+        return "error", f"Douyin creator login probe failed: {exc}"
+
+    http_status = int((probe or {}).get("http_status") or 0) if isinstance(probe, dict) else 0
+    body = (probe or {}).get("body") if isinstance(probe, dict) else {}
+    if not isinstance(body, dict):
+        body = {"raw": body}
+
+    if _is_douyin_creator_auth_failure_payload(body) or http_status in {401, 403}:
+        message = str(
+            body.get("status_msg")
+            or body.get("message")
+            or body.get("description")
+            or body.get("msg")
+            or body.get("raw")
+            or f"HTTP {http_status}"
+        )
+        return "session_expired", f"Douyin creator API rejected cookies: {message}"
+
+    if http_status == 200 and (body.get("status_code") == 0 or body.get("error_code") == 0 or body.get("code") == 0):
+        return "logged_in", "Douyin creator API returned success"
+
+    page_text = await _safe_page_text(page)
+    if any(marker in page_text for marker in ("扫码登录", "验证码登录", "请先登录", "登录后继续")):
+        return "session_expired", f"Detected Douyin login prompt on page: {final_url}"
+
+    return "error", f"Unable to confirm Douyin creator login state: HTTP {http_status}"
+
+
+_TIKTOK_AUTH_COOKIE_NAMES = {
+    "sessionid",
+    "sessionid_ss",
+    "sid_tt",
+    "sid_guard",
+    "uid_tt",
+    "uid_tt_ss",
+    "sso_uid_tt",
+    "sso_uid_tt_ss",
+    "passport_auth_id",
+    "passport_auth_id_ss",
+}
+
+_ACCOUNT_VIDEO_PLATFORM_ALIASES = {"tk": "tiktok", "tencent": "channels"}
+_ACCOUNT_VIDEO_DOMAINS = {
+    "douyin": ("douyin.com",),
+    "kuaishou": ("kuaishou.com",),
+    "xiaohongshu": ("xiaohongshu.com",),
+    "bilibili": ("bilibili.com",),
+    "channels": ("channels.weixin.qq.com",),
+    "tiktok": ("tiktok.com",),
+}
+_ACCOUNT_VIDEO_AUTH_COOKIES = {
+    "douyin": {"sessionid", "sessionid_ss", "sid_guard", "uid_tt", "uid_tt_ss"},
+    "kuaishou": {
+        "passtoken",
+        "userid",
+        "kuaishou.server.webday7_st",
+        "kuaishou.web.cp.api_st",
+    },
+    "xiaohongshu": {
+        "web_session",
+        "galaxy_creator_session_id",
+        "galaxy.creator.beaker.session.id",
+        "customer-sso-sid",
+    },
+    "bilibili": {"sessdata", "dedeuserid"},
+    "channels": {"sessionid", "wxuin"},
+    "tiktok": {name.lower() for name in _TIKTOK_AUTH_COOKIE_NAMES},
+}
+_ACCOUNT_VIDEO_LOGIN_TEXT = {
+    "douyin": ("扫码登录", "验证码登录", "登录后观看", "请先登录"),
+    "kuaishou": ("登录即可享受", "登录后查看更多", "扫码登录", "验证码登录", "请先登录"),
+    "xiaohongshu": ("登录后查看", "手机号登录", "输入手机号", "获取验证码"),
+    "bilibili": ("密码登录", "短信登录", "扫码登录", "请先登录"),
+}
+_ACCOUNT_VIDEO_CONTENT_SELECTORS = {
+    "douyin": ("video", "[data-e2e*='video']", "#root"),
+    "kuaishou": ("video", "[class*='work']", "#app"),
+    "xiaohongshu": ("video", ".note-detail-mask", ".note-container", ".note-content", ".interaction-container", "#app"),
+    "bilibili": ("#bilibili-player", ".bpx-player-container", "video", "#app"),
+}
+
+
+def _normalize_account_video_platform(platform: str) -> str:
+    value = str(platform or "").strip().lower()
+    return _ACCOUNT_VIDEO_PLATFORM_ALIASES.get(value, value)
+
+
+def _account_video_host_matches(platform: str, host: str) -> bool:
+    normalized_host = str(host or "").strip().lower().rstrip(".")
+    return any(
+        normalized_host == domain or normalized_host.endswith(f".{domain}")
+        for domain in _ACCOUNT_VIDEO_DOMAINS.get(platform, ())
+    )
+
+
+def _account_video_path_matches(platform: str, path: str) -> bool:
+    normalized_path = str(path or "/").lower()
+    allowed_prefixes = {
+        "douyin": ("/video/", "/note/", "/creator-micro/content/manage"),
+        "kuaishou": (
+            "/statistics/work/",
+            "/statistics/article/detail/",
+            "/short-video/",
+            "/photo/",
+            "/article/manage/video",
+        ),
+        "xiaohongshu": ("/explore/", "/discovery/item/", "/search_result/", "/new/note-manager"),
+        "bilibili": ("/video/",),
+        "channels": ("/platform/post/list",),
+        "tiktok": ("/tiktokstudio/content",),
+    }
+    if platform == "tiktok" and re.match(r"^/@[^/]+/video/\d+", normalized_path):
+        return True
+    return normalized_path.startswith(allowed_prefixes.get(platform, ()))
+
+
+def _account_video_has_auth_cookie(cookies: list[dict[str, Any]], platform: str) -> bool:
+    auth_names = _ACCOUNT_VIDEO_AUTH_COOKIES.get(platform, set())
+    now_ts = datetime.now(timezone.utc).timestamp()
+    for cookie in cookies:
+        if not isinstance(cookie, dict):
+            continue
+        if str(cookie.get("name") or "").strip().lower() not in auth_names:
+            continue
+        if not cookie.get("value") or not _account_video_host_matches(platform, cookie.get("domain") or ""):
+            continue
+        try:
+            expires = float(cookie.get("expires", -1) or -1)
+        except (TypeError, ValueError):
+            expires = -1
+        if expires <= 0 or expires > now_ts:
+            return True
+    return False
+
+
+def _extract_public_ip(text: str) -> str:
+    candidates: list[str] = []
+    raw_text = str(text or "")
+    for line in raw_text.splitlines():
+        if line.strip().lower().startswith("ip="):
+            candidates.append(line.split("=", 1)[1].strip())
+    try:
+        payload = json.loads(raw_text)
+        if isinstance(payload, dict):
+            candidates.extend([str(payload.get("ip") or ""), str(payload.get("origin") or "")])
+        elif isinstance(payload, str):
+            candidates.append(payload)
+    except Exception:
+        candidates.append(raw_text)
+
+    for raw_candidate in candidates:
+        for candidate in raw_candidate.replace(",", " ").split():
+            normalized = candidate.strip().strip("[]")
+            if normalized.lower().startswith("ip="):
+                normalized = normalized.split("=", 1)[1].strip()
+            try:
+                return str(ipaddress.ip_address(normalized))
+            except ValueError:
+                continue
+    return ""
+
+
+async def _verify_browser_outbound_ip(browser) -> str:
+    errors: list[str] = []
+    verification_context = await browser.new_context()
+    try:
+        try:
+            async with asyncio.timeout(60):
+                for check_url in (
+                    "https://www.cloudflare.com/cdn-cgi/trace",
+                    "https://api.ipify.org?format=json",
+                    "https://httpbin.org/ip",
+                ):
+                    check_page = await verification_context.new_page()
+                    try:
+                        response = await check_page.goto(
+                            check_url,
+                            wait_until="domcontentloaded",
+                            timeout=15000,
+                        )
+                        status_code = int(getattr(response, "status", 0) or 0)
+                        if status_code and not 200 <= status_code < 400:
+                            raise RuntimeError(f"HTTP {status_code}")
+                        body_text = await check_page.locator("body").inner_text(timeout=3000)
+                        outbound_ip = _extract_public_ip(body_text)
+                        if not outbound_ip:
+                            raise RuntimeError("响应中未找到公网IP")
+                        return outbound_ip
+                    except Exception as exc:
+                        errors.append(f"{urlparse(check_url).hostname}: {exc}")
+                    finally:
+                        with contextlib.suppress(Exception):
+                            await check_page.close()
+        except TimeoutError:
+            errors.append("出口验证总耗时超过60秒")
+    finally:
+        await verification_context.close()
+
+    raise RuntimeError(f"浏览器公网出口验证失败：{'；'.join(errors[-2:])}")
+
+
+async def _classify_tiktok_login_state(
+    page,
+    context,
+    target_url: str,
+    navigation_status: int,
+) -> tuple[str, str]:
+    final_url = str(page.url or "")
+    parsed = urlparse(final_url)
+    host = (parsed.hostname or "").lower()
+    path = parsed.path or "/"
+    target_path = urlparse(target_url).path or "/"
+
+    if not (host == "tiktok.com" or host.endswith(".tiktok.com")):
+        return "error", "TikTok页面跳转到了非TikTok地址"
+    if "/login" in path.lower():
+        return "session_expired", "TikTok页面跳转到了登录入口"
+    if navigation_status and not 200 <= navigation_status < 400:
+        return "error", f"TikTok页面返回HTTP {navigation_status}"
+    if "/video/" in target_path and "/video/" not in path:
+        return "error", "TikTok没有停留在目标视频页面"
+
+    try:
+        cookies = await context.cookies()
+    except Exception:
+        cookies = []
+    has_auth_cookie = any(
+        str(cookie.get("name") or "") in _TIKTOK_AUTH_COOKIE_NAMES
+        and bool(cookie.get("value"))
+        and (
+            str(cookie.get("domain") or "").strip().lower().lstrip(".") == "tiktok.com"
+            or str(cookie.get("domain") or "").strip().lower().lstrip(".").endswith(".tiktok.com")
+        )
+        for cookie in cookies
+    )
+    if not has_auth_cookie:
+        return "session_expired", "TikTok登录Cookie已失效或未加载"
+
+    try:
+        dom_state: Dict[str, Any] = {}
+        for attempt in range(20):
+            dom_state = await page.evaluate(
+                """() => {
+                const visible = (el) => {
+                    if (!el) return false;
+                    const style = window.getComputedStyle(el);
+                    const rect = el.getBoundingClientRect();
+                    return style.display !== 'none' && style.visibility !== 'hidden' &&
+                        Number(style.opacity || 1) > 0 && rect.width > 4 && rect.height > 4 &&
+                        rect.bottom > 0 && rect.right > 0;
+                };
+                const firstVisible = (selectors) => selectors.some((selector) =>
+                    Array.from(document.querySelectorAll(selector)).some(visible)
+                );
+                return {
+                    profile: firstVisible([
+                        '[data-e2e="profile-icon"]',
+                        '[data-e2e="nav-profile"]',
+                        '[data-e2e="profile-avatar"]',
+                        'header a[href^="/@"] img',
+                        'nav a[href^="/@"] img'
+                    ]),
+                    studio: document.title.trim() === 'TikTok Studio' &&
+                        location.pathname.toLowerCase().startsWith('/tiktokstudio/') &&
+                        (document.body?.innerText || '').trim().length > 30,
+                    login_button: firstVisible([
+                        '[data-e2e="top-login-button"]',
+                        'button[data-e2e*="login"]',
+                        'a[href*="/login"]'
+                    ]),
+                    login_form: firstVisible([
+                        '[data-e2e="login-modal"]',
+                        'form[action*="login"]',
+                        'input[type="password"]',
+                        'input[name="username"]'
+                    ]),
+                    probe_counts: {
+                        profile_e2e: document.querySelectorAll('[data-e2e*="profile" i]').length,
+                        avatar_e2e: document.querySelectorAll('[data-e2e*="avatar" i]').length,
+                        account_links: document.querySelectorAll('a[href*="/@"]').length,
+                        login_e2e: document.querySelectorAll('[data-e2e*="login" i]').length
+                    }
+                };
+                }"""
+            )
+            if any(dom_state.get(key) for key in ("profile", "studio", "login_button", "login_form")):
+                break
+            if attempt < 19 and hasattr(page, "wait_for_timeout"):
+                await page.wait_for_timeout(750)
+    except Exception as exc:
+        return "error", f"TikTok登录DOM检测失败: {exc}"
+
+    if dom_state.get("login_form") or (dom_state.get("login_button") and not dom_state.get("profile")):
+        return "session_expired", "TikTok页面未识别到已登录账号"
+    if target_path.lower().startswith("/tiktokstudio/") and dom_state.get("studio"):
+        return "logged_in", "TikTok Studio登录态已确认"
+    if not dom_state.get("profile"):
+        logger.warning(f"[Worker] TikTok login marker probe: {dom_state.get('probe_counts') or {}}")
+        return "error", "TikTok页面未找到已登录账号标识"
+    return "logged_in", "TikTok账号登录态已确认"
+
+
+async def _classify_account_video_state(
+    platform: str,
+    page,
+    context,
+    target_url: str,
+    navigation_status: int,
+) -> tuple[str, str]:
+    platform = _normalize_account_video_platform(platform)
+    if platform == "tiktok":
+        return await _classify_tiktok_login_state(page, context, target_url, navigation_status)
+    if platform not in _ACCOUNT_VIDEO_DOMAINS:
+        return "error", "当前平台不在账号视频校验范围内"
+
+    final_url = str(page.url or "")
+    parsed = urlparse(final_url)
+    target_path = urlparse(target_url).path or "/"
+    final_path = parsed.path or "/"
+    if not _account_video_host_matches(platform, parsed.hostname or ""):
+        return "error", "视频页面跳转到了所属平台之外的地址"
+    if navigation_status and not 200 <= navigation_status < 400:
+        return "error", f"视频页面返回HTTP {navigation_status}"
+    if "login" in final_path.lower():
+        return "session_expired", "视频页面跳转到了登录入口"
+    if not _account_video_path_matches(platform, target_path):
+        return "error", "目标地址不是受支持的平台视频或作品管理页面"
+    if not _account_video_path_matches(platform, final_path):
+        return "error", "浏览器没有停留在目标视频或作品管理页面"
+
+    try:
+        cookies = await context.cookies()
+    except Exception:
+        cookies = []
+    if not _account_video_has_auth_cookie(cookies, platform):
+        return "session_expired", "所属账号的登录Cookie已失效或未加载"
+
+    if platform == "channels":
+        return await _classify_channels_login_state(page)
+
+    selectors = list(_ACCOUNT_VIDEO_CONTENT_SELECTORS.get(platform, ("body",)))
+    login_texts = list(_ACCOUNT_VIDEO_LOGIN_TEXT.get(platform, ()))
+    try:
+        dom_state: Dict[str, Any] = {}
+        for attempt in range(20):
+            dom_state = await page.evaluate(
+                r"""([contentSelectors, loginTexts]) => {
+                    const visible = (el) => {
+                        if (!el) return false;
+                        const style = window.getComputedStyle(el);
+                        const rect = el.getBoundingClientRect();
+                        return style.display !== 'none' && style.visibility !== 'hidden' &&
+                            Number(style.opacity || 1) > 0 && rect.width > 4 && rect.height > 4 &&
+                            rect.bottom > 0 && rect.right > 0;
+                    };
+                    const firstVisible = (items) => items.some((selector) =>
+                        Array.from(document.querySelectorAll(selector)).some(visible)
+                    );
+                    const bodyText = (document.body?.innerText || '').replace(/\s+/g, ' ').trim();
+                    const loginByText = loginTexts.some((marker) => bodyText.includes(marker));
+                    const loginByDom = firstVisible([
+                        'form[action*="login" i]',
+                        'iframe[src*="login" i]',
+                        '[role="dialog"] input[type="password"]',
+                        '[data-e2e*="login" i]',
+                        '.login-container',
+                        '.login-modal',
+                        '.header-login-entry'
+                    ]);
+                    const verification = firstVisible([
+                        'iframe[src*="captcha" i]',
+                        '[id*="captcha" i]',
+                        '[class*="captcha" i]',
+                        '[data-e2e*="verify" i]'
+                    ]) || [
+                        '安全验证', '请完成验证', '操作过于频繁',
+                        'verify to continue', 'security verification'
+                    ].some((marker) => bodyText.toLowerCase().includes(marker.toLowerCase()));
+                    return {
+                        login: loginByText || loginByDom,
+                        verification,
+                        content: firstVisible(contentSelectors) || bodyText.length > 30,
+                        body_length: bodyText.length
+                    };
+                }""",
+                [selectors, login_texts],
+            )
+            if dom_state.get("verification"):
+                return "error", "平台触发了安全验证，需要人工处理"
+            if dom_state.get("login"):
+                return "session_expired", "平台页面显示登录入口，账号登录态可能已失效"
+            if dom_state.get("content"):
+                return "logged_in", "账号Cookie和目标视频页面已确认"
+            if attempt < 19:
+                await page.wait_for_timeout(750)
+    except Exception as exc:
+        return "error", f"平台视频页面DOM检测失败: {exc}"
+
+    logger.warning(
+        f"[Worker] Account video page did not hydrate platform={platform} "
+        f"body_length={dom_state.get('body_length', 0)}"
+    )
+    return "error", "平台视频页面加载不完整，未确认账号登录态"
 
 
 def _append_sec_uid_log(message: str) -> None:
@@ -508,11 +974,23 @@ async def open_creator_center(req: OpenCreatorCenterRequest):
     browser = None
     context = None
     page = None
+    session_id = None
     try:
         platform_code = (req.platform or "").strip().lower()
         profile_url = (req.url or "").strip() or _PLATFORM_PROFILE_URL.get(platform_code)
         if not profile_url:
             return JSONResponse(status_code=400, content={"success": False, "error": f"Unsupported platform: {req.platform}"})
+
+        if req.validate_account_video:
+            has_proxy = bool(
+                isinstance(req.proxy, dict)
+                and str(req.proxy.get("server") or "").strip()
+            )
+            if has_proxy == bool(req.disable_proxy):
+                return JSONResponse(status_code=400, content={
+                    "success": False,
+                    "error": "账号视频浏览器网络模式无效：必须且只能选择绑定代理或本机直连",
+                })
 
         headless = req.headless
         if headless is None:
@@ -564,34 +1042,104 @@ async def open_creator_center(req: OpenCreatorCenterRequest):
             except Exception as e:
                 logger.error(f"[Worker] Failed to close old session: {e}")
 
-        browser, context, _, _ = await create_context_with_policy(
+        launch_kwargs = _creator_launch_kwargs(prefer_system_chrome=True)
+        if req.proxy:
+            launch_kwargs["proxy"] = req.proxy
+
+        browser, context, fingerprint, _ = await create_context_with_policy(
             pw,
             platform=platform_code,
-            account_id=None,
+            account_id=req.account_id if req.apply_fingerprint else None,
             headless=headless,
             storage_state=req.storage_state,
             force_ephemeral=True,
+            disable_proxy=req.disable_proxy,
             ignore_policy_proxy=True,
-            launch_kwargs=_creator_launch_kwargs(prefer_system_chrome=True),
+            enable_fingerprint_init_script=req.enable_fingerprint_init_script,
+            enable_stealth_init_script=req.enable_stealth_init_script,
+            require_fingerprint=bool(
+                req.apply_fingerprint
+                and (req.validate_account_video or platform_code in {"tiktok", "tk"})
+            ),
+            launch_kwargs=launch_kwargs,
         )
+
+        outbound_ip = ""
+        if req.verify_outbound_ip:
+            if not req.proxy:
+                raise RuntimeError("未提供账号绑定代理，已停止浏览器出口验证")
+            outbound_ip = await _verify_browser_outbound_ip(browser)
+            expected_outbound_ip = str(req.expected_outbound_ip or "").strip()
+            if expected_outbound_ip and outbound_ip != expected_outbound_ip:
+                raise RuntimeError("浏览器公网出口与账号绑定代理不一致，已停止打开视频")
+            logger.info("[Worker] Browser outbound IP verified for account-bound proxy")
 
         # 对于持久化上下文，复用已有的页面而不是创建新页面（避免 about:blank）
         pages = context.pages
         if pages:
             page = pages[0]
             logger.info(f"[Worker] Reusing existing page: {page.url}")
-            await page.goto(profile_url, wait_until="domcontentloaded", timeout=req.timeout_ms)
+            navigation_response = await page.goto(profile_url, wait_until="domcontentloaded", timeout=req.timeout_ms)
         else:
             page = await context.new_page()
             logger.info(f"[Worker] Created new page, navigating to {profile_url}")
-            await page.goto(profile_url, wait_until="domcontentloaded", timeout=req.timeout_ms)
+            navigation_response = await page.goto(profile_url, wait_until="domcontentloaded", timeout=req.timeout_ms)
+
+        if req.validate_account_video or platform_code in {"tiktok", "tk"}:
+            await page.wait_for_timeout(1000)
 
         # 🔧 调试：记录最终的页面 URL 和 Cookie 数量
         final_url = page.url
         final_cookies = await context.cookies()
         logger.info(f"[Worker] Page loaded: url={final_url}, cookies={len(final_cookies)}")
 
-        if platform_code in ["channels", "tencent"]:
+        navigation_status = int(getattr(navigation_response, "status", 0) or 0)
+        if req.validate_account_video:
+            login_state, login_reason = await _classify_account_video_state(
+                platform_code,
+                page,
+                context,
+                profile_url,
+                navigation_status,
+            )
+        elif platform_code in {"tiktok", "tk"}:
+            login_state, login_reason = await _classify_tiktok_login_state(
+                page,
+                context,
+                profile_url,
+                navigation_status,
+            )
+        else:
+            login_state, login_reason = "not_checked", ""
+
+        if login_state not in {"logged_in", "not_checked"}:
+            if login_state == "error":
+                with contextlib.suppress(Exception):
+                    safe_platform = _normalize_account_video_platform(platform_code) or "unknown"
+                    screenshot_path = (
+                        Path(__file__).resolve().parents[1]
+                        / "logs"
+                        / "account_video_open_errors"
+                        / f"{safe_platform}_login_check_failed.png"
+                    )
+                    screenshot_path.parent.mkdir(parents=True, exist_ok=True)
+                    await page.screenshot(path=str(screenshot_path), full_page=False)
+                    logger.warning(f"[Worker] Account video login-check screenshot saved: {screenshot_path}")
+            with contextlib.suppress(Exception):
+                await page.close()
+            with contextlib.suppress(Exception):
+                await context.close()
+            with contextlib.suppress(Exception):
+                await browser.close()
+            with contextlib.suppress(Exception):
+                await pw.stop()
+            return JSONResponse(status_code=401 if login_state == "session_expired" else 502, content={
+                "success": False,
+                "error": "账号登录状态已失效，请重新登录该账号" if login_state == "session_expired" else "平台视频页面校验失败",
+                "detail": login_reason,
+            })
+
+        if not req.validate_account_video and platform_code in ["channels", "tencent"]:
             channels_state, channels_reason = await _classify_channels_login_state(page)
             if channels_state != "logged_in":
                 logger.error(f"[Worker] WeChat Channels login check failed: {channels_reason}")
@@ -617,7 +1165,7 @@ async def open_creator_center(req: OpenCreatorCenterRequest):
                 })
 
         # 🔧 视频号特殊检查：如果跳转到登录页，立即返回错误
-        if platform_code in ["channels", "tencent"]:
+        if not req.validate_account_video and platform_code in ["channels", "tencent"]:
             # 检查是否在登录页
             if "login" in final_url.lower() or final_url == "https://channels.weixin.qq.com/":
                 logger.error(f"[Worker] WeChat Channels redirected to login page, cookies may be invalid")
@@ -644,7 +1192,7 @@ async def open_creator_center(req: OpenCreatorCenterRequest):
                     "detail": f"Redirected to {final_url}"
                 })
 
-        if platform_code == "bilibili":
+        if not req.validate_account_video and platform_code == "bilibili":
             current_url = (page.url or "").lower()
             if "passport.bilibili.com" in current_url or "passport.bilibili" in current_url:
                 with contextlib.suppress(Exception):
@@ -675,11 +1223,53 @@ async def open_creator_center(req: OpenCreatorCenterRequest):
             }
 
         logger.info(f"[Worker] Creator center opened: platform={platform_code} session={session_id}")
-        return {"success": True, "data": {"session_id": session_id, "url": profile_url}}
+        return {
+            "success": True,
+            "data": {
+                "session_id": session_id,
+                "url": final_url,
+                "outbound_ip": outbound_ip,
+                "fingerprint_status": "stable" if fingerprint else "not_requested",
+                "login_status": login_state,
+            },
+        }
 
+    except asyncio.CancelledError:
+        logger.warning("[Worker] Open creator center cancelled; cleaning browser resources")
+
+        async def _cleanup_cancelled_open() -> None:
+            if session_id:
+                try:
+                    async with sessions_lock:
+                        sessions.pop(session_id, None)
+                except (Exception, asyncio.CancelledError):
+                    pass
+            for resource, method_name in (
+                (page, "close"),
+                (context, "close"),
+                (browser, "close"),
+                (pw, "stop"),
+            ):
+                if not resource:
+                    continue
+                try:
+                    await getattr(resource, method_name)()
+                except (Exception, asyncio.CancelledError):
+                    pass
+
+        cleanup_task = asyncio.create_task(_cleanup_cancelled_open())
+        try:
+            await asyncio.shield(cleanup_task)
+        except (Exception, asyncio.CancelledError):
+            pass
+        raise
     except Exception as e:
         err = str(e) or repr(e) or type(e).__name__
         logger.error(f"[Worker] Open creator center failed: {err}", exc_info=True)
+        if session_id:
+            with contextlib.suppress(Exception):
+                async with sessions_lock:
+                    sessions.pop(session_id, None)
         with contextlib.suppress(Exception):
             if page:
                 await page.close()
@@ -986,7 +1576,11 @@ async def _check_single_account_login_worker(account_id: str, platform: str, coo
         final_url = page.url
         result["final_url"] = final_url
 
-        if platform in {"channels", "tencent"}:
+        if platform == "douyin":
+            login_state, reason = await _classify_douyin_creator_login_state(page)
+            result["login_status"] = "logged_in" if login_state == "logged_in" else "session_expired" if login_state == "session_expired" else "error"
+            result["error"] = None if result["login_status"] == "logged_in" else reason
+        elif platform in {"channels", "tencent"}:
             login_state, reason = await _classify_channels_login_state(page)
             result["login_status"] = "logged_in" if login_state == "logged_in" else "session_expired" if login_state == "session_expired" else "error"
             result["error"] = None if result["login_status"] == "logged_in" else reason

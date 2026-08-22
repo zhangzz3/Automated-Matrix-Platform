@@ -8,16 +8,6 @@ from typing import List
 from pathlib import Path
 
 
-def _is_dev_repo(base_dir: Path) -> bool:
-    env = (os.getenv("SYNAPSE_ENV") or os.getenv("NODE_ENV") or "").strip().lower()
-    if env in ("dev", "development", "local"):
-        return True
-    try:
-        return (base_dir.parent / ".git").exists()
-    except Exception:
-        return False
-
-
 def _has_data_payload(root: Path) -> bool:
     try:
         for name in ("cookiesFile", "fingerprints", "browser_profiles", "db"):
@@ -33,13 +23,11 @@ def _resolve_default_data_dir(base_dir: Path) -> Path:
     if env_dir:
         return Path(env_dir)
 
-    if _is_dev_repo(base_dir):
-        return base_dir
-
     candidates = []
     appdata = os.getenv("APPDATA")
     localappdata = os.getenv("LOCALAPPDATA")
     if appdata:
+        candidates.append(Path(appdata) / "数智自动化平台" / "data")
         candidates.append(Path(appdata) / "SynapseAutomation" / "data")
     if localappdata and localappdata != appdata:
         candidates.append(Path(localappdata) / "SynapseAutomation" / "data")
@@ -69,7 +57,7 @@ class Settings(BaseSettings):
     USE_BEIJING_TIME: bool = True  # 全局使用北京时间
 
     # 服务器配置
-    HOST: str = "0.0.0.0"
+    HOST: str = "127.0.0.1"
     PORT: int = 7000  # FastAPI专用端口
     DEBUG: bool = False
 

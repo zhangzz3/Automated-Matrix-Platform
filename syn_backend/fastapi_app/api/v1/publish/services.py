@@ -730,8 +730,8 @@ class PublishService:
                 logger.info(f"✅ [Publish Debug] final_topics={final_topics}")
 
                 # 🆕 使用平台适配器格式化元数据
-                if platform in (1, 3, 4):
-                    # 快手、抖音图文和小红书图文均由各自上传器负责拼接话题，
+                if platform in (1, 3, 4, 6):
+                    # 快手、抖音、小红书和 TikTok 均由各自上传器负责拼接/输入话题，
                     # 这里必须保持字段分离，避免平台适配器提前合并。
                     formatted_metadata = {
                         "title": final_title,

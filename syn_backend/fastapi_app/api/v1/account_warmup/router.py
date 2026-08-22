@@ -6,9 +6,12 @@ bounded by the selected account, persona rules, duration limits, and task record
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import os
 import random
+import re
+import sys
 import threading
 import time
 import uuid
@@ -16,13 +19,15 @@ from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
-from urllib.parse import quote, unquote
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 
 from ....core import logger, settings
 from fastapi_app.api.v1.accounts.services import _is_persisted_login_account
+from fastapi_app.services.douyin_comment_lifecycle_service import douyin_comment_lifecycle_service
+from fastapi_app.services.ip_pool_service import get_ip_pool_service
 from myUtils.cookie_manager import cookie_manager
 from myUtils.playwright_context_factory import create_context_with_policy
 from platforms.path_utils import resolve_cookie_file
@@ -40,6 +45,7 @@ _RUNNING_RECORDS: Dict[str, asyncio.Task] = {}
 _WARMUP_RUN_SEMAPHORE: Optional[asyncio.Semaphore] = None
 _WARMUP_BROWSER_START_LOCK: Optional[asyncio.Lock] = None
 _LAST_WARMUP_BROWSER_START_AT = 0.0
+DOUYIN_COMMENT_PUBLISH_TIMEOUT_MS = 30000
 
 
 def _get_warmup_max_concurrency() -> int:
@@ -111,6 +117,24 @@ def _build_warmup_launch_kwargs() -> Dict[str, Any]:
     return launch_kwargs
 
 
+def _visible_warmup_context_options() -> Dict[str, Dict[str, int]]:
+    width, height = 1920, 1080
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            width = int(ctypes.windll.user32.GetSystemMetrics(0))
+            height = int(ctypes.windll.user32.GetSystemMetrics(1))
+        except Exception:
+            pass
+    width = max(1024, width)
+    height = max(720, height)
+    return {
+        "viewport": {"width": width, "height": max(620, height - 100)},
+        "screen": {"width": width, "height": height},
+    }
+
+
 def _warmup_disable_proxy() -> bool:
     raw_value = str(os.getenv("ACCOUNT_WARMUP_DISABLE_PROXY", "0") or "").strip().lower()
     return raw_value in {"1", "true", "yes", "on"}
@@ -119,6 +143,225 @@ def _warmup_disable_proxy() -> bool:
 def _warmup_ignore_policy_proxy() -> bool:
     raw_value = str(os.getenv("ACCOUNT_WARMUP_IGNORE_POLICY_PROXY", "1") or "").strip().lower()
     return raw_value not in {"0", "false", "no", "off"}
+
+
+def _enum_value(value: Any) -> str:
+    return str(getattr(value, "value", value) or "").strip().lower()
+
+
+def _resolve_warmup_network(platform: str, account_id: str) -> Dict[str, Any]:
+    """Resolve the account IP binding without falling back from a bound proxy."""
+    platform_label = PLATFORM_LABELS.get(platform, platform)
+    ip_service = get_ip_pool_service()
+    bound_ip = ip_service.get_ip_for_account(account_id)
+    if not bound_ip:
+        return {
+            "mode": "unbound_default",
+            "ip_id": "",
+            "proxy": None,
+            "description": f"该{platform_label}账号未绑定IP资源，使用当前默认网络",
+        }
+
+    protocol = _enum_value(bound_ip.protocol)
+    if protocol == "direct":
+        return {
+            "mode": "bound_direct",
+            "ip_id": str(bound_ip.id),
+            "proxy": None,
+            "description": f"该{platform_label}账号已明确绑定本机直连",
+        }
+
+    status = _enum_value(bound_ip.status)
+    if status in {"failed", "banned"}:
+        raise RuntimeError(f"{platform_label}账号绑定的IP资源当前状态为{status}，已停止以防止改用本机直连")
+
+    proxy = ip_service.get_playwright_proxy_config(bound_ip)
+    if not proxy.get("server"):
+        raise RuntimeError(f"{platform_label}账号绑定的代理配置不完整，已停止以防止改用本机直连")
+    return {
+        "mode": "bound_proxy",
+        "ip_id": str(bound_ip.id),
+        "proxy": proxy,
+        "description": f"该{platform_label}账号已绑定代理 {protocol}://{bound_ip.ip}:{bound_ip.port}",
+    }
+
+
+def _resolve_tiktok_warmup_network(account_id: str) -> Dict[str, Any]:
+    return _resolve_warmup_network("tiktok", account_id)
+
+
+def _extract_public_ip(text: str) -> str:
+    candidates: List[str] = []
+    raw_text = str(text or "")
+    for line in raw_text.splitlines():
+        if line.strip().lower().startswith("ip="):
+            candidates.append(line.split("=", 1)[1].strip())
+    try:
+        payload = json.loads(raw_text)
+        if isinstance(payload, dict):
+            candidates.extend([str(payload.get("ip") or ""), str(payload.get("origin") or "")])
+        elif isinstance(payload, str):
+            candidates.append(payload)
+    except Exception:
+        candidates.append(str(text or ""))
+
+    for raw_candidate in candidates:
+        for candidate in raw_candidate.replace(",", " ").split():
+            normalized = candidate.strip().strip("[]")
+            if normalized.lower().startswith("ip="):
+                normalized = normalized.split("=", 1)[1].strip()
+            try:
+                return str(ipaddress.ip_address(normalized))
+            except ValueError:
+                continue
+    return ""
+
+
+async def _verify_warmup_browser_outbound_ip(
+    browser: Any,
+    network: Dict[str, Any],
+    record_id: str,
+    *,
+    platform: str,
+) -> str:
+    platform_label = PLATFORM_LABELS.get(platform, platform)
+    errors: List[str] = []
+    verification_context = await browser.new_context()
+    try:
+        for check_url in (
+            "https://www.cloudflare.com/cdn-cgi/trace",
+            "https://api.ipify.org?format=json",
+            "https://httpbin.org/ip",
+        ):
+            check_page = await verification_context.new_page()
+            try:
+                response = await check_page.goto(check_url, wait_until="domcontentloaded", timeout=20000)
+                status = int(getattr(response, "status", 0) or 0)
+                if status and not 200 <= status < 400:
+                    raise RuntimeError(f"HTTP {status}")
+                body_text = await check_page.locator("body").inner_text(timeout=5000)
+                outbound_ip = _extract_public_ip(body_text)
+                if not outbound_ip:
+                    raise RuntimeError("响应中未找到公网IP")
+                logger.info(
+                    f"[AccountWarmup] {platform} outbound verified record={record_id} "
+                    f"mode={network.get('mode')} ip_id={network.get('ip_id') or '-'} outbound={outbound_ip}"
+                )
+                return outbound_ip
+            except Exception as exc:
+                errors.append(f"{check_url}: {exc}")
+            finally:
+                try:
+                    await check_page.close()
+                except Exception:
+                    pass
+    finally:
+        await verification_context.close()
+
+    detail = "；".join(errors[-2:])
+    if network.get("mode") == "bound_proxy":
+        raise RuntimeError(f"{platform_label}账号绑定代理的浏览器出口验证失败，已停止且不会改用本机直连：{detail}")
+    logger.warning(
+        f"[AccountWarmup] {platform} outbound check unavailable record={record_id} "
+        f"mode={network.get('mode')}: {detail}"
+    )
+    return ""
+
+
+async def _verify_tiktok_browser_outbound_ip(
+    browser: Any,
+    network: Dict[str, Any],
+    record_id: str,
+) -> str:
+    return await _verify_warmup_browser_outbound_ip(
+        browser,
+        network,
+        record_id,
+        platform="tiktok",
+    )
+
+
+def _safe_launch_kwargs_for_log(launch_kwargs: Dict[str, Any]) -> Dict[str, Any]:
+    safe_kwargs = dict(launch_kwargs)
+    proxy = safe_kwargs.get("proxy")
+    if isinstance(proxy, dict):
+        safe_proxy = {"server": proxy.get("server", "")}
+        if proxy.get("username"):
+            safe_proxy["username"] = "***"
+        if proxy.get("password"):
+            safe_proxy["password"] = "***"
+        safe_kwargs["proxy"] = safe_proxy
+    return safe_kwargs
+
+
+async def _create_warmup_browser_context(
+    playwright: Any,
+    *,
+    platform: str,
+    account: Dict[str, Any],
+    storage_state: Any,
+    record_id: str,
+) -> tuple[Any, Any, Optional[Dict[str, Any]], Dict[str, Any], str]:
+    account_id = str(account.get("account_id") or "").strip()
+    if not account_id:
+        raise RuntimeError(
+            f"{PLATFORM_LABELS.get(platform, platform)}账号缺少账号ID，无法绑定稳定指纹"
+        )
+    if not str(account.get("user_id") or "").strip():
+        raise RuntimeError(
+            f"{PLATFORM_LABELS.get(platform, platform)}账号缺少用户标识，"
+            "无法生成稳定指纹，请重新添加或同步账号"
+        )
+    network = _resolve_warmup_network(platform, account_id)
+
+    launch_kwargs = _build_warmup_launch_kwargs()
+    if network.get("proxy"):
+        launch_kwargs["proxy"] = network["proxy"]
+
+    browser_name = "系统 Chrome" if launch_kwargs.get("executable_path") else "内置 Chromium"
+    logger.info(
+        f"[AccountWarmup] browser={browser_name} platform={platform} "
+        f"network={network.get('mode')} launch={_safe_launch_kwargs_for_log(launch_kwargs)}"
+    )
+    _update_record_fields(
+        record_id,
+        network_mode=network.get("mode"),
+        proxy_ip_id=network.get("ip_id") or "",
+        content_note=(
+            f"{network.get('description')}；正在使用{browser_name}打开"
+            f"{PLATFORM_LABELS.get(platform, platform)}养号入口"
+        ),
+    )
+
+    disable_proxy = _warmup_disable_proxy()
+    ignore_policy_proxy = True
+    policy_account_id: Optional[str] = account_id
+    if network.get("mode") == "bound_proxy":
+        disable_proxy = False
+    elif network.get("mode") == "bound_direct":
+        disable_proxy = True
+
+    browser, context, fingerprint, _ = await create_context_with_policy(
+        playwright,
+        platform=platform,
+        account_id=policy_account_id,
+        headless=False,
+        storage_state=storage_state,
+        force_ephemeral=True,
+        launch_kwargs=launch_kwargs,
+        disable_proxy=disable_proxy,
+        ignore_policy_proxy=ignore_policy_proxy,
+        # Patchright's init-script transport closes visible warmup pages with
+        # ERR_CONNECTION_CLOSED. Keep the stable account-level context options,
+        # Cookie state, and proxy policy, but do not use init-script injection.
+        enable_fingerprint_init_script=False,
+        enable_stealth_init_script=False,
+        require_fingerprint=True,
+        context_option_overrides=(
+            _visible_warmup_context_options() if platform == "tiktok" else None
+        ),
+    )
+    return browser, context, fingerprint, network, browser_name
 
 
 def _get_warmup_run_semaphore() -> asyncio.Semaphore:
@@ -290,6 +533,14 @@ DEFAULT_STAGE_RULE: Dict[str, Any] = {
     "runtime": DEFAULT_RULES["runtime"],
 }
 
+DEFAULT_TIKTOK_STAGE_RULE = deepcopy(DEFAULT_STAGE_RULE)
+DEFAULT_TIKTOK_STAGE_RULE["timing"] = {
+    **DEFAULT_TIKTOK_STAGE_RULE["timing"],
+    "video_min_seconds": 15,
+    "video_max_seconds": 25,
+    "qualified_watch_seconds": 5,
+}
+
 DEFAULT_RULES["rule_sets"] = {
     "douyin_1_3": deepcopy(DEFAULT_STAGE_RULE),
     "douyin_4_7": deepcopy(DEFAULT_STAGE_RULE),
@@ -297,6 +548,8 @@ DEFAULT_RULES["rule_sets"] = {
     "xiaohongshu_4_7": deepcopy(DEFAULT_STAGE_RULE),
     "kuaishou_1_3": deepcopy(DEFAULT_STAGE_RULE),
     "kuaishou_4_7": deepcopy(DEFAULT_STAGE_RULE),
+    "tiktok_1_3": deepcopy(DEFAULT_TIKTOK_STAGE_RULE),
+    "tiktok_4_7": deepcopy(DEFAULT_TIKTOK_STAGE_RULE),
 }
 DEFAULT_RULES["active_stage"] = "1_3"
 
@@ -338,6 +591,19 @@ def _default_store() -> Dict[str, Any]:
     }
 
 
+def _migrate_tiktok_watch_window(store: Dict[str, Any]) -> bool:
+    changed = False
+    for persona in store.get("personas", []):
+        rule_sets = ((persona.get("rules") or {}).get("rule_sets") or {})
+        for stage_key in ("tiktok_1_3", "tiktok_4_7"):
+            timing = ((rule_sets.get(stage_key) or {}).get("timing") or {})
+            if _safe_int(timing.get("video_min_seconds"), 0) == 12 and _safe_int(timing.get("video_max_seconds"), 0) == 35:
+                timing["video_min_seconds"] = 15
+                timing["video_max_seconds"] = 25
+                changed = True
+    return changed
+
+
 def _load_store() -> Dict[str, Any]:
     with _LOCK:
         if not DATA_PATH.exists():
@@ -355,6 +621,8 @@ def _load_store() -> Dict[str, Any]:
         store.setdefault("personas", [])
         store.setdefault("bindings", [])
         store.setdefault("records", [])
+        if _migrate_tiktok_watch_window(store):
+            _save_store(store)
         return store
 
 
@@ -519,21 +787,24 @@ def _account_display_name(account: Dict[str, Any]) -> str:
     return "未命名账号"
 
 
-SUPPORTED_WARMUP_PLATFORMS = {"douyin", "xiaohongshu", "kuaishou"}
+SUPPORTED_WARMUP_PLATFORMS = {"douyin", "xiaohongshu", "kuaishou", "tiktok"}
 PLATFORM_LABELS = {
     "douyin": "抖音",
     "xiaohongshu": "小红书",
     "kuaishou": "快手",
+    "tiktok": "TikTok",
 }
 PLATFORM_SEARCH_URLS = {
     "douyin": "https://www.douyin.com/search/{keyword}?type=video",
     "xiaohongshu": "https://www.xiaohongshu.com/search_result?keyword={keyword}&source=web_search_result_notes",
     "kuaishou": "https://www.kuaishou.com/search/video?searchKey={keyword}",
+    "tiktok": "https://www.tiktok.com/search?q={keyword}",
 }
 PLATFORM_HOME_URLS = {
     "douyin": "https://creator.douyin.com/creator-micro/home",
     "xiaohongshu": "https://creator.xiaohongshu.com",
     "kuaishou": "https://www.kuaishou.com/new-reco",
+    "tiktok": "https://www.tiktok.com/foryou",
 }
 
 
@@ -1172,11 +1443,53 @@ async def _comment_panel_open(page: Any) -> bool:
                 const text = document.body.innerText || "";
                 return text.includes("全部评论") ||
                     text.includes("留下你的精彩评论吧") ||
-                    !!document.querySelector('input[placeholder*="精彩评论"], textarea[placeholder*="精彩评论"]');
+                    text.includes("发一条友好的评论") ||
+                    !!document.querySelector([
+                        'input[placeholder*="评论"]',
+                        'textarea[placeholder*="评论"]',
+                        '[contenteditable="true"][data-placeholder*="评论"]',
+                        '[contenteditable="true"][aria-label*="评论"]'
+                    ].join(','));
             }"""
         ))
     except Exception:
         return False
+
+
+async def _find_douyin_comment_trigger(page: Any) -> Optional[Any]:
+    selectors = (
+        'button[aria-label*="评论"]',
+        '[role="button"][aria-label*="评论"]',
+        '[title*="评论"]',
+        '[data-e2e*="comment"]',
+        '[data-testid*="comment"]',
+        'button',
+        '[role="button"]',
+    )
+    for selector in selectors:
+        try:
+            candidates = page.locator(selector)
+            for index in range(min(await candidates.count(), 120)):
+                candidate = candidates.nth(index)
+                if not await candidate.is_visible():
+                    continue
+                box = await candidate.bounding_box()
+                if not box or box.get("width", 0) < 8 or box.get("height", 0) < 8:
+                    continue
+                attributes = " ".join(
+                    str(await candidate.get_attribute(name) or "")
+                    for name in ("aria-label", "title", "class", "data-e2e", "data-testid")
+                )
+                try:
+                    visible_text = str(await candidate.inner_text() or "").strip()
+                except Exception:
+                    visible_text = ""
+                description = f"{attributes} {visible_text}"
+                if re.search(r"comment|评论", description, re.IGNORECASE):
+                    return candidate
+        except Exception:
+            continue
+    return None
 
 
 ACTION_MARKERS: Dict[str, List[str]] = {
@@ -1184,6 +1497,54 @@ ACTION_MARKERS: Dict[str, List[str]] = {
     "comment": ["YwBJNLMd", "PUzNBYEi", "dbT9NXlC"],
     "favorite": ["_qEjkVmT", "X1YgncwG", "LsnZUVGg", "X4s4PuNV"],
 }
+
+
+WARMUP_LAYOUT_PROFILES: Dict[str, Dict[str, float]] = {
+    "compact": {
+        "max_width": 1400,
+        "action_rail_min_ratio": 0.82,
+        "comment_region_min_ratio": 0.50,
+    },
+    "standard": {
+        "max_width": 1800,
+        "action_rail_min_ratio": 0.86,
+        "comment_region_min_ratio": 0.54,
+    },
+    "large": {
+        "max_width": 2300,
+        "action_rail_min_ratio": 0.89,
+        "comment_region_min_ratio": 0.57,
+    },
+    "wide": {
+        "max_width": float("inf"),
+        "action_rail_min_ratio": 0.91,
+        "comment_region_min_ratio": 0.59,
+    },
+}
+
+
+def _warmup_layout_profile(width: Any, height: Any = 720) -> Dict[str, float | str]:
+    """Choose action geometry from the effective browser viewport, not the OS screen."""
+    try:
+        normalized_width = max(1, int(float(width)))
+    except (TypeError, ValueError):
+        normalized_width = 1280
+    try:
+        normalized_height = max(1, int(float(height)))
+    except (TypeError, ValueError):
+        normalized_height = 720
+
+    for name in ("compact", "standard", "large", "wide"):
+        profile = WARMUP_LAYOUT_PROFILES[name]
+        if normalized_width <= profile["max_width"]:
+            return {
+                "name": name,
+                "width": float(normalized_width),
+                "height": float(normalized_height),
+                "action_rail_min_ratio": profile["action_rail_min_ratio"],
+                "comment_region_min_ratio": profile["comment_region_min_ratio"],
+            }
+    return {"name": "standard", "width": 1280.0, "height": 720.0, "action_rail_min_ratio": 0.86, "comment_region_min_ratio": 0.54}
 
 
 async def _fallback_action_point(page: Any, action: str) -> Dict[str, float]:
@@ -1194,6 +1555,7 @@ async def _fallback_action_point(page: Any, action: str) -> Dict[str, float]:
                 const height = window.innerHeight || document.documentElement.clientHeight || 720;
                 const bodyText = document.body.innerText || "";
                 const panelOpen = bodyText.includes("全部评论") || bodyText.includes("留下你的精彩评论吧");
+                const actionRailMin = width <= 1400 ? 0.82 : width <= 1800 ? 0.86 : width <= 2300 ? 0.89 : 0.91;
                 let x = width - 42;
                 if (panelOpen) {
                     const panels = Array.from(document.querySelectorAll("div, aside, section"))
@@ -1205,15 +1567,15 @@ async def _fallback_action_point(page: Any, action: str) -> Dict[str, float]:
                     if (panels[0]) {
                         x = panels[0].rect.left - 38;
                     } else {
-                        x = width * 0.705;
+                        x = width * (actionRailMin + 0.02);
                     }
                 }
                 const ratios = {
-                    follow: 0.417,
-                    like: 0.482,
-                    comment: 0.585,
-                    favorite: 0.690,
-                    share: 0.795
+                    follow: 0.515,
+                    like: 0.595,
+                    comment: 0.690,
+                    favorite: 0.780,
+                    share: 0.875
                 };
                 return {
                     x: Math.max(0.05, Math.min(0.985, x / width)),
@@ -1226,13 +1588,78 @@ async def _fallback_action_point(page: Any, action: str) -> Dict[str, float]:
             return {"x": float(point["x"]), "y": float(point["y"])}
     except Exception:
         pass
-    y_ratios = {"follow": 0.417, "like": 0.482, "comment": 0.585, "favorite": 0.690}
-    return {"x": 0.968, "y": y_ratios.get(action, 0.585)}
+    y_ratios = {"follow": 0.515, "like": 0.595, "comment": 0.690, "favorite": 0.780}
+    return {"x": 0.968, "y": y_ratios.get(action, 0.690)}
+
+
+async def _find_douyin_action_rail_point(page: Any, action: str) -> Optional[Dict[str, float]]:
+    if action not in {"like", "comment", "favorite", "share"}:
+        return None
+    try:
+        point = await page.evaluate(
+            """(action) => {
+                const width = window.innerWidth || document.documentElement.clientWidth || 1280;
+                const height = window.innerHeight || document.documentElement.clientHeight || 720;
+                const actionRailMin = width <= 1400 ? 0.82 : width <= 1800 ? 0.86 : width <= 2300 ? 0.89 : 0.91;
+                const rows = [];
+                const seenY = [];
+                for (const svg of document.querySelectorAll('svg')) {
+                    const iconRect = svg.getBoundingClientRect();
+                    const x = iconRect.left + iconRect.width / 2;
+                    const y = iconRect.top + iconRect.height / 2;
+                    if (iconRect.width < 16 || iconRect.height < 16 ||
+                        iconRect.width > 72 || iconRect.height > 72 ||
+                        x < width * actionRailMin || y < height * 0.38 || y > height * 0.96) {
+                        continue;
+                    }
+                    let owner = svg.parentElement;
+                    let picked = null;
+                    for (let depth = 0; owner && depth < 7; depth += 1, owner = owner.parentElement) {
+                        const rect = owner.getBoundingClientRect();
+                        const text = (owner.innerText || owner.textContent || '').trim();
+                        if (rect.width >= 24 && rect.width <= 150 &&
+                            rect.height >= 34 && rect.height <= 150 && /[0-9]/.test(text)) {
+                            picked = {
+                                x: rect.left + rect.width / 2,
+                                y: iconRect.top + iconRect.height / 2,
+                                text
+                            };
+                            break;
+                        }
+                    }
+                    if (!picked || seenY.some((knownY) => Math.abs(knownY - picked.y) < 10)) {
+                        continue;
+                    }
+                    seenY.push(picked.y);
+                    rows.push(picked);
+                }
+                rows.sort((a, b) => a.y - b.y);
+                const index = { like: 0, comment: 1, favorite: 2, share: 3 }[action];
+                const picked = rows[index];
+                if (!picked) {
+                    return null;
+                }
+                return {
+                    xRatio: Math.max(0.05, Math.min(0.995, picked.x / width)),
+                    yRatio: Math.max(0.05, Math.min(0.98, picked.y / height)),
+                    rowCount: rows.length
+                };
+            }""",
+            action,
+        )
+        if isinstance(point, dict) and point.get("xRatio") is not None and point.get("yRatio") is not None:
+            return {"x": float(point["xRatio"]), "y": float(point["yRatio"])}
+    except Exception:
+        pass
+    return None
 
 
 async def _find_action_point(page: Any, action: str) -> Optional[Dict[str, float]]:
     if action == "follow":
         return await _find_follow_plus_point(page)
+    rail_point = await _find_douyin_action_rail_point(page, action)
+    if rail_point:
+        return rail_point
     if action == "favorite":
         return await _find_favorite_star_point(page)
     markers = ACTION_MARKERS.get(action) or []
@@ -1244,7 +1671,7 @@ async def _find_action_point(page: Any, action: str) -> Optional[Dict[str, float
                 const width = window.innerWidth || document.documentElement.clientWidth || 1280;
                 const height = window.innerHeight || document.documentElement.clientHeight || 720;
                 const minX = width * 0.45;
-                const actionMaxX = action === "comment" ? width * 0.92 : width * 0.995;
+                const actionMaxX = width * 0.995;
 
                 const isVisibleRect = (rect) => rect &&
                     rect.width >= 4 && rect.height >= 4 &&
@@ -1411,9 +1838,23 @@ async def _click_action_and_confirm(page: Any, action: str, fallback_y_ratio: fl
     return await _click_ratio_and_confirm(page, x_ratio, y_ratio)
 
 
-async def _open_comment_panel(page: Any) -> bool:
+async def _open_comment_panel(page: Any, record_id: str = "") -> bool:
     if await _comment_panel_open(page):
         return True
+
+    trigger = await _find_douyin_comment_trigger(page)
+    _log_douyin_comment_stage(record_id, "comment_trigger_found", found=bool(trigger))
+    if trigger is not None:
+        try:
+            await trigger.click()
+            await _human_delay(page, 700, 1800)
+            if await _comment_panel_open(page):
+                return True
+        except Exception as exc:
+            logger.warning(
+                f"[AccountWarmup] Douyin comment trigger click failed record={record_id}: {exc}"
+            )
+
     if await _click_action_and_confirm(page, "comment", 0.585):
         await _human_delay(page, 700, 1800)
     else:
@@ -1425,94 +1866,490 @@ async def _open_comment_panel(page: Any) -> bool:
     return await _comment_panel_open(page)
 
 
-async def _send_comment_in_panel(page: Any, text: str) -> bool:
+def _extract_douyin_aweme_id(*values: Any) -> str:
+    for value in values:
+        candidate = unquote(str(value or ""))
+        match = re.search(r"/video/(\d+)", candidate)
+        if not match:
+            match = re.search(r"(?:[?&]|^)modal_id=(\d+)", candidate)
+        if match:
+            return match.group(1)
+    return ""
+
+
+async def _current_douyin_aweme_id(page: Any) -> str:
+    page_url = str(getattr(page, "url", "") or "")
+    aweme_id = _extract_douyin_aweme_id(page_url)
+    if aweme_id:
+        return aweme_id
     try:
-        size = page.viewport_size or {"width": 1280, "height": 720}
-        before = await page.evaluate("""() => (document.body.innerText || "").length""")
-        filled = bool(await page.evaluate(
-            """(text) => {
-                const width = window.innerWidth || document.documentElement.clientWidth || 1280;
-                const selectors = [
-                    'textarea[placeholder*="精彩评论"]',
-                    'input[placeholder*="精彩评论"]',
-                    'textarea[placeholder*="评论"]',
-                    'input[placeholder*="评论"]',
-                    '[contenteditable="true"]'
-                ];
-                const candidates = selectors
-                    .flatMap((selector) => Array.from(document.querySelectorAll(selector)))
-                    .filter((element) => {
-                        const rect = element.getBoundingClientRect();
-                        const text = [
-                            element.getAttribute("placeholder") || "",
-                            element.getAttribute("aria-label") || "",
-                            element.textContent || ""
-                        ].join(" ");
-                        return rect.width > 20 && rect.height > 12 &&
-                            rect.left > width * 0.62 &&
-                            /评论|精彩/.test(text);
-                    })
-                    .sort((a, b) => b.getBoundingClientRect().top - a.getBoundingClientRect().top);
-                const target = candidates[0];
-                if (!target) {
-                    return false;
-                }
-                target.focus();
-                if (target.isContentEditable) {
-                    target.textContent = text;
-                    target.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: text }));
-                } else {
-                    target.value = text;
-                    target.dispatchEvent(new Event("input", { bubbles: true }));
-                    target.dispatchEvent(new Event("change", { bubbles: true }));
-                }
-                return true;
-            }""",
-            text,
-        ))
-        if not filled:
-            await _human_delay(page, 250, 900)
-            await page.mouse.click(int(size["width"] * 0.80), int(size["height"] * 0.93))
-            await _human_delay(page, 300, 1000)
-            await page.keyboard.type(text, delay=_typing_delay())
-        await _human_delay(page, 450, 1400)
-        sent = bool(await page.evaluate(
+        candidates = await page.evaluate(
             """() => {
-                const width = window.innerWidth || document.documentElement.clientWidth || 1280;
-                const candidates = Array.from(document.querySelectorAll('button, [role="button"], div, span'))
-                    .filter((element) => {
-                        const rect = element.getBoundingClientRect();
-                        const text = (element.innerText || element.textContent || "").trim();
-                        return text === "发送" &&
-                            rect.width > 8 && rect.height > 8 &&
-                            rect.left > width * 0.62;
-                    })
-                    .sort((a, b) => b.getBoundingClientRect().left - a.getBoundingClientRect().left);
-                const target = candidates[0];
-                if (!target) {
-                    return false;
+                const urls = [
+                    location.href,
+                    document.querySelector('link[rel="canonical"]')?.href || ''
+                ];
+                const visibleVideos = Array.from(document.querySelectorAll('video'))
+                    .map((video) => ({ video, rect: video.getBoundingClientRect() }))
+                    .filter(({ rect }) => rect.width > 80 && rect.height > 120 && rect.bottom > 0 && rect.right > 0)
+                    .sort((a, b) => (b.rect.width * b.rect.height) - (a.rect.width * a.rect.height));
+                let node = visibleVideos[0]?.video?.parentElement;
+                for (let depth = 0; node && depth < 10; depth += 1, node = node.parentElement) {
+                    const link = node.matches?.('a[href*="/video/"], a[href*="modal_id="]')
+                        ? node
+                        : node.querySelector?.('a[href*="/video/"], a[href*="modal_id="]');
+                    if (link?.href) {
+                        urls.push(link.href);
+                        break;
+                    }
                 }
-                target.click();
-                return true;
+                return urls;
             }"""
-        ))
-        if not sent:
-            await _human_delay(page, 250, 1000)
-            await page.keyboard.press("Enter")
-            sent = True
-        await _human_delay(page, 1200, 2600)
-        if await _douyin_comment_verification_required(page):
-            logger.warning("[AccountWarmup] Douyin comment verification required, waiting up to 180s")
-            verified = await _wait_for_douyin_comment_verification(page, 180)
-            if not verified:
-                raise RuntimeError("抖音评论触发短信验证码，已等待 3 分钟仍未完成验证，评论未发送")
-            await _human_delay(page, 1200, 2600)
-        after = await page.evaluate("""() => (document.body.innerText || "").length""")
-        return bool(sent and after != before)
-    except RuntimeError:
-        raise
+        )
+        if isinstance(candidates, list):
+            return _extract_douyin_aweme_id(*candidates)
+    except Exception:
+        pass
+    return ""
+
+
+def _parse_douyin_comment_publish_request(request: Any) -> Dict[str, str]:
+    try:
+        raw_post_data = getattr(request, "post_data", "")
+        if callable(raw_post_data):
+            raw_post_data = raw_post_data()
+        raw_post_data = str(raw_post_data or "")
+        if raw_post_data.startswith("{"):
+            payload = json.loads(raw_post_data)
+            if isinstance(payload, dict):
+                return {
+                    "aweme_id": str(payload.get("aweme_id") or ""),
+                    "text": str(payload.get("text") or ""),
+                    "reply_id": str(payload.get("reply_id") or ""),
+                    "reply_to_reply_id": str(payload.get("reply_to_reply_id") or ""),
+                }
+        form = parse_qs(raw_post_data, keep_blank_values=True)
+    except Exception:
+        return {}
+    return {
+        "aweme_id": str((form.get("aweme_id") or [""])[0]),
+        "text": str((form.get("text") or [""])[0]),
+        "reply_id": str((form.get("reply_id") or [""])[0]),
+        "reply_to_reply_id": str((form.get("reply_to_reply_id") or [""])[0]),
+    }
+
+
+def _is_douyin_comment_publish_response(response: Any) -> bool:
+    try:
+        request = response.request
+        if str(request.method or "").upper() != "POST":
+            return False
+        path = urlparse(str(response.url or "")).path.rstrip("/")
+        return path.endswith("/comment/publish")
     except Exception:
         return False
+
+
+def _matches_douyin_comment_publish_response(
+    response: Any,
+    *,
+    expected_aweme_id: str,
+    expected_text: str,
+) -> bool:
+    try:
+        request = response.request
+        if str(request.method or "").upper() != "POST":
+            return False
+        path = urlparse(str(response.url or "")).path.rstrip("/")
+        if path != "/aweme/v1/web/comment/publish":
+            return False
+        request_data = _parse_douyin_comment_publish_request(request)
+        if request_data.get("text") != expected_text:
+            return False
+        request_aweme_id = request_data.get("aweme_id") or ""
+        return not expected_aweme_id or not request_aweme_id or request_aweme_id == expected_aweme_id
+    except Exception:
+        return False
+
+
+def _log_douyin_comment_stage(record_id: str, stage: str, **details: Any) -> None:
+    suffix = " ".join(f"{key}={value}" for key, value in details.items())
+    logger.info(
+        f"[AccountWarmup] Douyin comment stage record={record_id} stage={stage}"
+        f"{f' {suffix}' if suffix else ''}"
+    )
+
+
+async def _find_douyin_comment_editor(page: Any) -> Optional[Any]:
+    selectors = (
+        'textarea[placeholder*="评论"]',
+        'input[placeholder*="评论"]',
+        '[contenteditable="true"][data-placeholder*="评论"]',
+        '[contenteditable="true"][aria-label*="评论"]',
+        '[role="textbox"]',
+        '[contenteditable]',
+        ':focus',
+    )
+    viewport = page.viewport_size or {"width": 1280, "height": 720}
+    comment_region_min_ratio = float(
+        _warmup_layout_profile(viewport.get("width"), viewport.get("height"))["comment_region_min_ratio"]
+    )
+    for selector in selectors:
+        try:
+            candidates = page.locator(selector)
+            for index in range(min(await candidates.count(), 30)):
+                candidate = candidates.nth(index)
+                if not await candidate.is_visible():
+                    continue
+                box = await candidate.bounding_box()
+                if not box or box.get("width", 0) < 20 or box.get("height", 0) < 12:
+                    continue
+                if selector in {'[role="textbox"]', '[contenteditable]', ':focus'}:
+                    placeholder = " ".join(
+                        filter(
+                            None,
+                            [
+                                await candidate.get_attribute("placeholder"),
+                                await candidate.get_attribute("data-placeholder"),
+                                await candidate.get_attribute("aria-label"),
+                            ],
+                        )
+                    )
+                    is_comment_region = (
+                        "评论" in placeholder
+                        or box.get("x", 0) >= float(viewport.get("width", 1280)) * comment_region_min_ratio
+                    )
+                    if not is_comment_region:
+                        continue
+                return candidate
+        except Exception:
+            continue
+    return None
+
+
+async def _activate_douyin_comment_editor(page: Any) -> bool:
+    viewport = page.viewport_size or {"width": 1280, "height": 720}
+    comment_region_min_ratio = float(
+        _warmup_layout_profile(viewport.get("width"), viewport.get("height"))["comment_region_min_ratio"]
+    )
+    for text in ("留下你的精彩评论吧", "发一条友好的评论吧", "写下你的评论"):
+        try:
+            candidates = page.get_by_text(text, exact=True)
+            for index in range(min(await candidates.count(), 10)):
+                candidate = candidates.nth(index)
+                if not await candidate.is_visible():
+                    continue
+                box = await candidate.bounding_box()
+                if not box or box.get("x", 0) < float(viewport.get("width", 1280)) * comment_region_min_ratio:
+                    continue
+                await candidate.click()
+                await _human_delay(page, 250, 700)
+                return True
+        except Exception:
+            continue
+    return False
+
+
+async def _douyin_comment_editor_text(editor: Any) -> str:
+    try:
+        return str(await editor.evaluate(
+            """element => element.isContentEditable
+                ? (element.innerText || element.textContent || '')
+                : (element.value || '')"""
+        ) or "").strip()
+    except Exception:
+        return ""
+
+
+async def _fill_douyin_comment_editor(page: Any, editor: Any, text: str) -> bool:
+    try:
+        await editor.click()
+        await editor.fill(text)
+    except Exception:
+        try:
+            await editor.click()
+            await page.keyboard.press("Control+A")
+            await page.keyboard.type(text, delay=_typing_delay())
+        except Exception:
+            return False
+    return await _douyin_comment_editor_text(editor) == text.strip()
+
+
+async def _find_douyin_comment_send_button(page: Any, editor: Any = None) -> Optional[Any]:
+    token = f"synapse-{uuid.uuid4().hex}"
+    editor_box = None
+    if editor is not None:
+        try:
+            editor_box = await editor.bounding_box()
+        except Exception:
+            editor_box = None
+    try:
+        found = bool(await page.evaluate(
+            """([token, editorBox]) => {
+                const width = window.innerWidth || document.documentElement.clientWidth || 1280;
+                const height = window.innerHeight || document.documentElement.clientHeight || 720;
+                const accepted = new Set(['发送', '发布', '发表评论']);
+                const geometric = [];
+                const editorRect = editorBox && Number.isFinite(editorBox.x)
+                    ? {
+                        left: editorBox.x,
+                        top: editorBox.y,
+                        right: editorBox.x + editorBox.width,
+                        bottom: editorBox.y + editorBox.height
+                    }
+                    : null;
+                const nearEditor = (rect) => {
+                    const centerX = rect.left + rect.width / 2;
+                    const centerY = rect.top + rect.height / 2;
+                    if (centerY < 0 || centerY > height || centerX < 0 || centerX > width) {
+                        return false;
+                    }
+                    if (!editorRect) {
+                        return centerX >= width * 0.88 && centerY >= height * 0.78;
+                    }
+                    return centerX >= Math.max(editorRect.left, editorRect.right - 90) &&
+                        centerX <= Math.min(width - 4, editorRect.right + 180) &&
+                        centerY >= Math.max(0, editorRect.top - 12) &&
+                        centerY <= Math.min(height, editorRect.bottom + 12);
+                };
+                const looksSendColored = (owner) => {
+                    const fragments = [];
+                    let node = owner;
+                    for (let depth = 0; node && depth < 4; depth += 1, node = node.parentElement) {
+                        const style = window.getComputedStyle(node);
+                        fragments.push([
+                            style.backgroundColor || '',
+                            style.color || '',
+                            style.fill || '',
+                            node.getAttribute('fill') || '',
+                            node.getAttribute('class') || ''
+                        ].join(' '));
+                    }
+                    for (const path of owner.querySelectorAll?.('path, svg') || []) {
+                        const style = window.getComputedStyle(path);
+                        fragments.push([
+                            style.backgroundColor || '',
+                            style.color || '',
+                            style.fill || '',
+                            path.getAttribute('fill') || '',
+                            path.getAttribute('class') || ''
+                        ].join(' '));
+                    }
+                    return /254,\s*44,\s*85|255,\s*44,\s*85|#fe2c55|#ff2c55|rgb\(254,\s*44,\s*85\)|rgb\(255,\s*44,\s*85\)/i
+                        .test(fragments.join(' '));
+                };
+                const nodes = Array.from(document.querySelectorAll(
+                    'button, [role="button"], [tabindex="0"], svg'
+                ));
+                for (const node of nodes) {
+                    const owner = node.closest('button, [role="button"], [tabindex="0"]') || node;
+                    const rect = owner.getBoundingClientRect();
+                    const style = window.getComputedStyle(owner);
+                    if (style.display === 'none' || style.visibility === 'hidden' ||
+                        rect.width < 8 || rect.height < 8 ||
+                        rect.bottom <= 0 || rect.right <= 0 ||
+                        rect.top >= height || rect.left >= width) {
+                        continue;
+                    }
+                    if (owner.getAttribute('aria-disabled') === 'true' || owner.hasAttribute('disabled')) {
+                        continue;
+                    }
+                    const label = (owner.getAttribute('aria-label') || '').trim();
+                    const title = (owner.getAttribute('title') || '').trim();
+                    const text = (owner.innerText || owner.textContent || '').trim();
+                    if ((accepted.has(text) || accepted.has(label) || accepted.has(title)) &&
+                        nearEditor(rect)) {
+                        owner.setAttribute('data-synapse-comment-send-target', token);
+                        return true;
+                    }
+                    const centerX = rect.left + rect.width / 2;
+                    const centerY = rect.top + rect.height / 2;
+                    const textLooksWrong = text === '...' || text.includes('回复') || text.includes('分享');
+                    const classLooksWrong = /comment-item|reply|share/i.test(String(owner.className || ''));
+                    if (nearEditor(rect) && !textLooksWrong && !classLooksWrong &&
+                        rect.width <= 84 && rect.height <= 84) {
+                        geometric.push({
+                            owner,
+                            centerX,
+                            centerY,
+                            colored: looksSendColored(owner),
+                            area: rect.width * rect.height
+                        });
+                    }
+                }
+                geometric.sort((a, b) =>
+                    Number(b.colored) - Number(a.colored) ||
+                    b.centerX - a.centerX ||
+                    b.area - a.area
+                );
+                const picked = geometric[0]?.owner;
+                if (!picked) {
+                    return false;
+                }
+                picked.setAttribute('data-synapse-comment-send-target', token);
+                return true;
+            }""",
+            [token, editor_box],
+        ))
+    except Exception:
+        return None
+    if not found:
+        return None
+    target = page.locator(f'[data-synapse-comment-send-target="{token}"]')
+    try:
+        if await target.count() > 0 and await target.first.is_visible():
+            return target.first
+    except Exception:
+        pass
+    return None
+
+
+async def _send_comment_in_panel(
+    page: Any,
+    text: str,
+    *,
+    account_id: str = "",
+    record_id: str = "",
+) -> Optional[Dict[str, Any]]:
+    try:
+        original_page_url = str(getattr(page, "url", "") or "")
+        expected_aweme_id = await _current_douyin_aweme_id(page)
+        editor = await _find_douyin_comment_editor(page)
+        if editor is None:
+            activated = await _activate_douyin_comment_editor(page)
+            _log_douyin_comment_stage(record_id, "editor_activated", activated=activated)
+            if activated:
+                editor = await _find_douyin_comment_editor(page)
+        _log_douyin_comment_stage(record_id, "editor_found", found=bool(editor))
+        if editor is None:
+            logger.warning(
+                f"[AccountWarmup] Douyin comment editor not found record={record_id}"
+            )
+            return None
+        filled = await _fill_douyin_comment_editor(page, editor, text)
+        _log_douyin_comment_stage(record_id, "text_filled", success=filled)
+        if not filled:
+            logger.warning(
+                f"[AccountWarmup] Douyin comment editor fill verification failed record={record_id}"
+            )
+            return None
+        await _human_delay(page, 450, 1400)
+
+        send_button = await _find_douyin_comment_send_button(page, editor)
+        _log_douyin_comment_stage(record_id, "send_button_found", found=bool(send_button))
+        if send_button is None:
+            logger.warning(
+                f"[AccountWarmup] Douyin comment send button not found record={record_id}"
+            )
+            return None
+
+        # Bind this listener to the current video and text before clicking send.
+        # A warmup worker can have more than one active page, so accepting the
+        # first generic publish response here could associate another task's
+        # CID with this comment or incorrectly mark this attempt as failed.
+        async with page.expect_response(
+            lambda response: _matches_douyin_comment_publish_response(
+                response,
+                expected_aweme_id=expected_aweme_id,
+                expected_text=text,
+            ),
+            timeout=DOUYIN_COMMENT_PUBLISH_TIMEOUT_MS,
+        ) as response_info:
+            await send_button.click()
+            _log_douyin_comment_stage(record_id, "publish_click_sent")
+            await _human_delay(page, 600, 1200)
+            if await _douyin_comment_verification_required(page):
+                logger.warning(
+                    f"[AccountWarmup] Douyin comment verification required record={record_id}"
+                )
+                return None
+
+        publish_response = await response_info.value
+        _log_douyin_comment_stage(record_id, "publish_request_seen")
+        request_data = _parse_douyin_comment_publish_request(publish_response.request)
+        request_aweme_id = str(request_data.get("aweme_id") or "")
+        request_text = str(request_data.get("text") or "")
+        if expected_aweme_id and request_aweme_id and request_aweme_id != expected_aweme_id:
+            logger.warning(
+                f"[AccountWarmup] Douyin publish response aweme mismatch record={record_id} "
+                f"expected={expected_aweme_id} actual={request_aweme_id}"
+            )
+            return None
+        if request_text and request_text != text:
+            logger.warning(
+                f"[AccountWarmup] Douyin publish response text mismatch record={record_id}"
+            )
+            return None
+        http_status = int(getattr(publish_response, "status", 0) or 0)
+        try:
+            response_data = await publish_response.json()
+        except Exception as exc:
+            _log_douyin_comment_stage(
+                record_id,
+                "publish_response",
+                http_status=http_status,
+                json_error=type(exc).__name__,
+                cid_present=False,
+            )
+            logger.warning(
+                "[AccountWarmup] Douyin comment publish response unreadable "
+                f"record={record_id} aweme_id={request_aweme_id or expected_aweme_id} "
+                f"http_status={http_status} error={exc}"
+            )
+            return None
+        comment = response_data.get("comment") if isinstance(response_data, dict) else None
+        status_code = response_data.get("status_code") if isinstance(response_data, dict) else None
+        cid = str((comment or {}).get("cid") or "") if isinstance(comment, dict) else ""
+        _log_douyin_comment_stage(
+            record_id,
+            "publish_response",
+            http_status=http_status,
+            status_code=status_code,
+            cid_present=bool(cid),
+        )
+        if status_code != 0 or not cid:
+            logger.warning(
+                "[AccountWarmup] Douyin comment publish rejected "
+                f"record={record_id} aweme_id={request_data.get('aweme_id', '')} "
+                f"http_status={http_status} status_code={status_code} cid_present={bool(cid)}"
+            )
+            return None
+
+        aweme_id = str(request_data.get("aweme_id") or expected_aweme_id or "")
+        response_user = comment.get("user") if isinstance(comment.get("user"), dict) else {}
+        reply_id = str(comment.get("reply_id") or request_data.get("reply_id") or "")
+        reply_to_reply_id = str(
+            comment.get("reply_to_reply_id") or request_data.get("reply_to_reply_id") or ""
+        )
+        lifecycle_record = {
+            "account_id": str(account_id or ""),
+            "account_uid": response_user.get("uid") or response_user.get("uid_str"),
+            "account_sec_uid": response_user.get("sec_uid"),
+            "account_unique_id": response_user.get("unique_id"),
+            "cid": cid,
+            "aweme_id": aweme_id,
+            "video_url": f"https://www.douyin.com/video/{aweme_id}",
+            "original_page_url": original_page_url,
+            "text": str(comment.get("text") or request_data.get("text") or text),
+            "douyin_create_time": comment.get("create_time"),
+            "comment_type": "reply" if reply_id not in {"", "0"} else "comment",
+            "reply_id": reply_id or None,
+            "reply_to_reply_id": reply_to_reply_id or None,
+            "status": "active",
+            "warmup_record_id": str(record_id or "") or None,
+        }
+        persisted = douyin_comment_lifecycle_service.persist_published_comment(lifecycle_record)
+        logger.info(
+            "[AccountWarmup] Douyin comment captured "
+            f"record={record_id} account_id={account_id} aweme_id={aweme_id} "
+            f"cid={cid} storage={persisted.get('storage')}"
+        )
+        return persisted
+    except Exception as exc:
+        logger.warning(
+            f"[AccountWarmup] Douyin comment publish capture failed record={record_id}: {exc}"
+        )
+        return None
 
 
 async def _is_douyin_video_page(page: Any) -> bool:
@@ -1772,8 +2609,18 @@ async def _goto_with_retry(
 async def _enter_douyin_from_creator(context: Any, page: Any, keyword: str, record_id: str = "") -> Any:
     search_url = f"https://www.douyin.com/search/{quote(keyword)}?type=video"
     creator_url = "https://creator.douyin.com/creator-micro/home"
-    await _goto_with_retry(page, creator_url, record_id=record_id, wait_until="domcontentloaded", timeout=45000, attempts=2)
-    await _human_delay(page, 3000, 6200)
+    try:
+        await _goto_with_retry(page, creator_url, record_id=record_id, wait_until="domcontentloaded", timeout=45000, attempts=2)
+        await _human_delay(page, 3000, 6200)
+    except Exception as exc:
+        logger.warning(
+            f"[AccountWarmup] douyin creator entry failed, falling back to direct search "
+            f"record={record_id}: {exc}"
+        )
+        _update_record_fields(
+            record_id,
+            content_note="创作者中心入口不可用，正在回退到抖音主站搜索入口",
+        )
     # Do not click broad "抖音" text links here: Creator Center also contains
     # legal/qualification document links that can open 营业执照 images.
     await _goto_with_retry(page, search_url, record_id=record_id, wait_until="domcontentloaded", timeout=45000, attempts=2)
@@ -3476,7 +4323,13 @@ async def _assist_kuaishou_actions(page: Any, rules: Dict[str, Any], counts: Dic
         await _browse_kuaishou_comments(page)
 
 
-async def _assist_actions(page: Any, rules: Dict[str, Any], counts: Dict[str, int], record_id: str = "") -> None:
+async def _assist_actions(
+    page: Any,
+    rules: Dict[str, Any],
+    counts: Dict[str, int],
+    record_id: str = "",
+    account_id: str = "",
+) -> None:
     active_stage = str(rules.get("active_stage") or "1_3")
     stage_rule = _stage_rule_for_platform(rules, "douyin", active_stage)
     suggestions = stage_rule.get("suggestions") or rules.get("suggestions") or {}
@@ -3503,15 +4356,30 @@ async def _assist_actions(page: Any, rules: Dict[str, Any], counts: Dict[str, in
 
     comment_text = _choose_comment(rules)
     commented = False
-    if comment_text and suggestions.get("comment") and _should_act(probabilities.get("comment")):
-        opened = await _open_comment_panel(page)
-        if opened and await _send_comment_in_panel(page, comment_text):
+    comment_enabled = bool(comment_text and suggestions.get("comment"))
+    comment_triggered = comment_enabled and _should_act(probabilities.get("comment"))
+    if comment_enabled:
+        _log_douyin_comment_stage(
+            record_id,
+            "probability_triggered",
+            probability=probabilities.get("comment"),
+            triggered=comment_triggered,
+        )
+    if comment_triggered:
+        opened = await _open_comment_panel(page, record_id=record_id)
+        _log_douyin_comment_stage(record_id, "panel_opened", opened=opened)
+        if opened and await _send_comment_in_panel(
+            page,
+            comment_text,
+            account_id=account_id,
+            record_id=record_id,
+        ):
             counts["comment"] = counts.get("comment", 0) + 1
             _persist_action_counts(record_id, counts)
             commented = True
 
     if not commented and suggestions.get("browse_comment") and _should_act(probabilities.get("browse_comment")):
-        if await _open_comment_panel(page):
+        if await _open_comment_panel(page, record_id=record_id):
             for _ in range(random.randint(1, 3)):
                 try:
                     await page.mouse.wheel(0, random.randint(260, 760))
@@ -3612,6 +4480,1069 @@ async def _check_and_handle_verification(
             finished_at=_now(),
         )
         raise RuntimeError("手机验证等待超时，养号已停止")
+
+
+async def _search_tiktok_keyword(page: Any, keyword: str, record_id: str = "") -> bool:
+    search_url = PLATFORM_SEARCH_URLS["tiktok"].format(keyword=quote(keyword))
+    try:
+        await _goto_with_retry(
+            page,
+            search_url,
+            record_id=record_id,
+            wait_until="domcontentloaded",
+            timeout=60000,
+            attempts=3,
+        )
+    except Exception as exc:
+        logger.warning(f"[AccountWarmup] tiktok search failed record={record_id}: {exc}")
+        return False
+    await _human_delay(page, 3500, 7200)
+    return "tiktok.com" in str(getattr(page, "url", "") or "").lower()
+
+
+async def _tiktok_has_auth_cookie(page: Any) -> bool:
+    auth_cookie_names = {
+        "sessionid",
+        "sessionid_ss",
+        "sid_tt",
+        "sid_guard",
+        "uid_tt",
+        "uid_tt_ss",
+        "sso_uid_tt",
+        "sso_uid_tt_ss",
+    }
+    try:
+        cookies = await page.context.cookies()
+    except Exception:
+        return False
+    return any(
+        str(cookie.get("name") or "") in auth_cookie_names
+        and bool(cookie.get("value"))
+        and "tiktok.com" in str(cookie.get("domain") or "")
+        for cookie in cookies
+    )
+
+
+async def _tiktok_login_dom_state(page: Any) -> Dict[str, bool]:
+    try:
+        state = await page.evaluate(
+            """() => {
+                const visible = (el) => {
+                    if (!el) return false;
+                    const style = window.getComputedStyle(el);
+                    const rect = el.getBoundingClientRect();
+                    return style.display !== 'none' && style.visibility !== 'hidden' &&
+                        Number(style.opacity || 1) > 0 && rect.width > 4 && rect.height > 4 &&
+                        rect.bottom > 0 && rect.right > 0;
+                };
+                const firstVisible = (selectors) => selectors.some((selector) =>
+                    Array.from(document.querySelectorAll(selector)).some(visible)
+                );
+                return {
+                    profile: firstVisible([
+                        '[data-e2e="profile-icon"]',
+                        '[data-e2e="nav-profile"]',
+                        '[data-e2e="profile-avatar"]',
+                        'header a[href^="/@"] img',
+                        'nav a[href^="/@"] img'
+                    ]),
+                    login_button: firstVisible([
+                        '[data-e2e="top-login-button"]',
+                        'button[data-e2e*="login"]',
+                        'a[href*="/login"]'
+                    ]),
+                    login_form: firstVisible([
+                        '[data-e2e="login-modal"]',
+                        'form[action*="login"]',
+                        'input[type="password"]',
+                        'input[name="username"]'
+                    ])
+                };
+            }"""
+        )
+        return state if isinstance(state, dict) else {}
+    except Exception:
+        return {}
+
+
+async def _detect_tiktok_verification(page: Any) -> bool:
+    try:
+        detected = await page.evaluate(
+            """() => {
+                const visible = (el) => {
+                    if (!el) return false;
+                    const style = window.getComputedStyle(el);
+                    const rect = el.getBoundingClientRect();
+                    return style.display !== 'none' && style.visibility !== 'hidden' &&
+                        Number(style.opacity || 1) > 0 && rect.width > 20 && rect.height > 20;
+                };
+                const selectors = [
+                    'iframe[src*="captcha"]',
+                    '[id*="captcha"]',
+                    '[class*="captcha"]',
+                    '[data-e2e*="captcha"]',
+                    '[data-e2e*="verify"]'
+                ];
+                if (selectors.some((selector) => Array.from(document.querySelectorAll(selector)).some(visible))) {
+                    return true;
+                }
+                const text = (document.body?.innerText || '').toLowerCase();
+                return [
+                    'verify to continue',
+                    'security verification',
+                    'drag the puzzle piece',
+                    'complete the puzzle',
+                    'please verify',
+                    '安全验证',
+                    '请完成验证',
+                    '拖动滑块'
+                ].some((marker) => text.includes(marker));
+            }"""
+        )
+        return bool(detected)
+    except Exception:
+        return False
+
+
+async def _check_and_handle_tiktok_verification(page: Any, record_id: str, deadline: float) -> None:
+    if not await _detect_tiktok_verification(page):
+        return
+    verification_deadline = min(deadline, time.monotonic() + 300)
+    _update_record_fields(
+        record_id,
+        status="running",
+        summary="TikTok需要人工验证，养号已暂停",
+        content_note="检测到TikTok安全验证，请在浏览器中手动完成，系统不会自动绕过",
+    )
+    while time.monotonic() < verification_deadline:
+        if _record_status(record_id) == "cancelled":
+            return
+        await asyncio.sleep(5)
+        if not await _detect_tiktok_verification(page):
+            _update_record_fields(
+                record_id,
+                status="running",
+                summary="TikTok验证已完成，养号继续运行",
+                content_note="TikTok安全验证已通过，正在恢复浏览",
+            )
+            return
+        remaining = max(0, int(verification_deadline - time.monotonic()))
+        _update_record_fields(
+            record_id,
+            content_note=f"TikTok安全验证等待人工处理，剩余约 {remaining} 秒",
+        )
+    raise RuntimeError("TikTok安全验证等待超时，养号已停止")
+
+
+async def _tiktok_abnormal_page_reason(page: Any) -> str:
+    try:
+        url = str(getattr(page, "url", "") or "")
+        lower_url = url.lower()
+        if "tiktok.com" not in lower_url:
+            return f"TikTok页面跳转到非TikTok地址：{url}"
+        if "/login" in lower_url:
+            return "TikTok主站跳转到登录页，登录状态可能已失效"
+        if await _detect_tiktok_verification(page):
+            return "TikTok触发安全验证，需要人工处理"
+        body = await page.locator("body").inner_text(timeout=2500)
+        compact = " ".join(str(body or "").split()).lower()
+        if any(
+            marker in compact
+            for marker in (
+                "too many attempts",
+                "too many requests",
+                "something went wrong",
+                "page not available",
+                "not available in your region",
+                "访问过于频繁",
+                "操作过于频繁",
+                "当前地区不可用",
+            )
+        ):
+            return "TikTok页面异常、访问受限或当前地区不可用"
+        dom_state = await _tiktok_login_dom_state(page)
+        if dom_state.get("login_form"):
+            return "TikTok主站显示登录窗口，登录状态可能已失效"
+        if dom_state.get("login_button") and not dom_state.get("profile"):
+            return "TikTok主站未识别到已登录账号"
+    except Exception:
+        return ""
+    return ""
+
+
+async def _confirm_tiktok_login_ready(page: Any, keyword: str, record_id: str = "") -> bool:
+    if not await _tiktok_has_auth_cookie(page):
+        return False
+    for attempt in range(2):
+        await _check_and_handle_tiktok_verification(page, record_id, time.monotonic() + 300)
+        reason = await _tiktok_abnormal_page_reason(page)
+        if not reason:
+            return True
+        logger.warning(
+            f"[AccountWarmup] tiktok main-site login check failed record={record_id} "
+            f"attempt={attempt + 1}: {reason}"
+        )
+        try:
+            await _goto_with_retry(
+                page,
+                PLATFORM_HOME_URLS["tiktok"],
+                record_id=record_id,
+                wait_until="domcontentloaded",
+                timeout=60000,
+                attempts=2,
+            )
+            await _human_delay(page, 3500, 6500)
+            await _search_tiktok_keyword(page, keyword, record_id=record_id)
+        except Exception:
+            pass
+    return not bool(await _tiktok_abnormal_page_reason(page))
+
+
+async def _tiktok_video_signature(page: Any) -> str:
+    try:
+        return str(
+            await page.evaluate(
+                """() => {
+                    const visibleVideos = Array.from(document.querySelectorAll('video'))
+                        .map((video) => ({ video, rect: video.getBoundingClientRect() }))
+                        .filter(({ rect }) => rect.width > 80 && rect.height > 120 && rect.bottom > 0 && rect.right > 0)
+                        .sort((a, b) => (b.rect.width * b.rect.height) - (a.rect.width * a.rect.height));
+                    const video = visibleVideos[0]?.video || document.querySelector('video');
+                    const canonical = document.querySelector('link[rel="canonical"]')?.href || '';
+                    let videoUrl = location.href.split('#')[0];
+                    if (!/\/video\/\d+/.test(videoUrl) && video) {
+                        let node = video.parentElement;
+                        for (let depth = 0; node && depth < 10; depth += 1, node = node.parentElement) {
+                            const link = node.matches?.('a[href*="/video/"]') ? node : node.querySelector?.('a[href*="/video/"]');
+                            if (link?.href) {
+                                videoUrl = link.href;
+                                break;
+                            }
+                        }
+                    }
+                    const idMatch = `${videoUrl}|${canonical}`.match(/\/video\/(\d+)/);
+                    if (idMatch) return `video:${idMatch[1]}`;
+                    return [videoUrl, canonical, video?.currentSrc || video?.src || '', video?.poster || '', document.title || ''].join('|');
+                }"""
+            )
+            or ""
+        )
+    except Exception:
+        return str(getattr(page, "url", "") or "")
+
+
+async def _tiktok_video_playback_info(page: Any) -> Dict[str, Any]:
+    try:
+        info = await page.evaluate(
+            """() => {
+                const videos = Array.from(document.querySelectorAll('video'))
+                    .map((video) => ({ video, rect: video.getBoundingClientRect() }))
+                    .filter(({ rect }) => rect.width > 80 && rect.height > 120 && rect.bottom > 0 && rect.right > 0)
+                    .sort((a, b) => (b.rect.width * b.rect.height) - (a.rect.width * a.rect.height));
+                const video = videos[0]?.video;
+                if (!video) return {};
+                const finite = (value) => Number.isFinite(value) && value >= 0 ? Math.round(value * 10) / 10 : 0;
+                return {
+                    current_time: finite(video.currentTime),
+                    duration: finite(video.duration),
+                    paused: Boolean(video.paused),
+                    ended: Boolean(video.ended),
+                    src: video.currentSrc || video.src || ''
+                };
+            }"""
+        )
+        return info if isinstance(info, dict) else {}
+    except Exception:
+        return {}
+
+
+async def _tiktok_web_playback_restriction_reason(page: Any) -> str:
+    try:
+        reason = await page.evaluate(
+            """() => {
+                const markers = [
+                    '在 tiktok 应用中观看',
+                    '在tiktok应用中观看',
+                    '请在 tiktok 应用中观看',
+                    '无法在网页端观看',
+                    '此视频暂时无法观看',
+                    '视频当前不可用',
+                    'watch in the tiktok app',
+                    'open tiktok to watch',
+                    'this video is unavailable',
+                    'video currently unavailable'
+                ];
+                const visible = (element) => {
+                    const style = window.getComputedStyle(element);
+                    const rect = element.getBoundingClientRect();
+                    return style.display !== 'none' && style.visibility !== 'hidden' &&
+                        Number(style.opacity || 1) > 0 && rect.width > 20 && rect.height > 10 &&
+                        rect.bottom > 0 && rect.right > 0;
+                };
+                for (const element of Array.from(document.querySelectorAll('div, span, p'))) {
+                    if (!visible(element)) continue;
+                    const text = String(element.innerText || element.textContent || '').replace(/\s+/g, ' ').trim();
+                    if (!text || text.length > 180) continue;
+                    const lower = text.toLowerCase();
+                    if (markers.some((marker) => lower.includes(marker))) return text;
+                }
+                return '';
+            }"""
+        )
+        return str(reason or "").strip()
+    except Exception:
+        return ""
+
+
+async def _is_tiktok_video_page(page: Any) -> bool:
+    try:
+        url = str(getattr(page, "url", "") or "")
+        if "/video/" in url:
+            return True
+        return bool(
+            await page.evaluate(
+                """() => {
+                    const width = window.innerWidth || document.documentElement.clientWidth || 1280;
+                    const height = window.innerHeight || document.documentElement.clientHeight || 720;
+                    return Array.from(document.querySelectorAll('video')).some((video) => {
+                    const rect = video.getBoundingClientRect();
+                    return rect.width > width * 0.28 && rect.height > height * 0.45 &&
+                        rect.bottom > 0 && rect.right > 0;
+                    });
+                }"""
+            )
+        )
+    except Exception:
+        return False
+
+
+async def _collect_tiktok_search_video_candidates(page: Any) -> List[Dict[str, Any]]:
+    try:
+        candidates = await page.evaluate(
+            """() => {
+                const viewportWidth = window.innerWidth || document.documentElement.clientWidth || 1280;
+                const viewportHeight = window.innerHeight || document.documentElement.clientHeight || 720;
+                const anchors = Array.from(document.querySelectorAll('a[href*="/video/"]'));
+                const bestByUrl = new Map();
+                anchors.forEach((anchor, index) => {
+                    const rect = anchor.getBoundingClientRect();
+                    const style = window.getComputedStyle(anchor);
+                    if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity || 1) <= 0) {
+                        return;
+                    }
+                    if (rect.width < 40 || rect.height < 40) return;
+                    try {
+                        const url = new URL(anchor.href, location.origin).toString();
+                        const area = rect.width * rect.height;
+                        const existing = bestByUrl.get(url);
+                        if (!existing || area > existing.area) {
+                            bestByUrl.set(url, {
+                                index,
+                                url,
+                                area,
+                                top: rect.top,
+                                left: rect.left,
+                                in_viewport: rect.bottom > 0 && rect.right > 0 &&
+                                    rect.top < viewportHeight && rect.left < viewportWidth
+                            });
+                        }
+                    } catch (_) {}
+                });
+                return Array.from(bestByUrl.values()).sort((a, b) =>
+                    Number(b.in_viewport) - Number(a.in_viewport) || a.top - b.top || a.left - b.left
+                );
+            }"""
+        )
+        return [item for item in candidates if isinstance(item, dict) and item.get("url")]
+    except Exception:
+        return []
+
+
+async def _open_tiktok_video_from_search(page: Any, offset: int = 0, record_id: str = "") -> bool:
+    if "/search" not in str(getattr(page, "url", "") or "") and await _is_tiktok_video_page(page):
+        return True
+
+    for attempt in range(3):
+        candidates = await _collect_tiktok_search_video_candidates(page)
+        if candidates:
+            target_meta = candidates[min(max(offset, 0), len(candidates) - 1)]
+            target_index = _safe_int(target_meta.get("index"), -1)
+            try:
+                if target_index < 0:
+                    raise RuntimeError("TikTok搜索结果缺少可点击的视频索引")
+                target = page.locator('a[href*="/video/"]').nth(target_index)
+                await target.scroll_into_view_if_needed(timeout=5000)
+                await _human_delay(page, 500, 1400)
+                box = await target.bounding_box()
+                if not box or box.get("width", 0) < 20 or box.get("height", 0) < 20:
+                    raise RuntimeError("TikTok搜索结果视频卡片不可见")
+                click_x = float(box["x"]) + float(box["width"]) * random.uniform(0.35, 0.65)
+                click_y = float(box["y"]) + float(box["height"]) * random.uniform(0.30, 0.62)
+                await page.mouse.move(click_x, click_y, steps=random.randint(4, 10))
+                await _human_delay(page, 180, 650)
+                await page.mouse.click(click_x, click_y)
+                _update_record_fields(
+                    record_id,
+                    content_note=f"已点击TikTok搜索结果第 {min(max(offset, 0), len(candidates) - 1) + 1} 个视频，正在进入详情页",
+                )
+                for _ in range(20):
+                    await page.wait_for_timeout(500)
+                    if "/search" not in str(getattr(page, "url", "") or "") and await _is_tiktok_video_page(page):
+                        await _human_delay(page, 1200, 2600)
+                        return True
+            except Exception as exc:
+                logger.warning(
+                    f"[AccountWarmup] tiktok search result click failed record={record_id} "
+                    f"attempt={attempt + 1}: {exc}"
+                )
+        if attempt < 2:
+            await _nudge_search_results(page)
+            await _human_delay(page, 900, 2200)
+    return "/search" not in str(getattr(page, "url", "") or "") and await _is_tiktok_video_page(page)
+
+
+def _record_tiktok_view_signature(
+    record_id: str,
+    counts: Dict[str, int],
+    seen_signatures: set[str],
+    signature: str,
+    *,
+    content_note: str,
+    playback: Optional[Dict[str, Any]] = None,
+) -> bool:
+    if not signature or signature in seen_signatures:
+        return False
+    seen_signatures.add(signature)
+    counts["view"] = counts.get("view", 0) + 1
+    _update_record_fields(record_id, action_counts=counts, content_note=content_note)
+    playback = playback or {}
+    logger.info(
+        f"[AccountWarmup] tiktok view counted record={record_id} "
+        f"view={counts.get('view', 0)} duration={playback.get('duration', 0)} "
+        f"current={playback.get('current_time', 0)} signature={signature[:80]}"
+    )
+    return True
+
+
+async def _watch_tiktok_with_view_tracking(
+    page: Any,
+    *,
+    seconds: int,
+    record_id: str,
+    counts: Dict[str, int],
+    seen_signatures: set[str],
+    qualified_watch_seconds: int,
+    keyword: str,
+    blocked_keyword: str = "",
+) -> int:
+    restriction_reason = await _tiktok_web_playback_restriction_reason(page)
+    if restriction_reason:
+        _update_record_fields(
+            record_id,
+            content_note=f"当前TikTok视频限制网页端观看，已直接跳过：{restriction_reason}",
+        )
+        logger.info(
+            f"[AccountWarmup] tiktok restricted web video skipped record={record_id} "
+            f"reason={restriction_reason[:120]}"
+        )
+        return -1
+
+    current_signature = await _tiktok_video_signature(page)
+    current_playback = await _tiktok_video_playback_info(page)
+    current_watched = 0
+    counted_views = 0
+    stalled_samples = 0
+
+    async def finish_segment(signature: str, watched: int, playback: Dict[str, Any]) -> None:
+        nonlocal counted_views
+        if not signature:
+            return
+        if watched < qualified_watch_seconds:
+            _update_record_fields(
+                record_id,
+                content_note=f"当前TikTok视频仅停留 {watched} 秒，低于有效门槛 {qualified_watch_seconds} 秒，未计入浏览",
+            )
+            return
+        duration = playback.get("duration", 0)
+        prefix = f"命中黑名单「{blocked_keyword}」，" if blocked_keyword else f"关键词「{keyword}」，"
+        if _record_tiktok_view_signature(
+            record_id,
+            counts,
+            seen_signatures,
+            signature,
+            content_note=(
+                f"{prefix}已观看 {watched} 秒"
+                f"{f'，视频时长约 {duration} 秒' if duration else ''}，"
+                f"计入第 {counts.get('view', 0) + 1} 个TikTok浏览"
+            ),
+            playback=playback,
+        ):
+            counted_views += 1
+
+    for elapsed in range(max(0, seconds)):
+        restriction_reason = await _tiktok_web_playback_restriction_reason(page)
+        if restriction_reason:
+            _update_record_fields(
+                record_id,
+                content_note=f"当前TikTok视频限制网页端观看，已直接跳过：{restriction_reason}",
+            )
+            return -1
+        await page.wait_for_timeout(1000)
+        sampled_playback = await _tiktok_video_playback_info(page)
+        previous_time = float(current_playback.get("current_time") or 0)
+        sampled_time = float(sampled_playback.get("current_time") or 0)
+        if sampled_time > previous_time + 0.05:
+            current_watched += 1
+            stalled_samples = 0
+        elif (
+            sampled_time <= 0
+            and float(sampled_playback.get("duration") or 0) <= 0
+            and bool(sampled_playback.get("paused", True))
+        ):
+            stalled_samples += 1
+        else:
+            stalled_samples = 0
+        if stalled_samples >= 4:
+            _update_record_fields(
+                record_id,
+                content_note="当前TikTok视频连续4秒没有可播放媒体或播放进度，已直接跳过",
+            )
+            logger.info(
+                f"[AccountWarmup] tiktok stalled web video skipped record={record_id} "
+                f"signature={current_signature[:80]}"
+            )
+            return -1
+        if sampled_playback:
+            current_playback = sampled_playback
+        if elapsed == max(0, seconds) // 2:
+            try:
+                size = page.viewport_size or {"width": 1280, "height": 720}
+                await page.mouse.move(
+                    random.randint(int(size["width"] * 0.25), int(size["width"] * 0.75)),
+                    random.randint(int(size["height"] * 0.20), int(size["height"] * 0.75)),
+                    steps=random.randint(4, 10),
+                )
+            except Exception:
+                pass
+        next_signature = await _tiktok_video_signature(page)
+        if next_signature and current_signature and next_signature != current_signature:
+            await finish_segment(current_signature, current_watched, current_playback)
+            current_signature = next_signature
+            current_playback = await _tiktok_video_playback_info(page)
+            current_watched = 0
+        elif next_signature and not current_signature:
+            current_signature = next_signature
+            current_playback = await _tiktok_video_playback_info(page)
+            current_watched = 0
+
+    latest_playback = await _tiktok_video_playback_info(page)
+    await finish_segment(current_signature, current_watched, latest_playback or current_playback)
+    return counted_views
+
+
+async def _advance_tiktok_video(page: Any) -> bool:
+    before = await _tiktok_video_signature(page)
+
+    async def changed() -> bool:
+        await _human_delay(page, 1200, 2600)
+        after = await _tiktok_video_signature(page)
+        return bool(after and after != before and await _is_tiktok_video_page(page))
+
+    for selector in (
+        '[data-e2e="feed-navigation-next"]',
+        '[data-e2e="arrow-right"]',
+        '[data-e2e="next-video"]',
+        'button[aria-label*="next" i]',
+    ):
+        try:
+            target = page.locator(selector).first
+            if await target.count() and await target.is_visible():
+                await target.click(timeout=2500)
+                if await changed():
+                    return True
+        except Exception:
+            continue
+    for key in ("ArrowDown", "PageDown"):
+        try:
+            await page.keyboard.press(key)
+            if await changed():
+                return True
+        except Exception:
+            continue
+    try:
+        await page.mouse.wheel(0, random.randint(850, 1450))
+        return await changed()
+    except Exception:
+        return False
+
+
+async def _tiktok_action_state(page: Any, action: str) -> Dict[str, Any]:
+    selector_map = {
+        "like": '[data-e2e="browse-like-icon"], [data-e2e="like-icon"]',
+        "favorite": '[data-e2e="browse-favorite-icon"], [data-e2e="favorite-icon"]',
+        "comment": '[data-e2e="browse-comment-icon"], [data-e2e="comment-icon"]',
+        "follow": '[data-e2e="browse-follow"] button, [data-e2e="browse-follow"], [data-e2e="feed-follow"]',
+    }
+    selector = selector_map.get(action)
+    if not selector:
+        return {"found": False, "active": False}
+    try:
+        state = await page.evaluate(
+            """([selector, action]) => {
+                const width = window.innerWidth || document.documentElement.clientWidth || 1280;
+                const height = window.innerHeight || document.documentElement.clientHeight || 720;
+                const visibleArea = (rect) => {
+                    const visibleWidth = Math.max(0, Math.min(rect.right, width) - Math.max(rect.left, 0));
+                    const visibleHeight = Math.max(0, Math.min(rect.bottom, height) - Math.max(rect.top, 0));
+                    return visibleWidth * visibleHeight;
+                };
+                const visible = (element) => {
+                    const style = window.getComputedStyle(element);
+                    const rect = element.getBoundingClientRect();
+                    return style.display !== 'none' && style.visibility !== 'hidden' &&
+                        Number(style.opacity || 1) > 0 && visibleArea(rect) > 20;
+                };
+                const actionStackVisible = Array.from(document.querySelectorAll(
+                    '[data-e2e="browse-like-icon"], [data-e2e="like-icon"]'
+                )).some(visible);
+                const seen = new Set();
+                const candidates = Array.from(document.querySelectorAll(selector))
+                    .map((raw) => raw.closest('button, [role="button"], a') || raw)
+                    .filter((element) => {
+                        if (seen.has(element)) return false;
+                        seen.add(element);
+                        return visible(element);
+                    })
+                    .map((element) => ({ element, rect: element.getBoundingClientRect() }))
+                    .sort((a, b) => visibleArea(b.rect) - visibleArea(a.rect) || a.rect.top - b.rect.top);
+                const target = candidates[0]?.element;
+                if (!target) {
+                    return {
+                        found: false,
+                        active: action === 'follow' && actionStackVisible,
+                        action_stack_visible: actionStackVisible
+                    };
+                }
+                const rect = target.getBoundingClientRect();
+                const aria = (target.getAttribute('aria-label') || '').toLowerCase();
+                const pressed = (target.getAttribute('aria-pressed') || '').toLowerCase();
+                const buttonText = (target.innerText || target.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
+                const svg = target.querySelector('svg');
+                const fragments = [];
+                for (const element of [target, svg, ...(svg ? Array.from(svg.querySelectorAll('path, use')) : [])]) {
+                    if (!element) continue;
+                    const style = window.getComputedStyle(element);
+                    fragments.push([
+                        style.color || '',
+                        style.fill || '',
+                        element.getAttribute?.('color') || '',
+                        element.getAttribute?.('fill') || '',
+                        element.getAttribute?.('class') || ''
+                    ].join(' '));
+                }
+                const colorText = fragments.join(' ');
+                let active = false;
+                if (action === 'like') {
+                    active = pressed === 'true' || /unlike|取消点赞/.test(aria) ||
+                        /254,\s*44,\s*85|255,\s*44,\s*85|#fe2c55|#ff2c55/i.test(colorText);
+                } else if (action === 'favorite') {
+                    active = pressed === 'true' || /remove from favorites|unfavorite|取消收藏|移出收藏|从收藏中移除/.test(aria) ||
+                        /255,\s*196|250,\s*206|#ffc400|#face15|#ffd000/i.test(colorText);
+                } else if (action === 'follow') {
+                    active = pressed === 'true' || /following|unfollow|已关注|取消关注/.test(`${aria} ${buttonText}`);
+                }
+                return {
+                    found: true,
+                    active,
+                    action_stack_visible: actionStackVisible,
+                    aria,
+                    pressed,
+                    text: buttonText,
+                    x: rect.left + rect.width / 2,
+                    y: rect.top + Math.min(rect.height / 2, 28)
+                };
+            }""",
+            [selector, action],
+        )
+        return state if isinstance(state, dict) else {"found": False, "active": False}
+    except Exception:
+        return {"found": False, "active": False}
+
+
+async def _click_tiktok_action(page: Any, action: str) -> bool:
+    before = await _tiktok_action_state(page, action)
+    if action in {"like", "favorite", "follow"} and before.get("active"):
+        return False
+    if not before.get("found") or before.get("x") is None or before.get("y") is None:
+        return False
+    try:
+        await page.mouse.move(float(before["x"]), float(before["y"]), steps=random.randint(3, 8))
+        await _human_delay(page, 150, 550)
+        await page.mouse.click(float(before["x"]), float(before["y"]))
+        await _human_delay(page, 900, 2200)
+        if action == "comment":
+            return True
+        after = await _tiktok_action_state(page, action)
+        return bool(after.get("active"))
+    except Exception:
+        return False
+
+
+async def _tiktok_comment_panel_open(page: Any) -> bool:
+    try:
+        return bool(
+            await page.evaluate(
+                """() => {
+                    const visible = (element) => {
+                        const style = window.getComputedStyle(element);
+                        const rect = element.getBoundingClientRect();
+                        return style.display !== 'none' && style.visibility !== 'hidden' &&
+                            Number(style.opacity || 1) > 0 && rect.width > 20 && rect.height > 12 &&
+                            rect.bottom > 0 && rect.right > 0;
+                    };
+                    const selectors = [
+                        '[data-e2e="comment-input"]',
+                        '[data-e2e="comment-list"]',
+                        '[contenteditable="true"][role="textbox"]',
+                        'textarea[placeholder*="comment" i]',
+                        'input[placeholder*="comment" i]',
+                        'textarea[placeholder*="评论"]',
+                        'input[placeholder*="评论"]'
+                    ];
+                    return selectors.some((selector) =>
+                        Array.from(document.querySelectorAll(selector)).some(visible)
+                    );
+                }"""
+            )
+        )
+    except Exception:
+        return False
+
+
+async def _open_tiktok_comment_panel(page: Any) -> bool:
+    if await _tiktok_comment_panel_open(page):
+        return True
+    if not await _click_tiktok_action(page, "comment"):
+        return False
+    for _ in range(10):
+        await page.wait_for_timeout(700)
+        if await _tiktok_comment_panel_open(page):
+            return True
+    return False
+
+
+async def _close_tiktok_comment_panel(page: Any) -> None:
+    if not await _tiktok_comment_panel_open(page):
+        return
+    for selector in (
+        '[data-e2e="browse-close"]',
+        '[data-e2e="comment-close"]',
+        'button[aria-label*="close" i]',
+        'button[aria-label*="关闭"]',
+    ):
+        try:
+            target = page.locator(selector).first
+            if await target.count() and await target.is_visible():
+                await target.click(timeout=2000)
+                await _human_delay(page, 600, 1400)
+                if not await _tiktok_comment_panel_open(page):
+                    return
+        except Exception:
+            continue
+    try:
+        await page.keyboard.press("Escape")
+        await _human_delay(page, 600, 1400)
+    except Exception:
+        pass
+
+
+async def _browse_tiktok_comments(page: Any) -> bool:
+    if not await _open_tiktok_comment_panel(page):
+        return False
+    try:
+        point = await page.evaluate(
+            """() => {
+                const width = window.innerWidth || document.documentElement.clientWidth || 1280;
+                const height = window.innerHeight || document.documentElement.clientHeight || 720;
+                const candidates = Array.from(document.querySelectorAll('div, aside, section'))
+                    .map((element) => ({ element, rect: element.getBoundingClientRect() }))
+                    .filter(({ element, rect }) => rect.width > 260 && rect.height > height * 0.35 &&
+                        rect.right > width * 0.55 && element.scrollHeight > element.clientHeight + 40)
+                    .sort((a, b) => (b.element.scrollHeight - b.element.clientHeight) -
+                        (a.element.scrollHeight - a.element.clientHeight));
+                const target = candidates[0];
+                if (!target) return { x: width * 0.80, y: height * 0.60 };
+                return {
+                    x: target.rect.left + target.rect.width * 0.55,
+                    y: target.rect.top + target.rect.height * 0.55
+                };
+            }"""
+        )
+        x = float((point or {}).get("x") or 900)
+        y = float((point or {}).get("y") or 480)
+        for _ in range(random.randint(1, 3)):
+            await page.mouse.move(x, y, steps=random.randint(3, 8))
+            await page.mouse.wheel(0, random.randint(260, 720))
+            await _human_delay(page, 800, 1800)
+        return True
+    except Exception:
+        return False
+
+
+async def _tiktok_comment_occurrences(page: Any, text: str) -> int:
+    try:
+        return int(
+            await page.evaluate(
+                """(expected) => {
+                    const normalize = (value) => String(value || '').replace(/\s+/g, ' ').trim();
+                    const visible = (element) => {
+                        const style = window.getComputedStyle(element);
+                        const rect = element.getBoundingClientRect();
+                        return style.display !== 'none' && style.visibility !== 'hidden' &&
+                            Number(style.opacity || 1) > 0 && rect.width > 4 && rect.height > 4 &&
+                            rect.bottom > 0 && rect.right > 0;
+                    };
+                    return Array.from(document.querySelectorAll('p, span, div, li'))
+                        .filter((element) => !element.isContentEditable && visible(element))
+                        .filter((element) => normalize(element.textContent) === normalize(expected))
+                        .length;
+                }""",
+                text,
+            )
+        )
+    except Exception:
+        return 0
+
+
+async def _send_tiktok_comment(page: Any, text: str) -> bool:
+    if not text or not await _open_tiktok_comment_panel(page):
+        return False
+    before_occurrences = await _tiktok_comment_occurrences(page, text)
+    editor = None
+    for selector in (
+        '[data-e2e="comment-input"] [contenteditable="true"]',
+        '[contenteditable="true"][role="textbox"]',
+        'textarea[placeholder*="comment" i]',
+        'input[placeholder*="comment" i]',
+        'textarea[placeholder*="评论"]',
+        'input[placeholder*="评论"]',
+    ):
+        try:
+            locator = page.locator(selector)
+            for index in range(min(await locator.count(), 6)):
+                candidate = locator.nth(index)
+                if await candidate.is_visible():
+                    editor = candidate
+                    break
+            if editor:
+                break
+        except Exception:
+            continue
+    if not editor:
+        return False
+    try:
+        await editor.click(timeout=2500)
+        await editor.fill(text, timeout=3500)
+    except Exception:
+        try:
+            await editor.click(timeout=2500)
+            await page.keyboard.press("Control+A")
+            await page.keyboard.type(text, delay=_typing_delay())
+        except Exception:
+            return False
+    await _human_delay(page, 500, 1400)
+
+    sent = False
+    for selector in (
+        '[data-e2e="comment-post"]',
+        'button:has-text("Post")',
+        '[role="button"]:has-text("Post")',
+        'button:has-text("发布")',
+        '[role="button"]:has-text("发布")',
+        'button:has-text("发送")',
+        '[role="button"]:has-text("发送")',
+    ):
+        try:
+            target = page.locator(selector).first
+            if await target.count() and await target.is_visible() and await target.is_enabled():
+                await target.click(timeout=2500)
+                sent = True
+                break
+        except Exception:
+            continue
+    if not sent:
+        try:
+            await editor.press("Enter", timeout=2500)
+            sent = True
+        except Exception:
+            return False
+    if not sent:
+        return False
+
+    await _human_delay(page, 1500, 3200)
+    if await _detect_tiktok_verification(page):
+        return False
+    for _ in range(8):
+        if await _tiktok_comment_occurrences(page, text) > before_occurrences:
+            return True
+        await page.wait_for_timeout(750)
+    return False
+
+
+async def _assist_tiktok_actions(
+    page: Any,
+    rules: Dict[str, Any],
+    counts: Dict[str, int],
+    record_id: str = "",
+) -> None:
+    active_stage = str(rules.get("active_stage") or "1_3")
+    stage_rule = _stage_rule_for_platform(rules, "tiktok", active_stage)
+    suggestions = stage_rule.get("suggestions") or rules.get("suggestions") or {}
+    probabilities = stage_rule.get("probabilities") or rules.get("probabilities") or {}
+
+    if suggestions.get("like") and _should_act(probabilities.get("like")):
+        if await _click_tiktok_action(page, "like"):
+            counts["like"] = counts.get("like", 0) + 1
+            _persist_action_counts(record_id, counts)
+
+    if suggestions.get("favorite") and _should_act(probabilities.get("favorite")):
+        if await _click_tiktok_action(page, "favorite"):
+            counts["favorite"] = counts.get("favorite", 0) + 1
+            _persist_action_counts(record_id, counts)
+
+    if suggestions.get("follow") and _should_act(probabilities.get("follow")):
+        if await _click_tiktok_action(page, "follow"):
+            counts["follow"] = counts.get("follow", 0) + 1
+            _persist_action_counts(record_id, counts)
+
+    comment_text = _choose_comment(rules)
+    commented = False
+    if comment_text and suggestions.get("comment") and _should_act(probabilities.get("comment")):
+        if await _send_tiktok_comment(page, comment_text):
+            counts["comment"] = counts.get("comment", 0) + 1
+            _persist_action_counts(record_id, counts)
+            commented = True
+
+    if not commented and suggestions.get("browse_comment") and _should_act(probabilities.get("browse_comment")):
+        await _browse_tiktok_comments(page)
+
+
+async def _execute_tiktok_warmup(
+    *,
+    page: Any,
+    record_id: str,
+    rules: Dict[str, Any],
+    keyword_list: List[str],
+    keyword: str,
+    deadline: float,
+    counts: Dict[str, int],
+    min_watch: int,
+    max_watch: int,
+    min_switch_swipes: int,
+    max_switch_swipes: int,
+    timing: Dict[str, Any],
+) -> None:
+    keyword_index = max(0, keyword_list.index(keyword)) if keyword in keyword_list else 0
+    videos_in_keyword = 0
+    switch_after = random.randint(min_switch_swipes, max_switch_swipes)
+    seen_video_signatures: set[str] = set()
+    qualified_watch_seconds = max(1, _safe_int(timing.get("qualified_watch_seconds"), 5))
+
+    _update_record_fields(record_id, content_note=f"已进入TikTok，正在搜索：{keyword}")
+    if not await _search_tiktok_keyword(page, keyword, record_id=record_id):
+        raise RuntimeError("未能打开TikTok搜索页，请检查网络、代理或地区可用性")
+    if not await _confirm_tiktok_login_ready(page, keyword, record_id=record_id):
+        raise RuntimeError("TikTok主站未登录，请重新添加账号并确认主站登录状态")
+
+    opened_first = await _open_tiktok_video_from_search(page, 0, record_id=record_id)
+    if not opened_first:
+        _update_record_fields(record_id, content_note="TikTok搜索页暂未打开视频，正在切换到推荐页重试")
+        await _goto_with_retry(
+            page,
+            PLATFORM_HOME_URLS["tiktok"],
+            record_id=record_id,
+            wait_until="domcontentloaded",
+            timeout=45000,
+            attempts=2,
+        )
+        await _human_delay(page, 3000, 6500)
+        opened_first = await _is_tiktok_video_page(page)
+    if not opened_first:
+        raise RuntimeError("已打开TikTok页面，但未检测到具体视频播放区域")
+
+    while time.monotonic() < deadline:
+        if _record_status(record_id) == "cancelled":
+            _update_record_fields(record_id, status="cancelled", summary="用户已停止自动辅助执行", finished_at=_now())
+            return
+        await _check_and_handle_tiktok_verification(page, record_id, deadline)
+        abnormal_reason = await _tiktok_abnormal_page_reason(page)
+        if abnormal_reason:
+            raise RuntimeError(abnormal_reason)
+        if not await _is_tiktok_video_page(page):
+            _update_record_fields(record_id, content_note="TikTok视频详情已关闭，正在从搜索结果重新进入下一条视频")
+            current_url = str(getattr(page, "url", "") or "")
+            if "/search" not in current_url:
+                await _search_tiktok_keyword(page, keyword, record_id=record_id)
+            reopened = await _open_tiktok_video_from_search(page, videos_in_keyword, record_id=record_id)
+            if not reopened:
+                raise RuntimeError("当前TikTok页面未检测到视频播放区域，重新点击搜索结果后仍未恢复")
+            continue
+
+        signature = await _tiktok_video_signature(page)
+        if signature and signature in seen_video_signatures:
+            _update_record_fields(record_id, content_note="当前TikTok视频已计入浏览，正在切换下一个视频")
+            await _advance_tiktok_video(page)
+            continue
+
+        blocked_keyword = await _page_contains_blocked_keyword(page, rules)
+        watch_seconds = _next_watch_seconds(min_watch, max_watch, deadline)
+        if watch_seconds <= 0:
+            break
+        if blocked_keyword:
+            note = (
+                f"当前TikTok内容命中黑名单关键词「{blocked_keyword}」，"
+                f"按配置停留 {watch_seconds} 秒后跳过互动"
+            )
+        else:
+            note = (
+                f"正在用关键词「{keyword}」观看第 {counts.get('view', 0) + 1} 个TikTok视频，"
+                f"预计停留 {watch_seconds} 秒"
+            )
+        _update_record_fields(record_id, content_note=note)
+        counted_views = await _watch_tiktok_with_view_tracking(
+            page,
+            seconds=watch_seconds,
+            record_id=record_id,
+            counts=counts,
+            seen_signatures=seen_video_signatures,
+            qualified_watch_seconds=qualified_watch_seconds,
+            keyword=keyword,
+            blocked_keyword=blocked_keyword,
+        )
+        restricted_video = counted_views < 0
+        videos_in_keyword += 1 if restricted_video else max(1, counted_views)
+        if not restricted_video:
+            await _human_delay(page, 300, 1500)
+        if counted_views > 0 and not blocked_keyword:
+            await _assist_tiktok_actions(page, rules, counts, record_id=record_id)
+            _update_record_fields(record_id, action_counts=counts)
+            await _check_and_handle_tiktok_verification(page, record_id, deadline)
+
+        if videos_in_keyword >= switch_after and len(keyword_list) > 1 and time.monotonic() < deadline:
+            keyword_index = (keyword_index + 1) % len(keyword_list)
+            keyword = keyword_list[keyword_index]
+            videos_in_keyword = 0
+            switch_after = random.randint(min_switch_swipes, max_switch_swipes)
+            _update_record_fields(record_id, content_note=f"达到换词浏览数，正在切换TikTok关键词：{keyword}")
+            if await _search_tiktok_keyword(page, keyword, record_id=record_id):
+                await _check_and_handle_tiktok_verification(page, record_id, deadline)
+                await _open_tiktok_video_from_search(page, 0, record_id=record_id)
+            continue
+
+        if not await _advance_tiktok_video(page):
+            _update_record_fields(record_id, content_note="TikTok未切换到新视频，正在重新打开搜索结果")
+            if await _search_tiktok_keyword(page, keyword, record_id=record_id):
+                await _open_tiktok_video_from_search(page, videos_in_keyword, record_id=record_id)
 
 
 async def _execute_kuaishou_warmup(
@@ -3880,6 +5811,7 @@ async def _execute_xiaohongshu_warmup(
 async def _execute_warmup_record(record_id: str) -> None:
     browser = None
     context = None
+    page = None
     playwright = None
     keep_browser_for_debug = False
     counts: Dict[str, int] = {}
@@ -3950,22 +5882,36 @@ async def _execute_warmup_record(record_id: str) -> None:
         )
 
         playwright = await async_playwright().start()
-        warmup_launch_kwargs = _build_warmup_launch_kwargs()
-        warmup_browser_name = "系统 Chrome" if warmup_launch_kwargs.get("executable_path") else "内置 Chromium"
-        logger.info(f"[AccountWarmup] browser={warmup_browser_name} launch={warmup_launch_kwargs}")
-        _update_record_fields(record_id, content_note=f"正在使用{warmup_browser_name}打开{PLATFORM_LABELS.get(platform, platform)}养号入口")
-        browser, context, _, _ = await create_context_with_policy(
+        browser, context, fingerprint, network, _ = await _create_warmup_browser_context(
             playwright,
             platform=platform,
-            account_id=None,
-            headless=False,
+            account=account,
             storage_state=storage_state,
-            force_ephemeral=True,
-            launch_kwargs=warmup_launch_kwargs,
-            disable_proxy=_warmup_disable_proxy(),
-            ignore_policy_proxy=_warmup_ignore_policy_proxy(),
+            record_id=record_id,
         )
         page = await context.new_page()
+        if network.get("mode") == "bound_proxy" or platform == "tiktok":
+            if not fingerprint or not fingerprint.get("device_id"):
+                raise RuntimeError(f"{PLATFORM_LABELS.get(platform, platform)}账号稳定指纹生成失败，已停止养号")
+            outbound_ip = await _verify_warmup_browser_outbound_ip(
+                browser,
+                network,
+                record_id,
+                platform=platform,
+            )
+            network_note = network.get("description") or f"{PLATFORM_LABELS.get(platform, platform)}网络已准备"
+            if outbound_ip:
+                network_note = f"{network_note}；浏览器公网出口已验证为 {outbound_ip}"
+            else:
+                network_note = f"{network_note}；公网出口检测暂不可用"
+            _update_record_fields(
+                record_id,
+                network_mode=network.get("mode"),
+                proxy_ip_id=network.get("ip_id") or "",
+                outbound_ip=outbound_ip,
+                fingerprint_status="stable",
+                content_note=network_note,
+            )
 
         keyword_list = _copy_library_keywords(rules)
         keyword = record.get("keyword") or (keyword_list[0] if keyword_list else "")
@@ -3976,6 +5922,32 @@ async def _execute_warmup_record(record_id: str) -> None:
         keyword_index = max(0, keyword_list.index(keyword)) if keyword in keyword_list else 0
         videos_in_keyword = 0
         switch_after = random.randint(min_switch_swipes, max_switch_swipes)
+
+        if platform == "tiktok":
+            _update_record_fields(record_id, content_note="正在打开TikTok主站")
+            await _execute_tiktok_warmup(
+                page=page,
+                record_id=record_id,
+                rules=rules,
+                keyword_list=keyword_list,
+                keyword=keyword,
+                deadline=deadline,
+                counts=counts,
+                min_watch=min_watch,
+                max_watch=max_watch,
+                min_switch_swipes=min_switch_swipes,
+                max_switch_swipes=max_switch_swipes,
+                timing=timing,
+            )
+            _update_record_fields(
+                record_id,
+                status="finished",
+                action_counts=counts,
+                summary="自动辅助执行完成",
+                content_note=f"完成TikTok浏览 {counts.get('view', 0)} 次",
+                finished_at=_now(),
+            )
+            return
 
         if platform == "kuaishou":
             _update_record_fields(record_id, content_note="正在打开快手主站")
@@ -4108,7 +6080,13 @@ async def _execute_warmup_record(record_id: str) -> None:
             )
             await _watch_with_natural_motion(page, watch_seconds)
             await _human_delay(page, 300, 1500)
-            await _assist_actions(page, rules, counts, record_id=record_id)
+            await _assist_actions(
+                page,
+                rules,
+                counts,
+                record_id=record_id,
+                account_id=str(account.get("account_id") or ""),
+            )
             _update_record_fields(record_id, action_counts=counts)
             await _check_and_handle_verification(page, record_id, deadline)
             videos_in_keyword += 1
@@ -4384,7 +6362,7 @@ async def create_binding(payload: BindingPayload) -> Dict[str, Any]:
 
     account = next((item for item in _warmup_accounts() if item["account_id"] == payload.account_id), None)
     if not account:
-        raise HTTPException(status_code=400, detail="只能关联已成功登录的抖音、小红书或快手账号")
+        raise HTTPException(status_code=400, detail="只能关联已成功登录的抖音、小红书、快手或TikTok账号")
 
     for binding in store["bindings"]:
         if binding.get("account_id") == payload.account_id:

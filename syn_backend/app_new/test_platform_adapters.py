@@ -12,6 +12,8 @@ import asyncio
 import sys
 from pathlib import Path
 
+import pytest
+
 # 添加项目根目录到路径
 project_root = Path(__file__).parent.parent
 sys.path.insert(0, str(project_root))
@@ -26,6 +28,7 @@ from app_new.platforms import (
 from app_new.platforms.base import LoginStatus
 
 
+@pytest.mark.skip(reason="manual interactive login script; run this file directly")
 async def test_bilibili():
     """测试B站登录流程"""
     print("="*70)
@@ -79,6 +82,7 @@ async def test_bilibili():
     return False
 
 
+@pytest.mark.skip(reason="manual interactive login script; run this file directly")
 async def test_playwright_platform(platform_name: str):
     """测试需要Playwright的平台"""
     print("="*70)

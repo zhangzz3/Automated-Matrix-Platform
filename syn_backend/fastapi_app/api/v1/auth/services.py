@@ -612,7 +612,11 @@ class DouyinLoginService:
 
             # name
             try:
-                name_selectors = ['xpath=//div[@class="name-_lSSDc"]', 'div[class*="name-_lSSDc"]', 'div[class*="header-right-name"]', '.header-right-name']
+                name_selectors = [
+                    '[class*="name-_lSSDc"]',
+                    '[class*="header-right-name"]',
+                    '.header-right-name',
+                ]
                 for selector in name_selectors:
                     try:
                         elem = await page.wait_for_selector(selector, timeout=2000)

@@ -1192,10 +1192,20 @@ class CookieManager:
             return cursor.rowcount > 0
 
     def delete_invalid_accounts(self) -> int:
-        """删除所有状态不为 'valid' 的账号"""
+        """删除账号状态异常或登录态异常的账号"""
         with self.lock, sqlite3.connect(self.db_path) as conn:
-            # 获取所有失效账号的信息
-            rows = conn.execute("SELECT cookie_file, platform, account_id, user_id FROM cookie_accounts WHERE status != 'valid'").fetchall()
+            # 获取所有异常账号的信息。status 是账号文件/绑定状态，login_status 才是平台登录态。
+            abnormal_where = """
+                status != 'valid'
+                OR COALESCE(login_status, 'unknown') IN ('session_expired', 'error')
+            """
+            rows = conn.execute(
+                f"""
+                SELECT cookie_file, platform, account_id, user_id
+                FROM cookie_accounts
+                WHERE {abnormal_where}
+                """
+            ).fetchall()
             count = 0
             for row in rows:
                 # 1. 删除Cookie文件
@@ -1216,7 +1226,7 @@ class CookieManager:
                         logger.warning(f"[CookieManager] Failed to delete browser profile: {e}")
                 count += 1
 
-            cursor = conn.execute("DELETE FROM cookie_accounts WHERE status != 'valid'")
+            cursor = conn.execute(f"DELETE FROM cookie_accounts WHERE {abnormal_where}")
             conn.commit()
             return cursor.rowcount
 

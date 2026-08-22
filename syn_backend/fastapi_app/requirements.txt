@@ -15,6 +15,7 @@ sse-starlette
 
 # HTTP客户端
 httpx
+socksio
 
 # 测试
 pytest

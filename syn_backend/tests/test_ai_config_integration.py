@@ -1,8 +1,9 @@
-import asyncio
 import os
 import sqlite3
 import sys
 from pathlib import Path
+
+import pytest
 
 _BASE_DIR = Path(__file__).resolve().parent.parent
 if str(_BASE_DIR) not in sys.path:
@@ -11,14 +12,25 @@ if str(_BASE_DIR) not in sys.path:
 from ai_service.model_manager import ModelManager
 from fastapi_app.api.v1.ai.router import get_ai_config
 
-DB_PATH = os.getenv("SYNAPSE_DATABASE_PATH") or str(_BASE_DIR / "db" / "database.db")
-
-
-def setup_test_db():
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    cursor.execute("DELETE FROM ai_model_configs WHERE service_type IN ('chat', 'cover_generation', 'function_calling')")
-    cursor.execute(
+@pytest.fixture()
+def isolated_ai_database(tmp_path, monkeypatch):
+    db_path = tmp_path / "database.db"
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        """
+        CREATE TABLE ai_model_configs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            service_type TEXT NOT NULL,
+            provider TEXT NOT NULL,
+            api_key TEXT NOT NULL,
+            base_url TEXT,
+            model_name TEXT,
+            extra_config TEXT,
+            is_active INTEGER DEFAULT 1
+        )
+        """
+    )
+    conn.execute(
         """
         INSERT INTO ai_model_configs (service_type, provider, api_key, base_url, model_name, is_active)
         VALUES
@@ -29,10 +41,12 @@ def setup_test_db():
     )
     conn.commit()
     conn.close()
-    print("Inserted test data into ai_model_configs")
+    monkeypatch.setenv("SYNAPSE_DATABASE_PATH", str(db_path))
+    monkeypatch.setattr("fastapi_app.core.config.settings.DATABASE_PATH", str(db_path))
+    return db_path
 
 
-def test_get_ai_config():
+def test_get_ai_config(isolated_ai_database):
     print("\n--- Test get_ai_config ---")
     config = get_ai_config("cover_generation")
     if config:
@@ -43,7 +57,7 @@ def test_get_ai_config():
         raise AssertionError("cover_generation config not found")
 
 
-def test_model_manager():
+def test_model_manager(isolated_ai_database):
     print("\n--- Test ModelManager ---")
     manager = ModelManager()
     print(f"Current Provider: {manager.current_provider}")
@@ -58,9 +72,9 @@ def test_model_manager():
         raise AssertionError("Provider instance was not created")
 
 
-async def test_function_calling_config():
+def test_function_calling_config(isolated_ai_database):
     print("\n--- Test function-calling config ---")
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(isolated_ai_database)
     conn.row_factory = sqlite3.Row
     cursor = conn.cursor()
     cursor.execute("SELECT * FROM ai_model_configs WHERE service_type = 'function_calling' AND is_active = 1")
@@ -77,10 +91,3 @@ async def test_function_calling_config():
     print(f"  API Key: {db_config['api_key'][:10]}...")
     assert db_config["provider"] == "openai"
     assert db_config["api_key"] == "sk-test-func-key"
-
-
-if __name__ == "__main__":
-    setup_test_db()
-    test_get_ai_config()
-    test_model_manager()
-    asyncio.run(test_function_calling_config())

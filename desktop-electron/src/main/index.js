@@ -485,6 +485,30 @@ class SynapseApp {
     return this.getPythonRuntime().path;
   }
 
+  migrateDevelopmentData(dataDir) {
+    if (!this.isDev) {
+      return;
+    }
+    const migrationScript = path.join(
+      this.repoRoot,
+      'scripts',
+      'maintenance',
+      'migrate_data_to_appdata.py'
+    );
+    if (!fs.existsSync(migrationScript)) {
+      throw new Error(`Data migration script not found: ${migrationScript}`);
+    }
+    const result = spawnSync(
+      this.getPythonPath(),
+      [migrationScript, '--source', path.join(this.repoRoot, 'syn_backend'), '--target', dataDir],
+      { encoding: 'utf8', windowsHide: true }
+    );
+    if (result.status !== 0) {
+      throw new Error(`Data migration failed: ${(result.stderr || result.stdout || '').trim()}`);
+    }
+    log.info('Development data migration:', (result.stdout || '').trim());
+  }
+
   getSynenvSitePackagesPath() {
     const candidates = [
       path.join(this.getResourcesRoot(), 'synenv', 'Lib', 'site-packages'),
@@ -1650,19 +1674,14 @@ class SynapseApp {
     Object.assign(env, pythonEnv);
     this.applyPlatformBrowserPreferenceEnv(env, this.runtimeSettings.platformBrowserPreferences || {});
     if (!env.SYNAPSE_DATA_DIR) {
-      if (this.isDev) {
-        const devDataDir = path.join(this.repoRoot, 'syn_backend');
-        env.SYNAPSE_DATA_DIR = devDataDir;
-        log.info('  - SYNAPSE_DATA_DIR (dev):', devDataDir);
-      } else {
-        const userDataDir = app.getPath('userData');
-        const dataDir = path.join(userDataDir, 'data');
-        if (!fs.existsSync(dataDir)) {
-          fs.mkdirSync(dataDir, { recursive: true });
-        }
-        env.SYNAPSE_DATA_DIR = dataDir;
-        log.info('  - SYNAPSE_DATA_DIR:', dataDir);
+      const userDataDir = app.getPath('userData');
+      const dataDir = path.join(userDataDir, 'data');
+      if (!fs.existsSync(dataDir)) {
+        fs.mkdirSync(dataDir, { recursive: true });
       }
+      this.migrateDevelopmentData(dataDir);
+      env.SYNAPSE_DATA_DIR = dataDir;
+      log.info('  - SYNAPSE_DATA_DIR:', dataDir);
     }
     if (!env.PLAYWRIGHT_AUTO_INSTALL) {
       env.PLAYWRIGHT_AUTO_INSTALL = this.isDev ? '1' : '0';

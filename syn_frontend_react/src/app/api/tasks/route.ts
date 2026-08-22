@@ -335,7 +335,7 @@ const fetchPublishHistory = async (accountMap: Map<string, string>, materialMap:
       }
 
       return {
-        id: String(row?.task_id ?? crypto.randomUUID()),
+        id: String(row?.celery_task_id ?? row?.task_id ?? crypto.randomUUID()),
         title: (String(row?.title ?? "发布任务").trim() || "发布任务"),
         platform: platformName,
         account: accountMap.get(accountId) || accountId || "-",
@@ -367,6 +367,24 @@ const fetchPublishHistory = async (accountMap: Map<string, string>, materialMap:
   }
 }
 
+const isSameTaskRecord = (left: TaskRecord, right: TaskRecord) => {
+  if (left.id === right.id) return true
+
+  // Some historical backends expose only the SQLite numeric task_id, while Redis
+  // exposes the Celery task id. Fall back to the immutable publish dimensions.
+  if (
+    left.platform !== right.platform ||
+    left.account !== right.account ||
+    left.materialId !== right.materialId
+  ) {
+    return false
+  }
+
+  const leftTime = new Date(left.createdAt).getTime()
+  const rightTime = new Date(right.createdAt).getTime()
+  return Number.isFinite(leftTime) && Number.isFinite(rightTime) && Math.abs(leftTime - rightTime) < 1000
+}
+
 export async function GET() {
   try {
     console.log("[/api/tasks] ========== START ==========")
@@ -380,26 +398,31 @@ export async function GET() {
     console.log("[/api/tasks] AccountMap size:", accountMap.size)
     console.log("[/api/tasks] MaterialMap size:", materialMap.size)
 
-    const queueData = await fetchTaskQueueRecords(accountMap, materialMap)
+    const [queueData, historyData] = await Promise.all([
+      fetchTaskQueueRecords(accountMap, materialMap),
+      fetchPublishHistory(accountMap, materialMap),
+    ])
     console.log("[/api/tasks] Queue data fetched:", queueData ? "success" : "failed")
     if (queueData) {
       console.log("[/api/tasks] Queue data tasks count:", queueData.tasks.length)
     }
 
-    // 如果队列为空（没有任务或者查询失败），则加载历史记录
-    let finalData = queueData
-    if (!queueData || queueData.tasks.length === 0) {
-      console.log("[/api/tasks] Queue is empty, fetching publish history...")
-      const historyData = await fetchPublishHistory(accountMap, materialMap)
-      console.log("[/api/tasks] History data fetched:", historyData ? "success" : "failed")
-      if (historyData) {
-        console.log("[/api/tasks] History data tasks count:", historyData.tasks.length)
-        finalData = historyData
-      }
+    console.log("[/api/tasks] History data fetched:", historyData ? "success" : "failed")
+    if (historyData) {
+      console.log("[/api/tasks] History data tasks count:", historyData.tasks.length)
     }
 
-    const tasks = finalData?.tasks ?? []
-    const finalSummary = finalData?.summary ?? buildSummaryFromTasks(tasks)
+    // 实时 Redis 记录优先，历史表只补充 Redis 已过期的任务，避免重复显示。
+    const queueTasks = queueData?.tasks ?? []
+    const historyTasks = (historyData?.tasks ?? []).filter(
+      (historyTask) => !queueTasks.some((queueTask) => isSameTaskRecord(queueTask, historyTask))
+    )
+    const tasks = [...queueTasks, ...historyTasks].sort((a, b) => {
+      const left = new Date(a.createdAt).getTime()
+      const right = new Date(b.createdAt).getTime()
+      return (Number.isFinite(right) ? right : 0) - (Number.isFinite(left) ? left : 0)
+    })
+    const finalSummary = buildSummaryFromTasks(tasks)
 
     console.log(`[/api/tasks] ========== Returned ${tasks.length} tasks ==========`)
     console.log(`[/api/tasks] Final summary:`, finalSummary)

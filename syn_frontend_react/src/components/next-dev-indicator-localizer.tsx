@@ -55,8 +55,8 @@ function translateNodeText(node: Node) {
     return;
   }
 
-  const current = node.textContent;
-  const key = current?.trim();
+  const current = node.textContent ?? "";
+  const key = current.trim();
   if (!key) {
     return;
   }
@@ -83,7 +83,12 @@ function translateElementAttributes(element: Element) {
 
 const observedRoots = new WeakSet<Node>();
 
-function localizeDevIndicator(root: ParentNode) {
+function localizeDevIndicator(root: Node) {
+  const queryRoot = root as Node & {
+    querySelectorAll?: (selectors: string) => {
+      forEach: (callback: (element: Element) => void) => void;
+    };
+  };
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
   let node = walker.nextNode();
   while (node) {
@@ -95,8 +100,8 @@ function localizeDevIndicator(root: ParentNode) {
     translateElementAttributes(root);
   }
 
-  root.querySelectorAll?.("[aria-label], [title]").forEach(translateElementAttributes);
-  root.querySelectorAll?.("*").forEach((element) => {
+  queryRoot.querySelectorAll?.("[aria-label], [title]").forEach(translateElementAttributes);
+  queryRoot.querySelectorAll?.("*").forEach((element) => {
     if (element.shadowRoot) {
       localizeDevIndicator(element.shadowRoot);
     }

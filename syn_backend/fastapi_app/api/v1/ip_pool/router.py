@@ -16,6 +16,18 @@ from fastapi_app.core.logger import logger
 
 router = APIRouter(prefix="/ip-pool", tags=["IP池管理"])
 
+
+def _public_ip(ip: ProxyIP) -> dict:
+    """Serialize an IP record without exposing proxy credentials."""
+    data = ip.model_dump(
+        mode="json",
+        exclude={"username", "password", "vmess_uuid"},
+    )
+    data["has_auth"] = bool(ip.username or ip.password)
+    data["has_vmess_uuid"] = bool(ip.vmess_uuid)
+    data["success_rate"] = ip.success_rate
+    return data
+
 # --- 请求模型 ---
 class QGFetchRequest(BaseModel):
     link: Optional[str] = None  # 完整的提取链接
@@ -55,7 +67,7 @@ async def list_ips(
         "status": "success",
         "result": {
             "success": True,
-            "items": [ip.model_dump(mode="json") for ip in ips],
+            "items": [_public_ip(ip) for ip in ips],
             "total": len(ips)
         }
     }
@@ -75,7 +87,7 @@ async def get_ip_detail(
         "status": "success",
         "result": {
             "success": True,
-            "ip": ip.model_dump(mode="json")
+            "ip": _public_ip(ip)
         }
     }
 
@@ -88,7 +100,9 @@ async def add_ip(
     """添加IP到池中"""
     try:
         ip = service.add_ip(request)
-        is_direct = str(ip.protocol) == IPProtocol.DIRECT.value
+        protocol_value = getattr(ip.protocol, "value", ip.protocol)
+        is_direct = str(protocol_value).lower() == IPProtocol.DIRECT.value
+        is_vmess = str(protocol_value).lower() == IPProtocol.VMESS.value
         checked = False
         healthy = True
         if not is_direct:
@@ -105,6 +119,8 @@ async def add_ip(
                 "message": (
                     "已添加本机直连配置（不是代理IP）"
                     if is_direct
+                    else f"VMess节点 {ip.ip}:{ip.port} 已添加，检测{'通过' if healthy else '失败'}"
+                    if is_vmess
                     else f"成功添加代理 {ip.ip}:{ip.port}，检测{'通过' if healthy else '失败'}"
                 )
             }
@@ -239,7 +255,8 @@ async def check_ip_health(
     
     healthy = await service.check_ip_health(ip)
     
-    is_direct = str(ip.protocol) == IPProtocol.DIRECT.value
+    protocol_value = getattr(ip.protocol, "value", ip.protocol)
+    is_direct = str(protocol_value).lower() == IPProtocol.DIRECT.value
     if not is_direct:
         # 更新真实代理状态；本机直连不作为代理健康检测结果处理。
         if healthy:
@@ -361,7 +378,7 @@ async def fetch_ip_from_url(
             "status": "success",
             "result": {
                 "success": True,
-                "ip": new_ip.model_dump(mode="json"),
+                "ip": _public_ip(new_ip),
                 "healthy": healthy,
                 "message": f"成功提取: {ip_str}:{port}，检测{'通过' if healthy else '失败'}"
             }

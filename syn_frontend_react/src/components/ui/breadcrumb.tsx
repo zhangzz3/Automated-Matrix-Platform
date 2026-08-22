@@ -43,18 +43,16 @@ const BreadcrumbLink = React.forwardRef<
     asChild?: boolean
   }
 >(({ className, asChild, ...props }, ref) => {
-  const Comp = asChild ? React.Fragment : "a"
+  const linkProps = {
+    className: cn("transition-colors hover:text-foreground cursor-pointer", className),
+    ...props,
+  }
 
-  return (
-    <Comp
-      ref={asChild ? undefined : ref}
-      className={cn(
-        "transition-colors hover:text-foreground cursor-pointer",
-        className
-      )}
-      {...props}
-    />
-  )
+  if (asChild) {
+    return <React.Fragment {...linkProps} />
+  }
+
+  return <a ref={ref} {...linkProps} />
 })
 BreadcrumbLink.displayName = "BreadcrumbLink"
 

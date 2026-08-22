@@ -9,6 +9,7 @@ from typing import List, Optional
 from pydantic import BaseModel, Field
 from fastapi_app.core.config import settings
 from pathlib import Path
+from myUtils.analytics_db import get_analytics_summary, get_analytics_videos, get_chart_data
 
 router = APIRouter(prefix="/data", tags=["data"])
 
@@ -22,6 +23,51 @@ class CollectRequest(BaseModel):
 async def data_health():
     """健康检查"""
     return {"status": "success", "message": "data module ready"}
+
+
+@router.get("/center")
+async def data_center_summary():
+    """Return the legacy data-center summary shape used by older clients."""
+    summary = get_analytics_summary(_db_path())
+    return {
+        "status": "success",
+        "data": {
+            "totals": summary,
+            "summary": summary,
+        },
+    }
+
+
+@router.get("/videos")
+async def data_videos(limit: int = Query(100, ge=1, le=10000)):
+    """Return analytics videos through the legacy data-center endpoint."""
+    return {
+        "status": "success",
+        "items": get_analytics_videos(_db_path(), limit=limit),
+    }
+
+
+@router.get("/trends")
+async def data_trends():
+    """Return trend series through the legacy data-center endpoint."""
+    return {
+        "status": "success",
+        "series": get_chart_data(_db_path()),
+    }
+
+
+@router.get("/publish-status")
+async def data_publish_status():
+    """Return publish counters through the legacy data-center endpoint."""
+    total = int(get_analytics_summary(_db_path()).get("totalVideos", 0) or 0)
+    return {
+        "status": "success",
+        "data": {
+            "total": total,
+            "published": total,
+            "pending": 0,
+        },
+    }
 
 
 def _db_path() -> Path:

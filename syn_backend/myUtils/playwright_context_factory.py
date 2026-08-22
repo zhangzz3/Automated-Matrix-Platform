@@ -13,16 +13,15 @@ from myUtils.fingerprint_policy import get_fingerprint_policy, resolve_proxy
 from utils.base_social_media import set_init_script
 
 
-def _clear_proxy_env() -> None:
-    for name in (
-        "HTTP_PROXY",
-        "HTTPS_PROXY",
-        "http_proxy",
-        "https_proxy",
-        "ALL_PROXY",
-        "all_proxy",
-    ):
-        os.environ.pop(name, None)
+def _proxy_free_env(environment: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    """Build a per-browser environment without mutating the worker process."""
+    source = environment if isinstance(environment, dict) else os.environ
+    proxy_names = {"http_proxy", "https_proxy", "all_proxy"}
+    return {
+        str(name): str(value)
+        for name, value in source.items()
+        if str(name).lower() not in proxy_names
+    }
 
 
 PLATFORM_BROWSER_DEFAULTS: Dict[str, str] = {
@@ -255,7 +254,11 @@ async def create_context_with_policy(
     force_ephemeral: bool = False,
     disable_proxy: bool = False,
     ignore_policy_proxy: bool = False,
+    enable_fingerprint_init_script: bool = True,
+    enable_stealth_init_script: bool = True,
+    require_fingerprint: bool = False,
     base_context_opts: Optional[Dict[str, Any]] = None,
+    context_option_overrides: Optional[Dict[str, Any]] = None,
     launch_kwargs: Optional[Dict[str, Any]] = None,
 ) -> Tuple[Optional[Any], Any, Optional[Dict[str, Any]], Dict[str, Any]]:
     """
@@ -284,6 +287,8 @@ async def create_context_with_policy(
     if apply_stealth and not user_id:
         logger.warning("[playwright] Missing user_id; disabling stealth init")
         apply_stealth = False
+    if require_fingerprint and not apply_fingerprint:
+        raise RuntimeError("账号稳定指纹不可用，已停止创建浏览器上下文")
     if force_ephemeral:
         use_persistent_profile = False
     if storage_state is not None and use_persistent_profile:
@@ -313,7 +318,7 @@ async def create_context_with_policy(
                 logger.debug(f"[playwright] No local chrome executable detected for {platform}, using runtime default")
 
     if disable_proxy:
-        _clear_proxy_env()
+        launch_opts["env"] = _proxy_free_env(launch_opts.get("env"))
         if browser_choice == "chromium":
             launch_opts.setdefault("args", [])
             launch_opts["args"].extend([
@@ -343,6 +348,14 @@ async def create_context_with_policy(
             context_opts = device_fingerprint_manager.apply_to_context(fingerprint, context_opts)
         except Exception as e:
             logger.warning(f"[fp] apply failed: {e}")
+            if require_fingerprint:
+                raise RuntimeError("账号稳定指纹加载失败，已停止创建浏览器上下文") from e
+
+    if context_option_overrides:
+        context_opts.update(context_option_overrides)
+
+    if require_fingerprint and not fingerprint:
+        raise RuntimeError("账号稳定指纹未生成，已停止创建浏览器上下文")
 
     if use_persistent_profile:
         profile_root = policy.get("persistent_profile_dir") or "browser_profiles"
@@ -374,7 +387,7 @@ async def create_context_with_policy(
         browser = await browser_launcher.launch(**launch_opts)
         context = await browser.new_context(**context_opts)
 
-    if fingerprint:
+    if fingerprint and enable_fingerprint_init_script:
         try:
             from myUtils.device_fingerprint import device_fingerprint_manager
 
@@ -382,7 +395,7 @@ async def create_context_with_policy(
         except Exception as e:
             logger.warning(f"[fp] add init failed: {e}")
 
-    if apply_stealth:
+    if apply_stealth and enable_stealth_init_script:
         try:
             await set_init_script(context)
         except Exception as e:

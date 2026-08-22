@@ -21,6 +21,7 @@ class IPProtocol(str, Enum):
     HTTP = "http"
     HTTPS = "https"
     SOCKS5 = "socks5"
+    VMESS = "vmess"  # VMess节点，由本机适配器转换为SOCKS5供浏览器使用
     DIRECT = "direct"  # 新增：本机直连
 
 
@@ -57,10 +58,12 @@ class ProxyIP(BaseModel):
     max_bindings: int = Field(default=30, description="最大绑定账号数")
     
     # 地理位置
-    country: str = Field(default="CN", description="国家代码")
+    country: str = Field(default="", description="国家代码")
     region: Optional[str] = Field(None, description="省/州")
     city: Optional[str] = Field(None, description="城市")
     isp: Optional[str] = Field(None, description="运营商")
+    outbound_ip: Optional[str] = Field(None, description="最近检测到的公网出口IP")
+    geo_checked_at: Optional[datetime] = Field(None, description="最近地理位置查询时间")
     
     # 使用统计
     success_count: int = Field(default=0, description="成功次数")
@@ -76,6 +79,18 @@ class ProxyIP(BaseModel):
     # 备注
     note: Optional[str] = Field(None, description="备注")
     provider: Optional[str] = Field(None, description="代理商名称")
+
+    # VMess节点参数。浏览器不直接支持VMess，由本机Xray适配为SOCKS5。
+    vmess_uuid: Optional[str] = Field(None, description="VMess用户UUID")
+    vmess_alter_id: int = Field(default=0, ge=0, description="VMess alterId")
+    vmess_security: str = Field(default="auto", description="VMess用户加密方式")
+    vmess_network: str = Field(default="tcp", description="VMess传输协议")
+    vmess_header_type: str = Field(default="none", description="TCP伪装类型")
+    vmess_host: Optional[str] = Field(None, description="VMess伪装域名")
+    vmess_path: Optional[str] = Field(None, description="VMess路径")
+    vmess_tls: bool = Field(default=False, description="VMess是否启用TLS")
+    vmess_sni: Optional[str] = Field(None, description="VMess TLS SNI")
+    vmess_allow_insecure: bool = Field(default=False, description="是否跳过TLS证书校验")
     
     class Config:
         use_enum_values = True
@@ -94,7 +109,7 @@ class ProxyIP(BaseModel):
     
     def to_proxy_url(self) -> Optional[str]:
         """转换为代理URL"""
-        if self.protocol == IPProtocol.DIRECT:
+        if self.protocol in {IPProtocol.DIRECT, IPProtocol.VMESS}:
             return None  # 直连不返回代理URL
 
         if self.username and self.password:
@@ -110,13 +125,23 @@ class AddIPRequest(BaseModel):
     username: Optional[str] = None
     password: Optional[str] = None
     ip_type: IPSourceType = IPSourceType.RESIDENTIAL
-    country: str = "CN"
+    country: str = ""
     region: Optional[str] = None
     city: Optional[str] = None
     isp: Optional[str] = None
     max_bindings: int = 30
     note: Optional[str] = None
     provider: Optional[str] = None
+    vmess_uuid: Optional[str] = None
+    vmess_alter_id: int = Field(default=0, ge=0)
+    vmess_security: str = "auto"
+    vmess_network: str = "tcp"
+    vmess_header_type: str = "none"
+    vmess_host: Optional[str] = None
+    vmess_path: Optional[str] = None
+    vmess_tls: bool = False
+    vmess_sni: Optional[str] = None
+    vmess_allow_insecure: bool = False
 
 
 class BindAccountRequest(BaseModel):

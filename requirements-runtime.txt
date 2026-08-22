@@ -30,6 +30,7 @@ selenium
 
 # HTTP and async I/O
 httpx
+socksio
 requests
 aiohttp
 aiohttp-cors

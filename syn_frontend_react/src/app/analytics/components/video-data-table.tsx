@@ -18,10 +18,12 @@ import {
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Badge } from "@/components/ui/badge"
-import { ExternalLink, ArrowUpDown, ChevronDown, Eye, SlidersHorizontal, ArrowUp, ArrowDown, Video } from "lucide-react"
+import { ExternalLink, ArrowUpDown, ChevronDown, Eye, SlidersHorizontal, ArrowUp, ArrowDown, Video, Loader2 } from "lucide-react"
 import { format } from "date-fns"
 import { VideoAnalytics } from "../types"
 import { backendBaseUrl } from "@/lib/env"
+import { useToast } from "@/components/ui/use-toast"
+import { accountVideoKey, canOpenAnalyticsVideo, openAnalyticsVideo } from "../lib/open-video"
 
 interface VideoDataTableProps {
     data: VideoAnalytics[]
@@ -71,6 +73,9 @@ function VideoThumbnail({ src, alt }: { src: string; alt: string }) {
 }
 
 export function VideoDataTable({ data, isLoading }: VideoDataTableProps) {
+    const { toast } = useToast()
+    const [openingVideoKey, setOpeningVideoKey] = useState("")
+
     // Sorting
     const [sortConfig, setSortConfig] = useState<SortConfig>({ key: 'publishDate', direction: 'desc' })
 
@@ -156,6 +161,23 @@ export function VideoDataTable({ data, isLoading }: VideoDataTableProps) {
         return sortConfig.direction === 'asc'
             ? <ArrowUp className="ml-2 h-4 w-4 text-primary" />
             : <ArrowDown className="ml-2 h-4 w-4 text-primary" />
+    }
+
+    const handleOpenVideo = async (video: VideoAnalytics) => {
+        const key = accountVideoKey(video)
+        if (openingVideoKey === key) return
+        setOpeningVideoKey(key)
+        try {
+            await openAnalyticsVideo(video)
+        } catch (error) {
+            toast({
+                title: "无法打开视频",
+                description: error instanceof Error ? error.message : String(error),
+                variant: "destructive",
+            })
+        } finally {
+            setOpeningVideoKey("")
+        }
     }
 
     return (
@@ -273,16 +295,20 @@ export function VideoDataTable({ data, isLoading }: VideoDataTableProps) {
                                     )}
                                     {visibleColumns.link && (
                                         <TableCell>
-                                            {video.videoUrl ? (
-                                                <a
-                                                    href={video.videoUrl}
-                                                    target="_blank"
-                                                    rel="noopener noreferrer"
+                                            {canOpenAnalyticsVideo(video) ? (
+                                                <button
+                                                    type="button"
+                                                    onClick={() => handleOpenVideo(video)}
+                                                    disabled={openingVideoKey === accountVideoKey(video)}
                                                     className="inline-flex items-center gap-1.5 px-2 py-1 rounded-md bg-white/5 hover:bg-white/10 text-xs text-blue-400 hover:text-blue-300 transition-colors"
                                                 >
                                                     查看
-                                                    <ExternalLink className="h-3 w-3" />
-                                                </a>
+                                                    {openingVideoKey === accountVideoKey(video) ? (
+                                                        <Loader2 className="h-3 w-3 animate-spin" />
+                                                    ) : (
+                                                        <ExternalLink className="h-3 w-3" />
+                                                    )}
+                                                </button>
                                             ) : (
                                                 <span className="text-white/20 text-xs">-</span>
                                             )}

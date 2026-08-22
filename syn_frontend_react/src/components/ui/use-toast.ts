@@ -231,10 +231,10 @@ const normalizeErrorText = (value: string): string => {
   return text || value
 }
 
-const translateMessage = (value: React.ReactNode): React.ReactNode => {
+const translateMessage = <T extends React.ReactNode>(value: T): T => {
   if (typeof value !== "string") return value
   if (!value.trim()) return value
-  return normalizeErrorText(value)
+  return normalizeErrorText(value) as T
 }
 
 const normalizeToast = (props: Toast): Toast => ({

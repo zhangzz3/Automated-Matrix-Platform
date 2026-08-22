@@ -1001,18 +1001,41 @@ async def export_logs():
         zip_path = Path(tempfile.gettempdir()) / f"synapse_logs_{timestamp}.zip"
 
         with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED) as zipf:
-            # 收集日志文件
-            log_dirs = [
-                Path(settings.BASE_DIR) / "logs",
-                Path(settings.BASE_DIR) / "playwright_worker" / "logs",
-                Path(settings.BASE_DIR) / "syn_backend" / "logs"
-            ]
+            seen: set[Path] = set()
 
-            for log_dir in log_dirs:
-                if log_dir.exists():
-                    for log_file in log_dir.rglob("*.log"):
-                        arcname = str(log_file.relative_to(settings.BASE_DIR))
-                        zipf.write(log_file, arcname)
+            def add_logs(log_dir: Path, archive_dir: str) -> None:
+                if not log_dir.exists():
+                    return
+                for pattern in ("*.log", "*.log.*", "*.zip"):
+                    for log_file in log_dir.rglob(pattern):
+                        if not log_file.is_file():
+                            continue
+                        try:
+                            resolved = log_file.resolve()
+                        except OSError:
+                            resolved = log_file
+                        if resolved in seen:
+                            continue
+                        seen.add(resolved)
+                        relative = log_file.relative_to(log_dir)
+                        zipf.write(log_file, Path(archive_dir) / relative)
+
+            data_dir = Path(settings.DATA_DIR)
+            # Packaged builds write operational logs under persistent AppData,
+            # not under the read-only application resources directory.
+            add_logs(data_dir / "logs", "backend")
+            add_logs(data_dir / "xray_adapters", "xray_adapters")
+
+            # Keep compatibility with source runs and older installations.
+            add_logs(Path(settings.BASE_DIR) / "logs", "legacy/base_logs")
+            add_logs(
+                Path(settings.BASE_DIR) / "playwright_worker" / "logs",
+                "legacy/playwright_worker",
+            )
+            add_logs(
+                Path(settings.BASE_DIR) / "syn_backend" / "logs",
+                "legacy/syn_backend",
+            )
 
         return FileResponse(
             zip_path,

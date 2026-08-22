@@ -98,7 +98,7 @@ type Persona = {
   updated_at: string
 }
 
-type WarmupPlatform = "douyin" | "xiaohongshu" | "kuaishou"
+type WarmupPlatform = "douyin" | "xiaohongshu" | "kuaishou" | "tiktok"
 
 type WarmupAccount = {
   account_id: string
@@ -170,7 +170,7 @@ const warmupSectionLabels: Record<WarmupSection, { title: string; description: s
   },
   bindings: {
     title: "账号关联",
-    description: "把抖音、小红书和快手账号绑定到不同人设，形成独立执行策略",
+    description: "把抖音、小红书、快手和TikTok账号绑定到不同人设，形成独立执行策略",
   },
   operate: {
     title: "养号操作",
@@ -264,6 +264,13 @@ const defaultStageRule: StageRuleForm = {
   publishMaxTime: "20:00",
 }
 
+const defaultTikTokStageRule: StageRuleForm = {
+  ...defaultStageRule,
+  videoMinSeconds: "15",
+  videoMaxSeconds: "25",
+  qualifiedWatchSeconds: "5",
+}
+
 const stageRuleLabels = [
   { key: "douyin_1_3", group: "抖音账号养号规则", label: "1-3 天预览规则" },
   { key: "douyin_4_7", group: "抖音账号养号规则", label: "4-7 天预览规则" },
@@ -271,6 +278,8 @@ const stageRuleLabels = [
   { key: "xiaohongshu_4_7", group: "小红书账号养号规则", label: "4-7 天预览规则" },
   { key: "kuaishou_1_3", group: "快手账号养号规则", label: "1-3 天预览规则" },
   { key: "kuaishou_4_7", group: "快手账号养号规则", label: "4-7 天预览规则" },
+  { key: "tiktok_1_3", group: "TikTok账号养号规则", label: "1-3 天预览规则" },
+  { key: "tiktok_4_7", group: "TikTok账号养号规则", label: "4-7 天预览规则" },
 ] as const
 
 type StageRuleKey = (typeof stageRuleLabels)[number]["key"]
@@ -294,10 +303,16 @@ const platformStageRuleGroups = [
     description: "快手账号执行养号任务时，只读取这里配置的两个阶段规则。",
     stages: [stageRuleLabels[4], stageRuleLabels[5]],
   },
+  {
+    key: "tiktok",
+    title: "TikTok账号养号策略",
+    description: "TikTok账号执行养号任务时，只读取这里配置的两个阶段规则。",
+    stages: [stageRuleLabels[6], stageRuleLabels[7]],
+  },
 ] as const
 
-function cloneDefaultStageRule(): StageRuleForm {
-  return { ...defaultStageRule }
+function cloneDefaultStageRule(stageKey?: string): StageRuleForm {
+  return { ...(stageKey?.startsWith("tiktok_") ? defaultTikTokStageRule : defaultStageRule) }
 }
 
 function lines(value: string) {
@@ -400,8 +415,8 @@ function legacyRuleFromPersona(persona: Persona): StageRule {
   }
 }
 
-function stageRuleToForm(rule?: StageRule): StageRuleForm {
-  const base = cloneDefaultStageRule()
+function stageRuleToForm(rule?: StageRule, stageKey?: string): StageRuleForm {
+  const base = cloneDefaultStageRule(stageKey)
   const suggestions = rule?.suggestions || {}
   const probabilities = rule?.probabilities || {}
   const timing = rule?.timing || {}
@@ -465,7 +480,7 @@ function personaToStageRules(persona: Persona): Record<StageRuleKey, StageRuleFo
   return Object.fromEntries(
     stageRuleLabels.map((stage) => {
       const savedRule = persona.rules?.rule_sets?.[stage.key] || (stage.key === "douyin_1_3" ? legacyRule : undefined)
-      return [stage.key, stageRuleToForm(savedRule)]
+      return [stage.key, stageRuleToForm(savedRule, stage.key)]
     }),
   ) as Record<StageRuleKey, StageRuleForm>
 }
@@ -576,6 +591,7 @@ const platformLabels: Record<WarmupPlatform, string> = {
   douyin: "抖音",
   xiaohongshu: "小红书",
   kuaishou: "快手",
+  tiktok: "TikTok",
 }
 
 const recordPageSizeOptions = [10, 20, 50]
@@ -589,6 +605,7 @@ function platformBadgeClass(platform?: WarmupPlatform | string) {
     "bg-cyan-500/15 text-cyan-200",
     platform === "xiaohongshu" && "bg-rose-500/15 text-rose-200",
     platform === "kuaishou" && "bg-amber-500/15 text-amber-200",
+    platform === "tiktok" && "bg-white/10 text-white/80",
   )
 }
 
@@ -627,6 +644,8 @@ function AccountWarmupPageContent() {
     xiaohongshu_4_7: cloneDefaultStageRule(),
     kuaishou_1_3: cloneDefaultStageRule(),
     kuaishou_4_7: cloneDefaultStageRule(),
+    tiktok_1_3: cloneDefaultStageRule("tiktok_1_3"),
+    tiktok_4_7: cloneDefaultStageRule("tiktok_4_7"),
   })
   const [bindingAccountIds, setBindingAccountIds] = useState<string[]>([])
   const [bindingPersona, setBindingPersona] = useState("")
@@ -902,6 +921,7 @@ function AccountWarmupPageContent() {
       douyinBindings: bindings.filter((binding) => binding.platform === "douyin").length,
       xhsBindings: bindings.filter((binding) => binding.platform === "xiaohongshu").length,
       kuaishouBindings: bindings.filter((binding) => binding.platform === "kuaishou").length,
+      tiktokBindings: bindings.filter((binding) => binding.platform === "tiktok").length,
       recentRecords: records.slice(0, 5),
     }
   }, [bindings, records])
@@ -924,6 +944,8 @@ function AccountWarmupPageContent() {
       xiaohongshu_4_7: cloneDefaultStageRule(),
       kuaishou_1_3: cloneDefaultStageRule(),
       kuaishou_4_7: cloneDefaultStageRule(),
+      tiktok_1_3: cloneDefaultStageRule("tiktok_1_3"),
+      tiktok_4_7: cloneDefaultStageRule("tiktok_4_7"),
     })
   }
 
@@ -1262,6 +1284,7 @@ function AccountWarmupPageContent() {
                 <RuleRow label="抖音账号">{dashboard.douyinBindings} 个关联</RuleRow>
                 <RuleRow label="小红书账号">{dashboard.xhsBindings} 个关联</RuleRow>
                 <RuleRow label="快手账号">{dashboard.kuaishouBindings} 个关联</RuleRow>
+                <RuleRow label="TikTok账号">{dashboard.tiktokBindings} 个关联</RuleRow>
               </CardContent>
             </Card>
           </div>
@@ -1426,7 +1449,7 @@ function AccountWarmupPageContent() {
               <DialogContent className="max-h-[90vh] max-w-5xl overflow-y-auto" onInteractOutside={(event) => event.preventDefault()}>
                 <DialogHeader>
                   <DialogTitle>{editingPersona ? "编辑人设" : "增加人设"}</DialogTitle>
-                  <DialogDescription>{editingPersona ? "修改后会覆盖当前人设配置，已关联账号会继续使用这套规则。" : "填写基础信息、文案库和抖音/小红书/快手不同阶段规则。"}</DialogDescription>
+                  <DialogDescription>{editingPersona ? "修改后会覆盖当前人设配置，已关联账号会继续使用这套规则。" : "填写基础信息、文案库和抖音/小红书/快手/TikTok不同阶段规则。"}</DialogDescription>
                 </DialogHeader>
                 <PersonaFormFields form={form} setForm={setForm} stageRules={stageRules} updateStageRule={updateStageRule} />
                 <DialogFooter>

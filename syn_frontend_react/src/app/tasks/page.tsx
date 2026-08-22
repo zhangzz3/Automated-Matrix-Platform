@@ -53,7 +53,7 @@ function TaskMaterialPreview({ materialId, materialType = "video", previewPath, 
   const directSrc = previewPath ? toMaterialUrl(previewPath) : ""
   const [firstFrame, setFirstFrame] = useState<{ materialId: string; src: string } | null>(null)
   const [failedSrc, setFailedSrc] = useState("")
-  const generatedSrc = firstFrame?.materialId === materialId ? firstFrame.src : ""
+  const generatedSrc = firstFrame && firstFrame.materialId === materialId ? firstFrame.src : ""
   const candidateSrc = directSrc || generatedSrc
   const src = candidateSrc === failedSrc ? "" : candidateSrc
 
@@ -410,9 +410,9 @@ export default function TasksPage() {
     }
   })
 
-  const tasks = tasksResponse?.data ?? []
+  const tasks = useMemo(() => tasksResponse?.data ?? [], [tasksResponse?.data])
   const summary = tasksResponse?.summary
-  const manualTasks = manualTasksRes?.data?.items || []
+  const manualTasks = useMemo(() => manualTasksRes?.data?.items ?? [], [manualTasksRes?.data?.items])
   const manualStats = manualStatsRes?.data || {}
 
   const filteredTasks = useMemo(() => {

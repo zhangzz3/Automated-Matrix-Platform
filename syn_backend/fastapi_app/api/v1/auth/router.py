@@ -208,6 +208,39 @@ def _reject_invalid_login_identity(platform_name: str, account_id: str, account_
         raise ValueError(f"{platform_name} 登录未完成，未获取到真实账号ID，已取消保存")
 
 
+def _reject_identity_conflict(platform_name: str, account_id: str, user_id: str) -> None:
+    """Prevent a QR login from overwriting a different local account."""
+    if not user_id:
+        return
+    try:
+        db_path = Path(BASE_DIR) / "db" / "cookie_store.db"
+        with sqlite3.connect(db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            current = conn.execute(
+                "SELECT user_id FROM cookie_accounts WHERE platform = ? AND account_id = ?",
+                (platform_name, account_id),
+            ).fetchone()
+            if current and current["user_id"] and current["user_id"] != user_id:
+                raise ValueError(
+                    f"{platform_name} 扫码账号与当前账号不一致，已取消保存："
+                    f"当前={current['user_id']}，扫码={user_id}"
+                )
+            duplicate = conn.execute(
+                "SELECT account_id, name FROM cookie_accounts "
+                "WHERE platform = ? AND user_id = ? AND account_id != ?",
+                (platform_name, user_id, account_id),
+            ).fetchone()
+            if duplicate:
+                raise ValueError(
+                    f"{platform_name} 账号已绑定到本地账号 {duplicate['account_id']}，"
+                    "请先使用原账号或手动解绑后再绑定"
+                )
+    except ValueError:
+        raise
+    except Exception as e:
+        logger.warning(f"[Login] Identity conflict check failed: {e}")
+
+
 def _ensure_account_persisted(platform_name: str, account_id: str, account_details: Dict[str, Any], cookie_file: Path):
     """Ensure login account is persisted to cookie_store.db even if cookie_manager fails."""
     try:
@@ -434,12 +467,17 @@ async def poll_login_status(session_id: str = Query(..., description="鐧诲綍�
                         return True
                     if user_id is not None and text == str(user_id).strip():
                         return True
-                    if text.startswith("unnamed_account"):
+                    if text.startswith(("unnamed_account", "account_", "pending_", "temp_")):
                         return True
                     return False
 
+                def _needs_real_user_id(value: Any) -> bool:
+                    if _is_blank(value):
+                        return True
+                    return _placeholder_identity_reason(value, session.get("account_id")) is not None
+
                 needs_enrich = bool(full_state) and (
-                    _is_blank(user_info.get("user_id"))
+                    _needs_real_user_id(user_info.get("user_id"))
                     or _is_blank(user_info.get("avatar"))
                     or _should_replace_name(user_info.get("name"), user_info.get("user_id"))
                 )
@@ -453,7 +491,7 @@ async def poll_login_status(session_id: str = Query(..., description="鐧诲綍�
                         account_id=session.get("account_id"),
                     )
 
-                    if enriched.get("user_id") and _is_blank(user_info.get("user_id")):
+                    if enriched.get("user_id") and _needs_real_user_id(user_info.get("user_id")):
                         user_info["user_id"] = enriched.get("user_id")
                         logger.info(f"[Login] enrich琛ュ叏user_id: {enriched.get('user_id')}")
 
@@ -492,7 +530,7 @@ async def poll_login_status(session_id: str = Query(..., description="鐧诲綍�
                             fallback=False,
                         )
                         if fast_result.get('status') == 'valid':
-                            if _is_blank(user_info.get('user_id')) and fast_result.get('user_id'):
+                            if _needs_real_user_id(user_info.get('user_id')) and fast_result.get('user_id'):
                                 user_info['user_id'] = fast_result.get('user_id')
                             if _should_replace_name(user_info.get('name'), user_info.get('user_id')) and fast_result.get('name'):
                                 user_info['name'] = fast_result.get('name')
@@ -517,7 +555,7 @@ async def poll_login_status(session_id: str = Query(..., description="鐧诲綍�
                         fallback=False,
                     )
                     if fast_result.get("status") == "valid":
-                        if _is_blank(user_info.get("user_id")) and fast_result.get("user_id"):
+                        if _needs_real_user_id(user_info.get("user_id")) and fast_result.get("user_id"):
                             user_info["user_id"] = fast_result.get("user_id")
                         if _should_replace_name(user_info.get("name"), user_info.get("user_id")) and fast_result.get("name"):
                             user_info["name"] = fast_result.get("name")
@@ -529,6 +567,13 @@ async def poll_login_status(session_id: str = Query(..., description="鐧诲綍�
                         )
                 except Exception as fast_error:
                     logger.warning(f"[Login] Fast validator enrich failed (ignored): {fast_error}")
+
+                if (
+                    not _needs_real_user_id(user_info.get("user_id"))
+                    and _should_replace_name(user_info.get("name"), user_info.get("user_id"))
+                ):
+                    user_info["name"] = str(user_info["user_id"])
+                    data["user_info"] = user_info
 
 
             # 淇濆瓨鐧诲綍淇℃伅
@@ -555,6 +600,14 @@ async def poll_login_status(session_id: str = Query(..., description="鐧诲綍�
         )
     except Exception as e:
         logger.error(f"[Login] Poll failed: platform={platform.value} session={session_id[:8]} error={str(e)}")
+        if session.get("status") == "confirmed":
+            login_sessions.pop(session_id, None)
+            return LoginStatusResponse(
+                success=False,
+                status="failed",
+                message=str(e) or "登录确认后保存账号失败，请重新扫码",
+                data=None,
+            )
         raise HTTPException(status_code=500, detail=str(e))
 
 
@@ -778,6 +831,7 @@ async def _save_douyin_login(session: dict, login_data: dict):
             'id': account_id,
             'name': _choose_name(user_info, "douyin", account_id),
             'status': 'valid',
+            'login_status': 'logged_in',
             'cookie': cookie_data,
             'user_id': user_info.get("user_id", ""),
             'avatar': user_info.get("avatar", ""),
@@ -954,6 +1008,8 @@ async def _save_tencent_login(session: dict, login_data: dict):
 
         user_info = _fill_user_info_from_cookie("channels", cookie_data, user_info)
         final_user_id = user_info.get("finder_username") or user_info.get("user_id") or ""
+        account_user_id = user_info.get("user_id", "") or final_user_id
+        _reject_identity_conflict("channels", account_id, account_user_id)
         temp_file = cookies_dir / f"tencent_{account_id}.json"
         if final_user_id:
             account_file = cookies_dir / f"channels_{final_user_id}.json"
@@ -973,7 +1029,7 @@ async def _save_tencent_login(session: dict, login_data: dict):
             'name': _choose_name(user_info, "channels", account_id),
             'status': 'valid',
             'cookie': cookie_data,
-            'user_id': user_info.get("finder_username", "") or user_info.get("user_id", ""),
+            'user_id': account_user_id,
             'avatar': user_info.get("avatar", ""),
             'note': '-'
         }

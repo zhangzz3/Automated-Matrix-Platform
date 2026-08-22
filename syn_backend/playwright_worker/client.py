@@ -7,6 +7,14 @@ from typing import Dict, Any, Optional
 from loguru import logger
 
 
+class PlaywrightWorkerResponseError(RuntimeError):
+    """Worker returned a structured HTTP failure that callers may preserve."""
+
+    def __init__(self, status_code: int, message: str):
+        super().__init__(message)
+        self.status_code = int(status_code)
+
+
 class PlaywrightWorkerClient:
     """Playwright Worker HTTP 客户端"""
 
@@ -147,6 +155,13 @@ class PlaywrightWorkerClient:
         timeout_ms: int = 60000,
         expires_in: int = 3600,
         url: str | None = None,
+        proxy: Dict[str, str] | None = None,
+        disable_proxy: bool = False,
+        enable_fingerprint_init_script: bool = True,
+        enable_stealth_init_script: bool = True,
+        verify_outbound_ip: bool = False,
+        expected_outbound_ip: str | None = None,
+        validate_account_video: bool = False,
     ) -> Dict[str, Any]:
         """
         Ask Worker to open a creator center page using the given storage_state.
@@ -162,22 +177,29 @@ class PlaywrightWorkerClient:
             "timeout_ms": timeout_ms,
             "expires_in": expires_in,
             "url": url,
+            "proxy": proxy,
+            "disable_proxy": disable_proxy,
+            "enable_fingerprint_init_script": enable_fingerprint_init_script,
+            "enable_stealth_init_script": enable_stealth_init_script,
+            "verify_outbound_ip": verify_outbound_ip,
+            "expected_outbound_ip": expected_outbound_ip,
+            "validate_account_video": validate_account_video,
         }
-        request_timeout = max((timeout_ms / 1000) + 15, 45)
+        # 出口验证和目标页面导航在 Worker 内串行执行。给验证、浏览器启动和
+        # 清理留出独立预算，避免客户端先超时而 Worker 仍保留浏览器进程。
+        verification_budget = 90 if verify_outbound_ip else 0
+        request_timeout = max((timeout_ms / 1000) + verification_budget + 30, 45)
         response = await self.client.post(endpoint_url, json=payload, timeout=request_timeout)
-        if response.status_code >= 500:
-            logger.warning(
-                f"[WorkerClient] open creator center got {response.status_code}, retrying once: "
-                f"platform={platform} account={account_id}"
-            )
-            response = await self.client.post(endpoint_url, json=payload, timeout=request_timeout)
         try:
             data = response.json()
         except Exception:
             data = {}
         if response.status_code >= 400:
             worker_error = (data.get("error") if isinstance(data, dict) else None) or response.text
-            raise RuntimeError(f"Playwright Worker error ({response.status_code}): {worker_error}".strip())
+            raise PlaywrightWorkerResponseError(
+                response.status_code,
+                f"Playwright Worker error ({response.status_code}): {worker_error}".strip(),
+            )
         if not isinstance(data, dict) or not data.get("success"):
             raise RuntimeError((data.get("error") if isinstance(data, dict) else None) or "Unknown error")
         return data.get("data") or {}

@@ -10,3 +10,5 @@ node_modules
 .next
 dist
 build_output
+hermes_agent.toml
+ip_pool.json

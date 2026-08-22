@@ -10,6 +10,12 @@ from fastapi_app.services.campaign_service import get_campaign_service, Campaign
 
 router = APIRouter(prefix="/campaigns", tags=["投放计划"])
 
+
+@router.get("/ping")
+async def ping():
+    """Lightweight readiness endpoint for the campaigns module."""
+    return {"message": "pong", "module": "campaigns"}
+
 @router.post("/create")
 async def create_campaign(
     request: CreateCampaignRequest,

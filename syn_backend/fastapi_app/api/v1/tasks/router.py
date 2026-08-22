@@ -1,12 +1,189 @@
 """
 任务队列路由（FastAPI 迁移版）
 """
+import json
 from typing import Optional, Dict, Any, List
 from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 from loguru import logger
 
 router = APIRouter(prefix="/tasks", tags=["任务队列"])
+
+
+RETRYABLE_STATUSES = {"failed", "pending", "retry"}
+TERMINAL_STATUSES = {"success", "failed", "cancelled"}
+
+
+def _normalize_task_status(status: Any) -> str:
+    """统一 Redis、Celery 和历史表中使用过的任务状态。"""
+    normalized = str(status or "").strip().lower()
+    if normalized in {"error", "fail"}:
+        return "failed"
+    if normalized in {"done", "completed", "published"}:
+        return "success"
+    if normalized == "canceled":
+        return "cancelled"
+    return normalized
+
+
+def _parse_json_value(value: Any, default: Any) -> Any:
+    if value is None or value == "":
+        return default
+    if isinstance(value, (dict, list)):
+        return value
+    try:
+        return json.loads(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _get_publish_task_history(task_id: str) -> Optional[Dict[str, Any]]:
+    """从永久发布历史中读取任务，并转换成与 Redis 状态相同的基本结构。"""
+    try:
+        from fastapi_app.db.runtime import mysql_enabled, sa_connection
+
+        if mysql_enabled():
+            from sqlalchemy import text
+
+            with sa_connection() as conn:
+                row = conn.execute(
+                    text(
+                        "SELECT * FROM publish_tasks "
+                        "WHERE celery_task_id = :task_id OR task_id = :task_id"
+                    ),
+                    {"task_id": task_id},
+                ).mappings().first()
+                record = dict(row) if row else None
+        else:
+            from fastapi_app.db.session import main_db_pool
+
+            with main_db_pool.get_connection() as db:
+                cursor = db.cursor()
+                cursor.execute(
+                    "SELECT * FROM publish_tasks WHERE celery_task_id = ? OR task_id = ?",
+                    (task_id, task_id),
+                )
+                row = cursor.fetchone()
+                record = dict(row) if row else None
+
+        if not record:
+            return None
+
+        task_data = _parse_json_value(record.get("task_data"), {})
+        if not isinstance(task_data, dict):
+            task_data = {}
+        if not task_data:
+            task_data = {
+                "platform": record.get("platform"),
+                "account_id": record.get("account_id"),
+                "file_id": record.get("material_id"),
+                "title": record.get("title") or "",
+                "tags": _parse_json_value(record.get("tags"), []),
+            }
+
+        celery_task_id = str(record.get("celery_task_id") or "").strip()
+        return {
+            "task_id": celery_task_id or str(record.get("task_id") or task_id),
+            "history_id": str(record.get("task_id") or ""),
+            "celery_task_id": celery_task_id or None,
+            "task_type": "publish",
+            "data": task_data,
+            "priority": record.get("priority") or 5,
+            "status": _normalize_task_status(record.get("status")) or "pending",
+            "created_at": record.get("created_at"),
+            "completed_at": record.get("completed_at") or record.get("published_at"),
+            "error_message": record.get("error_message"),
+            "result": _parse_json_value(record.get("result_metrics"), None),
+            "source": "history",
+        }
+    except Exception as exc:
+        logger.warning(f"[Tasks] Publish history lookup failed for {task_id}: {exc}")
+        return None
+
+
+def _update_publish_task_history_status(task_id: str, status: str) -> bool:
+    """同步更新永久发布历史状态；没有历史记录时保持静默。"""
+    from fastapi_app.core.timezone_utils import now_beijing_iso
+
+    try:
+        from fastapi_app.db.runtime import mysql_enabled, sa_connection
+
+        now = now_beijing_iso()
+        if mysql_enabled():
+            from sqlalchemy import text
+
+            with sa_connection() as conn:
+                result = conn.execute(
+                    text(
+                        "UPDATE publish_tasks SET status = :status, updated_at = :updated_at, "
+                        "completed_at = :completed_at "
+                        "WHERE celery_task_id = :task_id OR task_id = :task_id"
+                    ),
+                    {
+                        "status": status,
+                        "updated_at": now,
+                        "completed_at": now if status in TERMINAL_STATUSES else None,
+                        "task_id": task_id,
+                    },
+                )
+                return bool(result.rowcount)
+
+        from fastapi_app.db.session import main_db_pool
+
+        with main_db_pool.get_connection() as db:
+            cursor = db.cursor()
+            cursor.execute(
+                """
+                UPDATE publish_tasks
+                SET status = ?, updated_at = ?, completed_at = ?
+                WHERE celery_task_id = ? OR task_id = ?
+                """,
+                (
+                    status,
+                    now,
+                    now if status in TERMINAL_STATUSES else None,
+                    task_id,
+                    task_id,
+                ),
+            )
+            db.commit()
+            return bool(cursor.rowcount)
+    except Exception as exc:
+        logger.warning(f"[Tasks] Publish history status update failed for {task_id}: {exc}")
+        return False
+
+
+def _delete_publish_task_history(task_id: str) -> bool:
+    """删除与任务 ID 对应的发布历史记录。"""
+    try:
+        from fastapi_app.db.runtime import mysql_enabled, sa_connection
+
+        if mysql_enabled():
+            from sqlalchemy import text
+
+            with sa_connection() as conn:
+                result = conn.execute(
+                    text(
+                        "DELETE FROM publish_tasks "
+                        "WHERE celery_task_id = :task_id OR task_id = :task_id"
+                    ),
+                    {"task_id": task_id},
+                )
+                return bool(result.rowcount)
+
+        from fastapi_app.db.session import main_db_pool
+
+        with main_db_pool.get_connection() as db:
+            cursor = db.cursor()
+            cursor.execute(
+                "DELETE FROM publish_tasks WHERE celery_task_id = ? OR task_id = ?",
+                (task_id, task_id),
+            )
+            db.commit()
+            return bool(cursor.rowcount)
+    except Exception as exc:
+        logger.warning(f"[Tasks] Publish history delete failed for {task_id}: {exc}")
+        return False
 
 
 def _get_task_manager(request: Request):
@@ -28,7 +205,7 @@ def _summarize_tasks(tasks: List[Dict[str, Any]]) -> Dict[str, int]:
         "total": len(tasks),
     }
     for task in tasks:
-        status = (task.get("status") or "").lower()
+        status = _normalize_task_status(task.get("status"))
         if status in ("pending", "retry"):
             summary["pending"] += 1
             if status == "retry":
@@ -84,6 +261,53 @@ def _clear_sqlite_tasks_by_status(request: Request, statuses: List[str]) -> int:
         return 0
 
 
+def _clear_publish_history_by_status(statuses: List[str]) -> int:
+    """清理任务列表中展示的 publish_tasks 永久历史记录。"""
+    status_aliases = {
+        "success": {"success", "done", "completed", "published"},
+        "failed": {"failed", "error", "fail"},
+        "cancelled": {"cancelled", "canceled"},
+        "pending": {"pending"},
+        "retry": {"retry"},
+    }
+    storage_statuses = sorted({
+        alias
+        for status in statuses
+        for alias in status_aliases.get(_normalize_task_status(status), {_normalize_task_status(status)})
+        if alias
+    })
+    if not storage_statuses:
+        return 0
+
+    try:
+        from fastapi_app.db.runtime import mysql_enabled, sa_connection
+
+        if mysql_enabled():
+            from sqlalchemy import bindparam, text
+
+            statement = text(
+                "DELETE FROM publish_tasks WHERE lower(status) IN :statuses"
+            ).bindparams(bindparam("statuses", expanding=True))
+            with sa_connection() as conn:
+                result = conn.execute(statement, {"statuses": storage_statuses})
+                return max(int(result.rowcount or 0), 0)
+
+        from fastapi_app.db.session import main_db_pool
+
+        placeholders = ",".join("?" for _ in storage_statuses)
+        with main_db_pool.get_connection() as db:
+            cursor = db.cursor()
+            cursor.execute(
+                f"DELETE FROM publish_tasks WHERE lower(status) IN ({placeholders})",
+                storage_statuses,
+            )
+            db.commit()
+            return max(int(cursor.rowcount or 0), 0)
+    except Exception as exc:
+        logger.warning(f"[Tasks] Publish history clear skipped: {exc}")
+        return 0
+
+
 def _retry_task_from_redis(task_id: str) -> Optional[Dict[str, Any]]:
     """
     从 Redis 恢复并重试任务（完整数据）
@@ -94,8 +318,8 @@ def _retry_task_from_redis(task_id: str) -> Optional[Dict[str, Any]]:
     if not redis_task_status:
         return None
 
-    current_status = (redis_task_status.get("status") or "").lower()
-    if current_status not in ["failed", "pending", "retry"]:
+    current_status = _normalize_task_status(redis_task_status.get("status"))
+    if current_status not in RETRYABLE_STATUSES:
         raise HTTPException(
             status_code=400,
             detail=f"当前任务状态不可重试：{current_status}"
@@ -139,7 +363,7 @@ def _retry_task_from_redis(task_id: str) -> Optional[Dict[str, Any]]:
     else:
         raise HTTPException(status_code=400, detail=f"不支持的任务类型：{task_type}")
 
-    if current_status in ["pending", "retry"]:
+    if current_status in {"pending", "retry"}:
         task_state_manager.delete_task(task_id)
 
     return {
@@ -151,119 +375,63 @@ def _retry_task_from_redis(task_id: str) -> Optional[Dict[str, Any]]:
     }
 
 
-def _retry_task_from_sqlite(celery_task_id: str) -> Optional[Dict[str, Any]]:
+def _retry_task_from_history(task_id: str) -> Optional[Dict[str, Any]]:
     """
-    从 SQLite publish_tasks 历史记录恢复并重试任务
-    优先使用完整的 task_data 字段，如果不存在则从其他字段重建
+    从 publish_tasks 永久历史恢复并重试任务。
+    支持 SQLite 和 MySQL，优先使用完整 task_data。
     """
-    import json
-    from fastapi_app.db.session import main_db_pool
     from fastapi_app.tasks.publish_tasks import publish_single_task
     from fastapi_app.tasks.task_state_manager import task_state_manager
 
-    try:
-        with main_db_pool.get_connection() as db:
-            cursor = db.cursor()
-
-            # 从 publish_tasks 表查询历史任务（包含完整的 task_data）
-            cursor.execute(
-                """
-                SELECT
-                    celery_task_id, platform, account_id, material_id,
-                    title, tags, cover, schedule_time, publish_mode,
-                    status, error_message, priority, task_data, created_at
-                FROM publish_tasks
-                WHERE celery_task_id = ?
-                """,
-                (celery_task_id,)
-            )
-
-            row = cursor.fetchone()
-            if not row:
-                logger.warning(f"[Retry] Task not found in SQLite: {celery_task_id}")
-                return None
-
-            # 解析历史任务数据
-            (
-                celery_id, platform, account_id, material_id,
-                title, tags_json, cover, schedule_time, publish_mode,
-                status, error_message, priority, task_data_json, created_at
-            ) = row
-
-            # 优先使用完整的 task_data（如果存在）
-            if task_data_json:
-                try:
-                    task_data = json.loads(task_data_json)
-                    logger.info(f"[Retry] Using full task_data from SQLite: {celery_task_id}")
-                except json.JSONDecodeError as e:
-                    logger.warning(f"[Retry] Failed to parse task_data JSON, rebuilding from fields: {e}")
-                    task_data = None
-            else:
-                task_data = None
-
-            # 如果没有 task_data，从其他字段重建（向后兼容）
-            if not task_data:
-                logger.warning(f"[Retry] task_data not available, rebuilding from individual fields")
-                try:
-                    tags = json.loads(tags_json) if tags_json else []
-                except:
-                    tags = []
-
-                task_data = {
-                    "platform": int(platform) if platform and platform.isdigit() else platform,
-                    "account_id": account_id,
-                    "file_id": material_id,
-                    "title": title or "",
-                    "tags": tags,
-                    "description": "",  # 无法恢复
-                }
-
-                if cover:
-                    task_data["cover_image"] = cover
-
-            logger.info(f"[Retry] Recovered task from SQLite: {celery_task_id}")
-            logger.debug(f"[Retry] Task data: {task_data}")
-
-            # 重新提交任务到 Celery
-            result = publish_single_task.apply_async(
-                kwargs={"task_data": task_data},
-                priority=priority or 5
-            )
-
-            # 创建新的任务记录到 Redis（临时状态）
-            task_state_manager.create_task(
-                task_id=result.id,
-                task_type="publish",
-                data=task_data,
-                priority=priority or 5,
-                parent_task_id=None
-            )
-
-            response = {
-                "success": True,
-                "message": "任务已从历史记录重新提交到后台队列",
-                "new_task_id": result.id,
-                "original_task_id": celery_task_id,
-                "source": "sqlite"
-            }
-
-            # 如果是从字段重建的，添加警告
-            if not task_data_json:
-                response["warning"] = "任务数据由历史字段重建，可能不完整"
-
-            return response
-
-    except Exception as e:
-        logger.error(f"[Retry] Failed to recover task from SQLite: {e}")
-        import traceback
-        traceback.print_exc()
+    history = _get_publish_task_history(task_id)
+    if not history:
         return None
+
+    current_status = _normalize_task_status(history.get("status"))
+    if current_status not in RETRYABLE_STATUSES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"当前任务状态不可重试：{current_status}",
+        )
+
+    task_data = history.get("data") or {}
+    if not isinstance(task_data, dict) or not task_data:
+        raise HTTPException(status_code=400, detail="历史任务缺少可重试的任务数据")
+
+    priority = history.get("priority") or 5
+    result = publish_single_task.apply_async(
+        kwargs={"task_data": task_data},
+        priority=priority,
+    )
+    task_state_manager.create_task(
+        task_id=result.id,
+        task_type="publish",
+        data=task_data,
+        priority=priority,
+        parent_task_id=None,
+    )
+
+    logger.info(f"[Retry] Recovered task from publish history: {task_id}")
+    return {
+        "success": True,
+        "message": "任务已从历史记录重新提交到后台队列",
+        "new_task_id": result.id,
+        "original_task_id": task_id,
+        "source": "history",
+    }
 
 
 @router.get("/health")
 async def health(request: Request):
     tm = getattr(request.app.state, "task_manager", None)
-    return {"status": "success", "enabled": tm is not None}
+    from fastapi_app.tasks.task_state_manager import task_state_manager
+
+    return {
+        "status": "success",
+        "enabled": bool(task_state_manager.redis or tm),
+        "redis_enabled": task_state_manager.redis is not None,
+        "legacy_queue_enabled": tm is not None,
+    }
 
 
 @router.get("/status/{task_id}")
@@ -274,10 +442,15 @@ async def task_status(task_id: str, request: Request):
     if redis_task_status:
         return {"success": True, "data": redis_task_status}
 
-    tm = _get_task_manager(request)
-    status = tm.get_task_status(task_id)
-    if status:
-        return {"success": True, "data": status}
+    history_status = _get_publish_task_history(task_id)
+    if history_status:
+        return {"success": True, "data": history_status}
+
+    tm = getattr(request.app.state, "task_manager", None)
+    if tm:
+        legacy_status = tm.get_task_status(task_id)
+        if legacy_status:
+            return {"success": True, "data": legacy_status}
     raise HTTPException(status_code=404, detail="任务不存在")
 
 
@@ -299,28 +472,55 @@ async def task_cancel(
     # 优先使用 Redis TaskStateManager
     task_status = task_state_manager.get_task_state(task_id)
     if task_status:
-        # 使用 Redis
+        current_status = _normalize_task_status(task_status.get("status"))
+        if current_status in TERMINAL_STATUSES:
+            raise HTTPException(status_code=400, detail=f"当前任务状态不可取消：{current_status}")
+        if current_status == "running" and not force:
+            raise HTTPException(status_code=400, detail="任务正在运行，请使用强制取消")
+
         ok = task_state_manager.cancel_task(task_id)
         if ok:
-            return {"success": True, "message": f"任务已取消"}
+            _update_publish_task_history_status(task_id, "cancelled")
+            return {"success": True, "message": "任务已取消"}
         raise HTTPException(status_code=400, detail="无法取消任务")
 
-    # 回退到 SQLite
-    tm = _get_task_manager(request)
-    task_status = tm.get_task_status(task_id)
-    if not task_status:
-        raise HTTPException(status_code=404, detail="任务不存在")
+    history_status = _get_publish_task_history(task_id)
+    if history_status:
+        current_status = _normalize_task_status(history_status.get("status"))
+        if current_status in TERMINAL_STATUSES:
+            raise HTTPException(status_code=400, detail=f"当前任务状态不可取消：{current_status}")
+        if current_status == "running" and not force:
+            raise HTTPException(status_code=400, detail="任务正在运行，请使用强制取消")
 
-    ok = tm.cancel_task(task_id, force=force) if hasattr(tm, 'cancel_task') else False
-    if ok:
-        return {"success": True, "message": f"任务已取消 (force={force})"}
-    raise HTTPException(status_code=400, detail="无法取消任务（任务可能已完成或不存在）")
+        from fastapi_app.tasks.celery_app import celery_app
+
+        celery_task_id = history_status.get("celery_task_id") or task_id
+        celery_app.control.revoke(celery_task_id, terminate=force)
+        _update_publish_task_history_status(task_id, "cancelled")
+        return {"success": True, "message": "任务已取消"}
+
+    # 最后回退到旧 task_queue，兼容尚未迁移的非发布任务。
+    tm = getattr(request.app.state, "task_manager", None)
+    if tm:
+        legacy_status = tm.get_task_status(task_id)
+        if legacy_status:
+            ok = tm.cancel_task(task_id, force=force) if hasattr(tm, "cancel_task") else False
+            if ok:
+                return {"success": True, "message": f"任务已取消 (force={force})"}
+            raise HTTPException(status_code=400, detail="无法取消任务（任务可能已完成）")
+
+    raise HTTPException(status_code=404, detail="任务不存在")
 
 
 @router.get("/stats")
 async def task_stats(request: Request):
-    tm = _get_task_manager(request)
-    stats = tm.get_queue_stats() if hasattr(tm, "get_queue_stats") else {}
+    from fastapi_app.tasks.task_state_manager import task_state_manager
+
+    if task_state_manager.redis:
+        stats = task_state_manager.get_queue_stats()
+    else:
+        tm = _get_task_manager(request)
+        stats = tm.get_queue_stats() if hasattr(tm, "get_queue_stats") else {}
     return {"success": True, "data": stats}
 
 
@@ -335,8 +535,11 @@ async def list_tasks(
     from fastapi_app.tasks.task_state_manager import task_state_manager
 
     try:
+        if not task_state_manager.redis:
+            raise RuntimeError("Redis task state is unavailable")
         # 从 Redis 获取任务列表
-        tasks = task_state_manager.list_tasks(status=status, limit=limit)
+        normalized_status = _normalize_task_status(status) if status else None
+        tasks = task_state_manager.list_tasks(status=normalized_status, limit=limit)
         summary = _summarize_tasks(tasks)
 
         # 添加 stats 字段（从 TaskStateManager 获取）
@@ -377,11 +580,7 @@ async def list_tasks_alias(
 
 @router.get("/{task_id}")
 async def task_detail(task_id: str, request: Request):
-    tm = _get_task_manager(request)
-    data = tm.get_task_status(task_id)
-    if not data:
-        raise HTTPException(status_code=404, detail="任务不存在")
-    return {"success": True, "data": data}
+    return await task_status(task_id, request)
 
 
 @router.get("/{task_id}/cancel")
@@ -392,8 +591,13 @@ async def task_cancel_alias(task_id: str, request: Request):
 
 @router.get("/logs/recent")
 async def task_logs(request: Request, limit: int = Query(200, ge=1, le=2000)):
-    tm = _get_task_manager(request)
-    tasks = tm.list_tasks(limit=limit)
+    from fastapi_app.tasks.task_state_manager import task_state_manager
+
+    if task_state_manager.redis:
+        tasks = task_state_manager.list_tasks(limit=limit)
+    else:
+        tm = _get_task_manager(request)
+        tasks = tm.list_tasks(limit=limit)
     logs = [
         {
             "task_id": t.get("task_id"),
@@ -436,10 +640,10 @@ async def retry_failed_task(task_id: str, request: Request):
 
     # 方案2: 从 SQLite publish_tasks 历史记录恢复
     try:
-        sqlite_result = _retry_task_from_sqlite(task_id)
-        if sqlite_result:
-            logger.info(f"[Retry] Task recovered from SQLite: {task_id}")
-            return sqlite_result
+        history_result = _retry_task_from_history(task_id)
+        if history_result:
+            logger.info(f"[Retry] Task recovered from publish history: {task_id}")
+            return history_result
     except HTTPException:
         raise
     except Exception as e:
@@ -454,11 +658,11 @@ async def retry_failed_task(task_id: str, request: Request):
         logger.error(f"[Retry] Task not found in any storage: {task_id}")
         raise HTTPException(status_code=404, detail="任务不存在")
 
-    current_status = task_status.get("status")
+    current_status = _normalize_task_status(task_status.get("status"))
     logger.info(f"[Retry] Task status from task_queue: {current_status}")
 
     # 允许重试 failed、pending、retry 状态的任务
-    if current_status not in ["failed", "pending", "retry"]:
+    if current_status not in RETRYABLE_STATUSES:
         logger.warning(f"[Retry] Task status not retryable: {current_status}")
         raise HTTPException(status_code=400, detail=f"只能重试失败或待处理的任务，当前状态: {current_status}")
 
@@ -486,7 +690,7 @@ async def retry_failed_task(task_id: str, request: Request):
 
         if success:
             # 如果原任务是 pending 状态，删除旧任务避免重复执行
-            if current_status in ["pending", "retry"]:
+            if current_status in {"pending", "retry"}:
                 logger.info(f"[Retry] Deleting old pending task: {task_id}")
                 tm.delete_task(task_id)
 
@@ -528,13 +732,22 @@ async def delete_task(task_id: str, request: Request):
         try:
             ok = task_state_manager.delete_task(task_id)
             if ok:
+                _delete_publish_task_history(task_id)
                 return {"success": True, "message": "任务已删除"}
             raise HTTPException(status_code=500, detail="删除任务失败")
         except Exception as e:
             raise HTTPException(status_code=500, detail=f"删除任务失败: {str(e)}")
 
-    # 回退到 SQLite
-    tm = _get_task_manager(request)
+    history_status = _get_publish_task_history(task_id)
+    if history_status:
+        if _delete_publish_task_history(task_id):
+            return {"success": True, "message": "任务已删除"}
+        raise HTTPException(status_code=500, detail="删除任务历史失败")
+
+    # 最后回退到旧 task_queue。
+    tm = getattr(request.app.state, "task_manager", None)
+    if not tm:
+        raise HTTPException(status_code=404, detail="任务不存在")
     task_status = tm.get_task_status(task_id)
     if not task_status:
         raise HTTPException(status_code=404, detail="任务不存在")
@@ -564,14 +777,16 @@ async def clear_pending_tasks(request: Request):
         statuses = ["pending", "retry"]
         redis_deleted = _clear_redis_tasks_by_status(statuses)
         sqlite_deleted = _clear_sqlite_tasks_by_status(request, statuses)
-        deleted_count = redis_deleted + sqlite_deleted
+        history_deleted = _clear_publish_history_by_status(statuses)
+        deleted_count = redis_deleted + sqlite_deleted + history_deleted
 
         return {
             "success": True,
             "message": f"已清理 {deleted_count} 个待处理任务",
             "deleted_count": deleted_count,
             "redis_deleted": redis_deleted,
-            "sqlite_deleted": sqlite_deleted
+            "sqlite_deleted": sqlite_deleted,
+            "history_deleted": history_deleted,
         }
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"清理待处理任务失败: {str(e)}")
@@ -598,7 +813,9 @@ async def clear_all_tasks(request: Request):
     try:
         import sqlite3
 
-        redis_deleted = _clear_redis_tasks_by_status(["success", "failed", "cancelled"], limit=5000)
+        terminal_statuses = ["success", "failed", "cancelled"]
+        redis_deleted = _clear_redis_tasks_by_status(terminal_statuses, limit=5000)
+        history_deleted = _clear_publish_history_by_status(terminal_statuses)
         db_path = tm.db_path
         print(f"[DEBUG] 强制清理所有任务，数据库: {db_path}")
 
@@ -624,10 +841,11 @@ async def clear_all_tasks(request: Request):
 
         return {
             "success": True,
-            "message": f"已强制清理 {deleted_count + redis_deleted} 个任务",
-            "deleted_count": deleted_count + redis_deleted,
+            "message": f"已强制清理 {deleted_count + redis_deleted + history_deleted} 个任务",
+            "deleted_count": deleted_count + redis_deleted + history_deleted,
             "redis_deleted": redis_deleted,
-            "sqlite_deleted": deleted_count
+            "sqlite_deleted": deleted_count,
+            "history_deleted": history_deleted,
         }
     except Exception as e:
         print(f"[DEBUG] 清理所有任务异常: {e}")
@@ -645,14 +863,16 @@ async def clear_failed_tasks(request: Request):
         statuses = ["failed"]
         redis_deleted = _clear_redis_tasks_by_status(statuses)
         sqlite_deleted = _clear_sqlite_tasks_by_status(request, statuses)
-        deleted_count = redis_deleted + sqlite_deleted
+        history_deleted = _clear_publish_history_by_status(statuses)
+        deleted_count = redis_deleted + sqlite_deleted + history_deleted
 
         return {
             "success": True,
             "message": f"已清理 {deleted_count} 个失败任务",
             "deleted_count": deleted_count,
             "redis_deleted": redis_deleted,
-            "sqlite_deleted": sqlite_deleted
+            "sqlite_deleted": sqlite_deleted,
+            "history_deleted": history_deleted,
         }
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"清理失败任务失败: {str(e)}")
@@ -667,14 +887,16 @@ async def clear_success_tasks(request: Request):
         statuses = ["success"]
         redis_deleted = _clear_redis_tasks_by_status(statuses)
         sqlite_deleted = _clear_sqlite_tasks_by_status(request, statuses)
-        deleted_count = redis_deleted + sqlite_deleted
+        history_deleted = _clear_publish_history_by_status(statuses)
+        deleted_count = redis_deleted + sqlite_deleted + history_deleted
 
         return {
             "success": True,
             "message": f"已清理 {deleted_count} 个成功任务",
             "deleted_count": deleted_count,
             "redis_deleted": redis_deleted,
-            "sqlite_deleted": sqlite_deleted
+            "sqlite_deleted": sqlite_deleted,
+            "history_deleted": history_deleted,
         }
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"清理成功任务失败: {str(e)}")
@@ -703,14 +925,25 @@ async def batch_delete_tasks(req: BatchTaskRequest, request: Request):
                 # Redis 任务
                 ok = task_state_manager.delete_task(task_id)
                 if ok:
+                    _delete_publish_task_history(task_id)
                     success_count += 1
                     logger.info(f"[Tasks] Deleted task from Redis: {task_id}")
                 else:
                     failed_count += 1
                     errors.append(f"删除任务 {task_id} 失败")
             else:
-                # 回退到 SQLite
-                tm = _get_task_manager(request)
+                # Redis 已过期时，优先删除永久发布历史。
+                if _delete_publish_task_history(task_id):
+                    success_count += 1
+                    logger.info(f"[Tasks] Deleted task history: {task_id}")
+                    continue
+
+                # 最后兼容旧 SQLite task_queue。
+                tm = getattr(request.app.state, "task_manager", None)
+                if not tm:
+                    failed_count += 1
+                    errors.append(f"任务 {task_id} 不存在")
+                    continue
                 import sqlite3
 
                 with sqlite3.connect(tm.db_path) as conn:
@@ -744,8 +977,6 @@ async def batch_retry_tasks(req: BatchTaskRequest, request: Request):
     批量重试任务
     支持重试失败(failed)和待处理(pending)的任务
     """
-    tm = _get_task_manager(request)
-
     success_count = 0
     failed_count = 0
     errors = []
@@ -764,7 +995,25 @@ async def batch_retry_tasks(req: BatchTaskRequest, request: Request):
                 errors.append(str(exc.detail))
                 continue
 
+            try:
+                history_result = _retry_task_from_history(task_id)
+                if history_result:
+                    success_count += 1
+                    new_task_ids.append(history_result.get("new_task_id"))
+                    continue
+            except HTTPException as exc:
+                failed_count += 1
+                errors.append(str(exc.detail))
+                continue
+            except Exception as exc:
+                logger.warning(f"[Retry] History recovery failed for {task_id}: {exc}")
+
             # 获取任务状态
+            tm = getattr(request.app.state, "task_manager", None)
+            if not tm:
+                failed_count += 1
+                errors.append(f"任务 {task_id} 不存在")
+                continue
             task_status = tm.get_task_status(task_id)
             if not task_status:
                 failed_count += 1
@@ -831,35 +1080,19 @@ async def batch_cancel_tasks(
         req: 包含task_ids列表的请求
         force: 是否强制取消（默认False，仅取消pending/retry任务；True时可取消running任务）
     """
-    from fastapi_app.tasks.task_state_manager import task_state_manager
-
     success_count = 0
     failed_count = 0
     errors = []
 
     for task_id in req.task_ids:
         try:
-            # 优先使用 Redis
-            task_status = task_state_manager.get_task_state(task_id)
-            if task_status:
-                # Redis 任务
-                ok = task_state_manager.cancel_task(task_id)
-                if ok:
-                    success_count += 1
-                    logger.info(f"[Tasks] Cancelled task from Redis: {task_id}")
-                else:
-                    failed_count += 1
-                    errors.append(f"无法取消任务 {task_id}")
-            else:
-                # 回退到 SQLite
-                tm = _get_task_manager(request)
-                if hasattr(tm, 'cancel_task') and tm.cancel_task(task_id, force=force):
-                    success_count += 1
-                    logger.info(f"[Tasks] Cancelled task from SQLite: {task_id}")
-                else:
-                    failed_count += 1
-                    errors.append(f"无法取消任务 {task_id}")
+            await task_cancel(task_id, request, force=force)
+            success_count += 1
+            logger.info(f"[Tasks] Cancelled task: {task_id}")
 
+        except HTTPException as exc:
+            failed_count += 1
+            errors.append(f"任务 {task_id}: {exc.detail}")
         except Exception as e:
             failed_count += 1
             errors.append(f"取消任务 {task_id} 失败: {str(e)}")

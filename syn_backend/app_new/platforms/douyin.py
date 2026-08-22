@@ -201,11 +201,6 @@ class DouyinAdapter(PlatformAdapter):
                 except Exception as e:
                     logger.warning(f"[Douyin] user_info extraction failed: {e}")
 
-            if auth_cookies and not user_info.user_id:
-                user_info.user_id = self.account_id or session_id
-            if auth_cookies and not user_info.name:
-                user_info.name = user_info.user_id
-
             has_user = bool(user_info.user_id)
 
             if not auth_cookies and on_login_page:
@@ -364,7 +359,11 @@ class DouyinAdapter(PlatformAdapter):
             # name
             if not user_info.name:
                 try:
-                    name_selectors = ['xpath=//div[@class="name-_lSSDc"]', 'div[class*="name-_lSSDc"]', 'div[class*="header-right-name"]', '.header-right-name']
+                    name_selectors = [
+                        '[class*="name-_lSSDc"]',
+                        '[class*="header-right-name"]',
+                        '.header-right-name',
+                    ]
                     for selector in name_selectors:
                         try:
                             elem = await page.wait_for_selector(selector, timeout=2000)

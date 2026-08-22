@@ -109,12 +109,28 @@
           "!**/test_*",
           "!**/tests",
           "!**/.pytest_cache",
-          "!**/data/cookies/**",
+          "!data/**",
+          "!cookies/**",
+          "!cookiesFile/**",
           "!**/fingerprints/**",
           "!**/browser_profiles/**",
+          "!**/xray_adapters/**",
           "!**/videoFile/**",
+          "!**/uploads/**",
+          "!**/social-media-copilot-api/chrome-profile/**",
           "!**/logs/**",
-          "!**/.env",
+          "!**/.env*",
+          "!**/*.db",
+          "!**/*.sqlite*",
+          "!**/*.log",
+          "!**/*.jsonl",
+          "!**/dump.rdb",
+          "!**/appendonly.aof",
+          "!**/appendonly.*",
+          "!**/config/hermes_agent.toml",
+          "!**/frontend_accounts_snapshot.json",
+          "!**/account_warmup.json",
+          "!**/ip_pool.json",
           "!**/debug_screenshots/**",
           "!**/backups/**",
           "!**/nul"
@@ -148,8 +164,14 @@
           "**/*",
           "!**/__pycache__/**",
           "!**/*.pyc",
+          "!**/cookiesFile/**",
           "!**/browser_profiles/**",
           "!**/logs/**",
+          "!**/.env*",
+          "!**/*.db",
+          "!**/*.sqlite*",
+          "!**/hermes_agent.toml",
+          "!**/ip_pool.json",
           "!**/nul"
         ]
       }
@@ -179,9 +201,9 @@
       "installerIcon": "build/icon.ico",
       "uninstallerIcon": "build/icon.ico",
       "installerHeaderIcon": "build/icon.ico",
-      "deleteAppDataOnUninstall": true
+      "deleteAppDataOnUninstall": false
     },
     "compression": "maximum",
-    "electronVersion": "28.0.0"
+    "electronVersion": "39.2.7"
   }
 }

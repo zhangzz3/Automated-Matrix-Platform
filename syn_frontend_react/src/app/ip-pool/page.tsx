@@ -84,9 +84,10 @@ interface ProxyIP {
     country: string
     region?: string
     city?: string
+    outbound_ip?: string
     bound_account_ids: string[]
     max_bindings: number
-    success_rate: number
+    success_rate?: number
     last_used_at?: string
     last_check_at?: string
     created_at: string
@@ -94,6 +95,16 @@ interface ProxyIP {
     fail_count: number
     total_used: number
     provider?: string
+    vmess_uuid?: string
+    vmess_alter_id?: number
+    vmess_security?: string
+    vmess_network?: string
+    vmess_header_type?: string
+    vmess_host?: string
+    vmess_path?: string
+    vmess_tls?: boolean
+    vmess_sni?: string
+    vmess_allow_insecure?: boolean
 }
 
 interface IPStats {
@@ -149,7 +160,8 @@ export default function IPPoolPage() {
         queryFn: async () => {
             const res = await fetch("/api/v1/ip-pool/stats")
             return res.json()
-        }
+        },
+        refetchInterval: 15000
     })
 
     const { data: ipListResponse } = useQuery({
@@ -157,7 +169,8 @@ export default function IPPoolPage() {
         queryFn: async () => {
             const res = await fetch("/api/v1/ip-pool/list")
             return res.json()
-        }
+        },
+        refetchInterval: 15000
     })
 
     const { data: accountsResponse } = useQuery({
@@ -299,11 +312,12 @@ export default function IPPoolPage() {
     const ips: ProxyIP[] = ipListResponse?.result?.items || []
     const accounts: Account[] = accountsResponse?.result?.items || accountsResponse?.items || []
     const isDirectIP = (ip: ProxyIP) => ip.protocol === "direct"
+    const isVmessIP = (ip: ProxyIP) => ip.protocol === "vmess"
     const directCount = stats?.direct ?? ips.filter(isDirectIP).length
     const healthPercent = (ip: ProxyIP) => {
         if (isDirectIP(ip)) return 0
         if (ip.total_used === 0) return 0
-        return ip.success_rate || 0
+        return ip.success_rate ?? Math.round((ip.success_count / ip.total_used) * 10000) / 100
     }
 
     // Add IP Form State
@@ -314,7 +328,17 @@ export default function IPPoolPage() {
         username: "",
         password: "",
         type: "residential",
-        max_bindings: 30
+        max_bindings: 30,
+        vmess_uuid: "",
+        vmess_alter_id: 0,
+        vmess_security: "auto",
+        vmess_network: "tcp",
+        vmess_header_type: "none",
+        vmess_host: "",
+        vmess_path: "",
+        vmess_tls: false,
+        vmess_sni: "",
+        vmess_allow_insecure: false
     })
 
     const [qgLink, setQgLink] = useState("")
@@ -364,7 +388,7 @@ export default function IPPoolPage() {
                     title="平均成功率"
                     value={`${stats?.avg_success_rate || 0}%`}
                     icon={Activity}
-                    description="最近24小时"
+                    description="累计健康检测"
                 />
                 <StatsCard
                     title="异常/失效"
@@ -402,14 +426,14 @@ export default function IPPoolPage() {
                                                 {isDirectIP(ip) ? "本机直连" : `${ip.ip}:${ip.port}`}
                                             </span>
                                             <span className="text-xs text-muted-foreground uppercase">
-                                                {isDirectIP(ip) ? "DIRECT - 不使用代理" : ip.protocol}
+                                                {isDirectIP(ip) ? "DIRECT - 不使用代理" : isVmessIP(ip) ? "VMess - Xray本机适配" : ip.protocol}
                                             </span>
                                         </div>
                                     </TableCell>
                                     <TableCell>
                                         <div className="flex items-center gap-1 text-sm">
                                             <MapPin className="h-3 w-3 text-muted-foreground" />
-                                            {ip.country} {ip.region}
+                                            {ip.country || '待检测'} {ip.region}
                                         </div>
                                     </TableCell>
                                     <TableCell>
@@ -428,12 +452,14 @@ export default function IPPoolPage() {
                                                 !isDirectIP(ip) && ip.status === 'available' && "bg-emerald-500/15 text-emerald-400 border-emerald-500/30",
                                                 ip.status === 'failed' && "bg-red-500/15 text-red-400 border-red-500/30",
                                                 ip.status === 'banned' && "bg-orange-500/15 text-orange-400 border-orange-500/30",
+                                                ip.status === 'checking' && "bg-sky-500/15 text-sky-300 border-sky-500/30",
                                             )}
                                         >
                                             {isDirectIP(ip) ? '直连' :
                                                 ip.status === 'available' ? '可用' :
                                                 ip.status === 'failed' ? '失效' :
-                                                    ip.status === 'banned' ? '封禁' : ip.status}
+                                                    ip.status === 'banned' ? '封禁' :
+                                                        ip.status === 'checking' ? '检测中' : ip.status}
                                         </Badge>
                                     </TableCell>
                                     <TableCell>
@@ -565,7 +591,17 @@ export default function IPPoolPage() {
                                     username: "",
                                     password: "",
                                     type: "dynamic_residential",
-                                    max_bindings: 15
+                                    max_bindings: 15,
+                                    vmess_uuid: "",
+                                    vmess_alter_id: 0,
+                                    vmess_security: "auto",
+                                    vmess_network: "tcp",
+                                    vmess_header_type: "none",
+                                    vmess_host: "",
+                                    vmess_path: "",
+                                    vmess_tls: false,
+                                    vmess_sni: "",
+                                    vmess_allow_insecure: false
                                 })
                                 setAddMode('manual')
                             }}
@@ -645,6 +681,7 @@ export default function IPPoolPage() {
                                             <SelectItem value="http">HTTP</SelectItem>
                                             <SelectItem value="https">HTTPS</SelectItem>
                                             <SelectItem value="socks5">SOCKS5</SelectItem>
+                                            <SelectItem value="vmess">VMess（Xray本机适配）</SelectItem>
                                             <SelectItem value="direct">本机直连 (Direct)</SelectItem>
                                         </SelectContent>
                                     </Select>
@@ -667,7 +704,85 @@ export default function IPPoolPage() {
                                 </div>
                             </div>
 
-                            {addForm.protocol !== "direct" && (
+                            {addForm.protocol === "vmess" ? (
+                                <div className="space-y-4 rounded-lg border border-sky-400/20 bg-sky-400/5 p-3">
+                                    <p className="text-xs text-sky-200/80">
+                                        VMess节点会由本机Xray转换为独立SOCKS5端口，浏览器不会直接连接VMess服务器。
+                                    </p>
+                                    <div className="space-y-2">
+                                        <Label>用户 ID（UUID）</Label>
+                                        <Input value={addForm.vmess_uuid} onChange={e => setAddForm(prev => ({ ...prev, vmess_uuid: e.target.value }))} placeholder="UUID" autoComplete="off" />
+                                    </div>
+                                    <div className="grid grid-cols-2 gap-4">
+                                        <div className="space-y-2">
+                                            <Label>额外 ID（alterId）</Label>
+                                            <Input type="number" min={0} value={addForm.vmess_alter_id} onChange={e => setAddForm(prev => ({ ...prev, vmess_alter_id: parseInt(e.target.value || "0") }))} />
+                                        </div>
+                                        <div className="space-y-2">
+                                            <Label>加密方式</Label>
+                                            <Select value={addForm.vmess_security} onValueChange={v => setAddForm(prev => ({ ...prev, vmess_security: v }))}>
+                                                <SelectTrigger><SelectValue /></SelectTrigger>
+                                                <SelectContent>
+                                                    <SelectItem value="auto">auto</SelectItem>
+                                                    <SelectItem value="aes-128-gcm">aes-128-gcm</SelectItem>
+                                                    <SelectItem value="chacha20-poly1305">chacha20-poly1305</SelectItem>
+                                                    <SelectItem value="none">none</SelectItem>
+                                                </SelectContent>
+                                            </Select>
+                                        </div>
+                                    </div>
+                                    <div className="grid grid-cols-2 gap-4">
+                                        <div className="space-y-2">
+                                            <Label>传输协议</Label>
+                                            <Select value={addForm.vmess_network} onValueChange={v => setAddForm(prev => ({ ...prev, vmess_network: v }))}>
+                                                <SelectTrigger><SelectValue /></SelectTrigger>
+                                                <SelectContent>
+                                                    <SelectItem value="tcp">tcp</SelectItem>
+                                                    <SelectItem value="ws">ws</SelectItem>
+                                                    <SelectItem value="grpc">grpc</SelectItem>
+                                                </SelectContent>
+                                            </Select>
+                                        </div>
+                                        {addForm.vmess_network === "tcp" ? (
+                                            <div className="space-y-2">
+                                                <Label>伪装类型</Label>
+                                                <Select value={addForm.vmess_header_type} onValueChange={v => setAddForm(prev => ({ ...prev, vmess_header_type: v }))}>
+                                                    <SelectTrigger><SelectValue /></SelectTrigger>
+                                                    <SelectContent>
+                                                        <SelectItem value="none">none</SelectItem>
+                                                        <SelectItem value="http">http</SelectItem>
+                                                    </SelectContent>
+                                                </Select>
+                                            </div>
+                                        ) : (
+                                            <div className="space-y-2">
+                                                <Label>{addForm.vmess_network === "ws" ? "伪装域名（Host）" : "服务名"}</Label>
+                                                <Input value={addForm.vmess_host} onChange={e => setAddForm(prev => ({ ...prev, vmess_host: e.target.value }))} placeholder="可选" />
+                                            </div>
+                                        )}
+                                    </div>
+                                    {addForm.vmess_network !== "tcp" && (
+                                        <div className="space-y-2">
+                                            <Label>{addForm.vmess_network === "ws" ? "路径（Path）" : "gRPC服务名"}</Label>
+                                            <Input value={addForm.vmess_path} onChange={e => setAddForm(prev => ({ ...prev, vmess_path: e.target.value }))} placeholder={addForm.vmess_network === "ws" ? "/" : "serviceName"} />
+                                        </div>
+                                    )}
+                                    <div className="grid grid-cols-2 gap-4">
+                                        <div className="space-y-2">
+                                            <Label>TLS SNI（可选）</Label>
+                                            <Input value={addForm.vmess_sni} onChange={e => setAddForm(prev => ({ ...prev, vmess_sni: e.target.value }))} placeholder="留空使用服务器地址" />
+                                        </div>
+                                        <label className="flex items-center gap-2 pt-8 text-sm">
+                                            <Checkbox checked={addForm.vmess_tls} onCheckedChange={v => setAddForm(prev => ({ ...prev, vmess_tls: Boolean(v) }))} />
+                                            启用 TLS
+                                        </label>
+                                    </div>
+                                    <label className="flex items-center gap-2 text-sm">
+                                        <Checkbox checked={addForm.vmess_allow_insecure} onCheckedChange={v => setAddForm(prev => ({ ...prev, vmess_allow_insecure: Boolean(v) }))} />
+                                        跳过 TLS 证书校验（仅节点明确要求时使用）
+                                    </label>
+                                </div>
+                            ) : addForm.protocol !== "direct" && (
                                 <div className="grid grid-cols-2 gap-4">
                                     <div className="space-y-2">
                                         <Label>代理用户名（可选）</Label>

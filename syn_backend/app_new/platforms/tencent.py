@@ -142,9 +142,12 @@ class TencentAdapter(PlatformAdapter):
             playwright = await async_playwright().start()
             browser, context, _, _ = await create_context_with_policy(
                 playwright,
-                platform=self.platform_name,
+                platform="channels",
                 account_id=self.account_id,
                 headless=self.headless,
+                force_ephemeral=True,
+                enable_fingerprint_init_script=False,
+                enable_stealth_init_script=False,
                 base_context_opts={"viewport": {"width": 1280, "height": 800}},
                 launch_kwargs={"args": ["--no-sandbox", "--disable-blink-features=AutomationControlled"]},
             )

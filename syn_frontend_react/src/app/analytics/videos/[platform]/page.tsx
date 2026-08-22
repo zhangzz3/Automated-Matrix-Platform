@@ -41,6 +41,8 @@ import {
 import { PageHeader } from "@/components/layout/page-scaffold"
 import { backendBaseUrl } from "@/lib/env"
 import { cn } from "@/lib/utils"
+import { accountVideoKey, canOpenAnalyticsVideo, openAnalyticsVideo } from "../../lib/open-video"
+import { collectionErrorMessage, collectionFailureDescription, collectionResultDescription } from "../../lib/collection-result"
 
 const PLATFORMS_CONFIG: Record<string, {
     label: string
@@ -179,6 +181,7 @@ export default function PlatformVideosPage() {
     const [sheetPage, setSheetPage] = useState(1)
     const [sheetPageSize, setSheetPageSize] = useState(20)
     const [expandedRows, setExpandedRows] = useState<Record<string, boolean>>({})
+    const [openingVideoKey, setOpeningVideoKey] = useState("")
 
     // 热门视频分页状态
     const [hotVideosPage, setHotVideosPage] = useState(1)
@@ -399,22 +402,23 @@ export default function PlatformVideosPage() {
             const data = await res.json()
             const result = data?.data || {}
             const successCount = Number(result?.success || 0)
-            const failedCount = Number(result?.failed || 0)
 
             if (res.ok && data?.success !== false && successCount > 0) {
                 toast({
                     title: `${config.label} 数据采集完成`,
-                    description: `成功 ${successCount} 个账号${failedCount ? `，失败 ${failedCount} 个账号` : ""}`,
+                    description: collectionResultDescription(result),
+                    duration: Number(result?.failed || 0) > 0 ? 30000 : undefined,
                 })
                 refetch()
             } else {
-                throw new Error(data?.error || data?.message || "采集失败")
+                throw new Error(collectionFailureDescription(result) || data?.error || data?.message || "采集失败")
             }
         } catch (error) {
             toast({
                 title: "采集出错",
-                description: String(error),
+                description: collectionErrorMessage(error),
                 variant: "destructive",
+                duration: 30000,
             })
         } finally {
             setIsCollecting(false)
@@ -454,17 +458,27 @@ export default function PlatformVideosPage() {
         return text || fallback
     }
 
-    // 打开视频链接
-    const handleOpenVideo = (video: any) => {
-        const videoUrl = video.video_url || video.videoUrl
-        if (videoUrl) {
-            window.open(videoUrl, '_blank', 'noopener,noreferrer')
-        } else {
+    // 所有平台统一使用所属账号的 Cookie、绑定代理和稳定指纹打开。
+    const handleOpenVideo = async (video: any) => {
+        const normalized = {
+            accountId: video.account_id || video.accountId,
+            platform: video.platform || platform,
+            videoId: video.video_id || video.videoId,
+            videoUrl: video.video_url || video.videoUrl,
+        }
+        const key = accountVideoKey(normalized)
+        if (openingVideoKey === key) return
+        setOpeningVideoKey(key)
+        try {
+            await openAnalyticsVideo(normalized)
+        } catch (error) {
             toast({
                 title: "无法打开",
-                description: "该视频没有可用的链接",
+                description: error instanceof Error ? error.message : String(error),
                 variant: "destructive"
             })
+        } finally {
+            setOpeningVideoKey("")
         }
     }
 
@@ -689,6 +703,11 @@ export default function PlatformVideosPage() {
                                                         size="sm"
                                                         variant="ghost"
                                                         onClick={() => handleOpenVideo(video)}
+                                                        disabled={openingVideoKey === accountVideoKey({
+                                                            accountId: video.account_id,
+                                                            videoId: video.video_id,
+                                                            videoUrl: video.video_url,
+                                                        })}
                                                         className="h-6 w-6 p-0 hover:bg-white/10 ml-auto"
                                                         title="在浏览器中打开"
                                                     >
@@ -752,6 +771,11 @@ export default function PlatformVideosPage() {
                                                         size="sm"
                                                         variant="ghost"
                                                         onClick={() => handleOpenVideo(video)}
+                                                        disabled={openingVideoKey === accountVideoKey({
+                                                            accountId: video.account_id,
+                                                            videoId: video.video_id,
+                                                            videoUrl: video.video_url,
+                                                        })}
                                                         className="h-6 w-6 p-0 hover:bg-white/10 ml-auto"
                                                         title="在浏览器中打开"
                                                     >
@@ -885,16 +909,33 @@ export default function PlatformVideosPage() {
                                                     <TableCell className="font-mono text-xs">{formatNumber(v.shares)}</TableCell>
                                                     <TableCell className="font-mono text-xs">{formatDuration(v.duration)}</TableCell>
                                                     <TableCell className="text-xs">
-                                                        {v.video_url ? (
-                                                            <a
-                                                                href={v.video_url}
-                                                                target="_blank"
-                                                                rel="noreferrer"
+                                                        {canOpenAnalyticsVideo({
+                                                            accountId: v.account_id,
+                                                            platform: v.platform || platform,
+                                                            videoId: v.video_id,
+                                                            videoUrl: v.video_url,
+                                                        }) ? (
+                                                            <button
+                                                                type="button"
+                                                                onClick={() => handleOpenVideo(v)}
+                                                                disabled={openingVideoKey === accountVideoKey({
+                                                                    accountId: v.account_id,
+                                                                    videoId: v.video_id,
+                                                                    videoUrl: v.video_url,
+                                                                })}
                                                                 className="inline-flex items-center gap-1 text-white/70 hover:text-white"
                                                             >
                                                                 查看
-                                                                <ArrowUpRight className="h-3.5 w-3.5" />
-                                                            </a>
+                                                                {openingVideoKey === accountVideoKey({
+                                                                    accountId: v.account_id,
+                                                                    videoId: v.video_id,
+                                                                    videoUrl: v.video_url,
+                                                                }) ? (
+                                                                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                                                ) : (
+                                                                    <ArrowUpRight className="h-3.5 w-3.5" />
+                                                                )}
+                                                            </button>
                                                         ) : (
                                                             <span className="text-white/30">-</span>
                                                         )}

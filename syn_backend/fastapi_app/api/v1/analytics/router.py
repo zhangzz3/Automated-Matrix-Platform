@@ -6,6 +6,7 @@ from typing import Optional
 from fastapi import APIRouter, Query, HTTPException, Body
 from pydantic import BaseModel, Field
 from fastapi.responses import StreamingResponse
+from loguru import logger
 from fastapi_app.core.config import settings
 from myUtils.analytics_db import (
     ensure_analytics_schema,
@@ -680,6 +681,131 @@ def _account_count_for_platform(platform: str, account_ids: Optional[List[str]] 
     return total
 
 
+def _collection_accounts_for_platform(
+    platform: str,
+    account_ids: Optional[List[str]] = None,
+) -> List[Dict[str, Any]]:
+    wanted = set(account_ids or [])
+    return [
+        account
+        for account in cookie_manager.list_flat_accounts()
+        if account.get("status") == "valid"
+        and str(account.get("platform") or "").lower() == platform
+        and (not wanted or str(account.get("account_id") or "") in wanted)
+    ]
+
+
+def _account_display_name(account: Dict[str, Any]) -> str:
+    for key in ("original_name", "name", "user_id", "account_id"):
+        value = str(account.get(key) or "").strip()
+        if value:
+            return value
+    return "未命名账号"
+
+
+def _collection_failed_accounts(
+    platform: str,
+    result: Dict[str, Any],
+    account_ids: Optional[List[str]] = None,
+) -> List[Dict[str, str]]:
+    account_map = {
+        str(account.get("account_id") or ""): account
+        for account in _collection_accounts_for_platform(platform, account_ids)
+    }
+    failures: List[Dict[str, str]] = []
+    failure_indexes: Dict[tuple[str, str], int] = {}
+
+    def append_failure(item: Dict[str, Any], fallback_platform: str) -> None:
+        item_platform = str(item.get("platform") or fallback_platform or platform).lower()
+        account_id = str(item.get("account_id") or "").strip()
+        account = account_map.get(account_id) or {}
+        account_name = str(item.get("account") or item.get("account_name") or "").strip()
+        if not account_name and account:
+            account_name = _account_display_name(account)
+        reason = str(item.get("reason") or item.get("error") or item.get("detail") or "采集失败").strip()
+        account_name = account_name or account_id or "未知账号"
+        identity = account_id or account_name
+        key = (item_platform, identity)
+        existing_index = failure_indexes.get(key)
+        if existing_index is not None:
+            existing_reason = failures[existing_index]["reason"]
+            if reason and reason not in existing_reason:
+                failures[existing_index]["reason"] = f"{existing_reason}；{reason}"
+            return
+        failure_indexes[key] = len(failures)
+        failures.append(
+            {
+                "platform": item_platform,
+                "platform_label": PLATFORM_LABELS.get(item_platform, item_platform),
+                "account_id": account_id,
+                "account_name": account_name,
+                "reason": reason,
+            }
+        )
+
+    explicit_failures = result.get("failed_accounts")
+    if isinstance(explicit_failures, list) and explicit_failures:
+        for item in explicit_failures:
+            if isinstance(item, dict):
+                append_failure(item, str(item.get("platform") or platform).lower())
+    else:
+        for key in ("errors", "details"):
+            items = result.get(key)
+            if not isinstance(items, list):
+                continue
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                nested_platform = str(item.get("platform") or platform).lower()
+                has_nested_failures = any(
+                    isinstance(item.get(nested_key), list) and bool(item.get(nested_key))
+                    for nested_key in ("failed_accounts", "errors", "details")
+                )
+                if has_nested_failures:
+                    nested_failures = _collection_failed_accounts(nested_platform, item, account_ids)
+                    if nested_failures:
+                        for nested in nested_failures:
+                            append_failure(nested, nested_platform)
+                        continue
+                if item.get("success") is False or item.get("error") or key == "errors":
+                    append_failure(item, nested_platform)
+
+    if failures:
+        return failures
+
+    if _safe_int(result.get("failed")) > 0 and result.get("error"):
+        accounts = _collection_accounts_for_platform(platform, account_ids)
+        if accounts:
+            for account in accounts:
+                append_failure(
+                    {
+                        "platform": platform,
+                        "account_id": account.get("account_id"),
+                        "account_name": _account_display_name(account),
+                        "error": result.get("error"),
+                    },
+                    platform,
+                )
+        else:
+            append_failure({"platform": platform, "error": result.get("error")}, platform)
+
+    if not failures and _safe_int(result.get("success")) == 0:
+        accounts = _collection_accounts_for_platform(platform, account_ids)
+        if accounts:
+            reason = str(result.get("error") or "账号未进入采集流程，请检查登录状态和 Cookie 文件")
+            for account in accounts:
+                append_failure(
+                    {
+                        "platform": platform,
+                        "account_id": account.get("account_id"),
+                        "account_name": _account_display_name(account),
+                        "error": reason,
+                    },
+                    platform,
+                )
+    return failures
+
+
 async def _collect_platform_data_with_timeout(
     platform: str,
     account_ids: Optional[List[str]] = None,
@@ -693,7 +819,7 @@ async def _collect_platform_data_with_timeout(
         label = PLATFORM_LABELS.get(platform, platform)
         total = _account_count_for_platform(platform, account_ids=account_ids)
         error = f"{label}采集超时（超过 {PLATFORM_COLLECT_TIMEOUT_SECONDS} 秒），已跳过该平台"
-        return {
+        result = {
             "total": total,
             "success": 0,
             "failed": total or 1,
@@ -706,11 +832,17 @@ async def _collect_platform_data_with_timeout(
             ],
             "error": error,
         }
+        result["failed_accounts"] = _collection_failed_accounts(
+            platform,
+            {"failed": total or 1, "error": error},
+            account_ids,
+        )
+        return result
     except Exception as exc:  # noqa: BLE001
         label = PLATFORM_LABELS.get(platform, platform)
         total = _account_count_for_platform(platform, account_ids=account_ids)
         error = f"{label}采集失败: {exc}"
-        return {
+        result = {
             "total": total,
             "success": 0,
             "failed": total or 1,
@@ -723,6 +855,12 @@ async def _collect_platform_data_with_timeout(
             ],
             "error": error,
         }
+        result["failed_accounts"] = _collection_failed_accounts(
+            platform,
+            {"failed": total or 1, "error": error},
+            account_ids,
+        )
+        return result
 
 
 def _first_collection_error(result: Dict[str, Any]) -> Optional[str]:
@@ -740,7 +878,27 @@ def _first_collection_error(result: Dict[str, Any]) -> Optional[str]:
     return None
 
 
-def _collection_response(platform: str, result: Dict[str, Any]) -> Dict[str, Any]:
+def _collection_response(
+    platform: str,
+    result: Dict[str, Any],
+    account_ids: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    if platform == "all":
+        failed_accounts: List[Dict[str, str]] = []
+        for item in result.get("details") or []:
+            if not isinstance(item, dict):
+                continue
+            item_platform = str(item.get("platform") or "").lower()
+            failed_accounts.extend(_collection_failed_accounts(item_platform, item, account_ids))
+    else:
+        failed_accounts = _collection_failed_accounts(platform, result, account_ids)
+    result["failed_accounts"] = failed_accounts
+    if failed_accounts and _safe_int(result.get("failed")) < len(failed_accounts):
+        result["failed"] = len(failed_accounts)
+        result["total"] = max(
+            _safe_int(result.get("total")),
+            _safe_int(result.get("success")) + len(failed_accounts),
+        )
     counts = _collection_counts(result)
     label = PLATFORM_LABELS.get(platform, platform)
     ok = counts["success"] > 0
@@ -1046,7 +1204,7 @@ async def collect_analytics(payload: Optional[CollectPayload] = Body(default=Non
             }
         )
 
-    return _collection_response("all", combined)
+    return _collection_response("all", combined, account_ids=account_ids)
 
 
 @router.post("/collect/{platform}", summary="Platform-specific analytics collection (Bilibili ready)")
@@ -1055,7 +1213,28 @@ async def collect_platform(platform: str, payload: Optional[CollectPayload] = Bo
     account_ids = payload.account_ids if payload else None
 
     result = await _collect_platform_data_with_timeout(platform, account_ids=account_ids)
-    return _collection_response(platform, result)
+    return _collection_response(platform, result, account_ids=account_ids)
+
+
+@router.get("/collection-status", summary="获取数据中心最近一次采集状态")
+async def get_collection_status():
+    try:
+        from myUtils.user_info_sync_scheduler import user_info_sync_scheduler
+
+        return {"success": True, "data": user_info_sync_scheduler.get_collection_status()}
+    except Exception as exc:
+        logger.warning(f"[Analytics] collection status unavailable: {exc}")
+        return {
+            "success": True,
+            "data": {
+                "status": "unavailable",
+                "platform": None,
+                "started_at": None,
+                "finished_at": None,
+                "last_result": None,
+                "last_error": str(exc),
+            },
+        }
 
 
 class DouyinTiktokCollectPayload(BaseModel):

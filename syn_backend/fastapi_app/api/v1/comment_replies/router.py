@@ -19,6 +19,7 @@ class DouyinCommentSyncRequest(BaseModel):
 
 class RuleCreateRequest(BaseModel):
     platform: str = Field("douyin", description="Currently only douyin is supported")
+    account_id: Optional[str] = Field(None, description="Null means all accounts; otherwise one Douyin account_id")
     name: str
     keywords: List[str]
     match_mode: str = Field("any", description="any/all/regex")
@@ -30,6 +31,7 @@ class RuleCreateRequest(BaseModel):
 
 
 class RuleUpdateRequest(BaseModel):
+    account_id: Optional[str] = None
     name: Optional[str] = None
     keywords: Optional[List[str]] = None
     match_mode: Optional[str] = None
@@ -42,6 +44,7 @@ class RuleUpdateRequest(BaseModel):
 
 class DeleteRuleCreateRequest(BaseModel):
     platform: str = Field("douyin", description="Currently only douyin is supported")
+    account_id: Optional[str] = Field(None, description="Null means all accounts; otherwise one Douyin account_id")
     name: str
     keywords: List[str]
     match_mode: str = Field("any", description="any/all/regex")
@@ -51,6 +54,7 @@ class DeleteRuleCreateRequest(BaseModel):
 
 
 class DeleteRuleUpdateRequest(BaseModel):
+    account_id: Optional[str] = None
     name: Optional[str] = None
     keywords: Optional[List[str]] = None
     match_mode: Optional[str] = None
@@ -214,6 +218,7 @@ async def create_rule(request: RuleCreateRequest):
     try:
         rule = comment_reply_service.create_rule(
             platform=request.platform,
+            account_id=request.account_id,
             name=request.name,
             keywords=request.keywords,
             match_mode=request.match_mode,
@@ -262,6 +267,7 @@ async def create_delete_rule(request: DeleteRuleCreateRequest):
     try:
         rule = comment_reply_service.create_delete_rule(
             platform=request.platform,
+            account_id=request.account_id,
             name=request.name,
             keywords=request.keywords,
             match_mode=request.match_mode,

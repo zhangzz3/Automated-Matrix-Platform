@@ -3,6 +3,8 @@ export interface VideoAnalytics {
     videoId: string
     title: string
     platform: string
+    accountId?: string
+    accountName?: string
     thumbnail: string
     videoUrl?: string
     publishDate: string

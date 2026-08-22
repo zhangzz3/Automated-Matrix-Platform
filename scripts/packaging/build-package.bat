@@ -352,7 +352,7 @@ if exist "%UNPACKED_RES%" (
             rd /s /q "%UNPACKED_RES%\syn_backend" 2>nul
         )
         echo   - Copying latest syn_backend ^(excluding user data^)...
-        robocopy "%PROJECT_ROOT%syn_backend" "%UNPACKED_RES%\syn_backend" /E /NFL /NDL /NJH /NJS /XD "__pycache__" ".pytest_cache" "tests" "logs" "backups" "browser_profiles" "videoFile" "cookiesFile" "fingerprints" "debug_screenshots" "%PROJECT_ROOT%syn_backend\data" "chrome-cookie-sniffer" /XF ".env" "*.pyc" "*.pyo" "test_*" "*.db" "*.db-*" "*.sqlite" "*.sqlite-*" "frontend_accounts_snapshot.json" "account_warmup.json" "cookies.json" "dump.rdb" "appendonly.aof" "appendonly.*" >nul
+        robocopy "%PROJECT_ROOT%syn_backend" "%UNPACKED_RES%\syn_backend" /E /NFL /NDL /NJH /NJS /XD "__pycache__" ".pytest_cache" "tests" "logs" "backups" "browser_profiles" "videoFile" "%PROJECT_ROOT%syn_backend\cookiesFile" "%PROJECT_ROOT%syn_backend\cookies" "fingerprints" "debug_screenshots" "uploads" "xray_adapters" "chrome-profile" "%PROJECT_ROOT%syn_backend\data" "chrome-cookie-sniffer" /XF ".env*" "*.pyc" "*.pyo" "test_*" "*.db" "*.db-*" "*.sqlite" "*.sqlite-*" "frontend_accounts_snapshot.json" "account_warmup.json" "cookies.json" "dump.rdb" "appendonly.aof" "appendonly.*" "hermes_agent.toml" "ip_pool.json" >nul
         if errorlevel 8 (
             echo ERROR: failed to copy syn_backend
             pause
@@ -370,6 +370,13 @@ if exist "%UNPACKED_RES%" (
 if exist "%UNPACKED_RES%" (
     if not exist "%UNPACKED_RES%\synenv\_python\python.exe" (
         echo ERROR: win-unpacked missing synenv base python home: %UNPACKED_RES%\synenv\_python\python.exe
+        pause
+        exit /b 1
+    )
+
+    powershell -NoProfile -ExecutionPolicy Bypass -File "%PROJECT_ROOT%scripts\packaging\audit-release.ps1" -PackageRoot "%ELECTRON_DIST%\win-unpacked" -ProjectRoot "%PROJECT_ROOT_ARG%"
+    if errorlevel 1 (
+        echo ERROR: win-unpacked release audit failed
         pause
         exit /b 1
     )
@@ -475,7 +482,7 @@ if "!PACKAGE_TYPE!"=="2" (
     if not exist "!SOURCE_DIR!\resources\syn_backend" (
         if exist "!PROJECT_ROOT!syn_backend" (
             echo INFO: syn_backend missing in output; copying...
-            robocopy "!PROJECT_ROOT!syn_backend" "!SOURCE_DIR!\resources\syn_backend" /E /NFL /NDL /NJH /NJS /XD "__pycache__" ".pytest_cache" "tests" "logs" "backups" "browser_profiles" "videoFile" "cookiesFile" "fingerprints" "debug_screenshots" "!PROJECT_ROOT!syn_backend\data" "chrome-cookie-sniffer" /XF ".env" "*.pyc" "*.pyo" "test_*" "*.db" "*.db-*" "*.sqlite" "*.sqlite-*" "frontend_accounts_snapshot.json" "account_warmup.json" "cookies.json" "dump.rdb" "appendonly.aof" "appendonly.*" >nul
+            robocopy "!PROJECT_ROOT!syn_backend" "!SOURCE_DIR!\resources\syn_backend" /E /NFL /NDL /NJH /NJS /XD "__pycache__" ".pytest_cache" "tests" "logs" "backups" "browser_profiles" "videoFile" "!PROJECT_ROOT!syn_backend\cookiesFile" "!PROJECT_ROOT!syn_backend\cookies" "fingerprints" "debug_screenshots" "uploads" "xray_adapters" "chrome-profile" "!PROJECT_ROOT!syn_backend\data" "chrome-cookie-sniffer" /XF ".env*" "*.pyc" "*.pyo" "test_*" "*.db" "*.db-*" "*.sqlite" "*.sqlite-*" "frontend_accounts_snapshot.json" "account_warmup.json" "cookies.json" "dump.rdb" "appendonly.aof" "appendonly.*" "hermes_agent.toml" "ip_pool.json" >nul
             if errorlevel 8 (
                 echo ERROR: failed to copy syn_backend
                 pause
@@ -540,6 +547,26 @@ pause
 exit /b 1
 
 :DONE
+set "FINAL_INSTALLER="
+for %%F in ("%OUTPUT_DIR%\*.exe") do set "FINAL_INSTALLER=%%~fF"
+powershell -NoProfile -ExecutionPolicy Bypass -File "%PROJECT_ROOT%scripts\packaging\audit-release.ps1" -PackageRoot "%OUTPUT_DIR%\win-unpacked" -InstallerPath "%FINAL_INSTALLER%" -ProjectRoot "%PROJECT_ROOT_ARG%"
+if errorlevel 1 (
+    echo ERROR: final release audit failed
+    pause
+    exit /b 1
+)
+if defined FINAL_INSTALLER (
+    if exist "%OUTPUT_DIR%\win-unpacked" (
+        echo Removing audited unpacked directory from delivery output...
+        rd /s /q "%OUTPUT_DIR%\win-unpacked" 2>nul
+        if exist "%OUTPUT_DIR%\win-unpacked" (
+            echo ERROR: failed to remove unpacked delivery directory
+            pause
+            exit /b 1
+        )
+        echo OK: delivery output contains installer only
+    )
+)
 echo.
 echo ============================================
 echo OK: packaging complete

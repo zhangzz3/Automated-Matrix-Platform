@@ -96,7 +96,11 @@ const ToastDescription = React.forwardRef<
   React.ElementRef<typeof ToastPrimitives.Description>,
   React.ComponentPropsWithoutRef<typeof ToastPrimitives.Description>
 >(({ className, ...props }, ref) => (
-  <ToastPrimitives.Description ref={ref} className={cn("text-xs text-white/70", className)} {...props} />
+  <ToastPrimitives.Description
+    ref={ref}
+    className={cn("max-h-64 overflow-y-auto whitespace-pre-line break-words pr-1 text-xs leading-5 text-white/70", className)}
+    {...props}
+  />
 ))
 ToastDescription.displayName = ToastPrimitives.Description.displayName
 

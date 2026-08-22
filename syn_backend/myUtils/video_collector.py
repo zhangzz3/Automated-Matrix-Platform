@@ -15,6 +15,7 @@ import sqlite3
 import json
 import re
 import socket
+import ipaddress
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -838,6 +839,109 @@ class VideoDataCollector:
     def _detect_xhs_proxy(self) -> Optional[Dict[str, str]]:
         """Backward-compatible wrapper for existing XHS code."""
         return self._detect_local_proxy("xhs")
+
+    @staticmethod
+    def _enum_value(value: Any) -> str:
+        return str(getattr(value, "value", value) or "").strip().lower()
+
+    def _resolve_tiktok_collection_network(self, account_id: str) -> Dict[str, Any]:
+        """Resolve TikTok collection networking from the account IP binding."""
+        from fastapi_app.services.ip_pool_service import get_ip_pool_service
+
+        ip_service = get_ip_pool_service()
+        bound_ip = ip_service.get_ip_for_account(str(account_id or ""))
+        if not bound_ip:
+            raise RuntimeError(
+                "该TikTok账号未绑定IP资源；为保证采集IP与发布、养号一致，"
+                "已停止采集且不会使用VPN或系统代理"
+            )
+
+        protocol = self._enum_value(bound_ip.protocol)
+        if protocol == "direct":
+            return {"mode": "bound_direct", "ip_id": str(bound_ip.id), "proxy": None}
+
+        status = self._enum_value(bound_ip.status)
+        if status in {"failed", "banned", "checking"}:
+            raise RuntimeError(f"TikTok账号绑定的IP资源当前状态为{status}，已停止数据采集")
+
+        proxy = ip_service.get_playwright_proxy_config(bound_ip)
+        if not proxy.get("server"):
+            raise RuntimeError("TikTok账号绑定的代理配置不完整，已停止数据采集")
+        return {"mode": "bound_proxy", "ip_id": str(bound_ip.id), "proxy": proxy}
+
+    @staticmethod
+    def _extract_public_ip(text: str) -> str:
+        candidates: List[str] = []
+        raw_text = str(text or "")
+        for line in raw_text.splitlines():
+            if line.strip().lower().startswith("ip="):
+                candidates.append(line.split("=", 1)[1].strip())
+        try:
+            payload = json.loads(raw_text)
+            if isinstance(payload, dict):
+                candidates.extend([str(payload.get("ip") or ""), str(payload.get("origin") or "")])
+            elif isinstance(payload, str):
+                candidates.append(payload)
+        except Exception:
+            candidates.append(raw_text)
+
+        for raw_candidate in candidates:
+            for candidate in raw_candidate.replace(",", " ").split():
+                normalized = candidate.strip().strip("[]")
+                if normalized.lower().startswith("ip="):
+                    normalized = normalized.split("=", 1)[1].strip()
+                try:
+                    return str(ipaddress.ip_address(normalized))
+                except ValueError:
+                    continue
+        return ""
+
+    async def _verify_tiktok_collection_outbound_ip(
+        self,
+        context: Any,
+        network: Dict[str, Any],
+        account_id: str,
+    ) -> str:
+        errors: List[str] = []
+        for check_url in (
+            "https://www.cloudflare.com/cdn-cgi/trace",
+            "https://api.ipify.org?format=json",
+            "https://httpbin.org/ip",
+        ):
+            check_page = await context.new_page()
+            try:
+                response = await check_page.goto(check_url, wait_until="domcontentloaded", timeout=20000)
+                status = int(getattr(response, "status", 0) or 0)
+                if status and not 200 <= status < 400:
+                    raise RuntimeError(f"HTTP {status}")
+                body_text = await check_page.locator("body").inner_text(timeout=5000)
+                outbound_ip = self._extract_public_ip(body_text)
+                if not outbound_ip:
+                    raise RuntimeError("响应中未找到公网IP")
+                logger.info(
+                    f"[TikTok Collector] outbound verified account={account_id} "
+                    f"mode={network.get('mode')} ip_id={network.get('ip_id') or '-'} "
+                    f"outbound={outbound_ip}"
+                )
+                return outbound_ip
+            except Exception as exc:
+                errors.append(f"{check_url}: {exc}")
+            finally:
+                try:
+                    await check_page.close()
+                except Exception:
+                    pass
+
+        detail = "；".join(errors[-2:])
+        if network.get("mode") == "bound_proxy":
+            raise RuntimeError(
+                f"TikTok账号绑定代理的采集出口验证失败，已停止且不会改用本机直连：{detail}"
+            )
+        logger.warning(
+            f"[TikTok Collector] outbound check unavailable account={account_id} "
+            f"mode={network.get('mode')}: {detail}"
+        )
+        return ""
 
     def _resolve_cookie_path(self, cookie_file: str) -> Path:
         """Resolve cookie path from filename, relative path, or absolute path."""
@@ -2408,10 +2512,38 @@ class VideoDataCollector:
 
         videos: List[Dict[str, Any]] = []
         studio_url = "https://www.tiktok.com/tiktokstudio/content"
+        try:
+            network = self._resolve_tiktok_collection_network(account_id)
+        except Exception as exc:
+            logger.error(f"[TikTok Collector] account={account_id} network resolution failed: {exc}")
+            return {
+                "success": False,
+                "error": str(exc),
+                "network_mode": "bound_proxy_error",
+                "proxy_ip_id": "",
+                "outbound_ip": "",
+            }
+        outbound_ip = ""
 
         async with async_playwright() as p:
             launch_args = self._build_launch_args()
-            browser = await p.chromium.launch(**launch_args)
+            if network.get("proxy"):
+                launch_args["proxy"] = network["proxy"]
+            logger.info(
+                f"[TikTok Collector] account={account_id} network={network.get('mode')} "
+                f"proxy={(network.get('proxy') or {}).get('server') or '-'}"
+            )
+            try:
+                browser = await p.chromium.launch(**launch_args)
+            except Exception as exc:
+                logger.error(f"[TikTok Collector] account={account_id} browser launch failed: {exc}")
+                return {
+                    "success": False,
+                    "error": f"TikTok数据采集浏览器启动失败: {exc}",
+                    "network_mode": network.get("mode"),
+                    "proxy_ip_id": network.get("ip_id") or "",
+                    "outbound_ip": "",
+                }
             context_kwargs: Dict[str, Any] = {
                 "storage_state": str(cookie_path),
                 "user_agent": DEFAULT_UA,
@@ -2419,13 +2551,25 @@ class VideoDataCollector:
                 "ignore_https_errors": True,
                 "locale": "en-US",
             }
-            proxy = self._detect_local_proxy("tiktok")
-            if proxy:
-                context_kwargs["proxy"] = proxy
-
             context = await browser.new_context(**context_kwargs)
             page = await context.new_page()
             try:
+                if network.get("mode") == "bound_proxy":
+                    try:
+                        outbound_ip = await self._verify_tiktok_collection_outbound_ip(
+                            context,
+                            network,
+                            account_id,
+                        )
+                    except Exception as exc:
+                        logger.error(f"[TikTok Collector] account={account_id} outbound verification failed: {exc}")
+                        return {
+                            "success": False,
+                            "error": str(exc),
+                            "network_mode": network.get("mode"),
+                            "proxy_ip_id": network.get("ip_id") or "",
+                            "outbound_ip": "",
+                        }
                 api_videos: List[Dict[str, Any]] = []
 
                 async def capture_item_list_response(response: Any) -> None:
@@ -2449,7 +2593,13 @@ class VideoDataCollector:
 
                 final_url = (page.url or "").lower()
                 if "login" in final_url:
-                    return {"success": False, "error": "TikTok login expired or redirected to login"}
+                    return {
+                        "success": False,
+                        "error": "TikTok login expired or redirected to login",
+                        "network_mode": network.get("mode"),
+                        "proxy_ip_id": network.get("ip_id") or "",
+                        "outbound_ip": outbound_ip,
+                    }
 
                 for _ in range(30):
                     is_ready = await page.evaluate(
@@ -2506,7 +2656,13 @@ class VideoDataCollector:
                 if api_videos:
                     videos = self._merge_tiktok_videos(api_videos, [])
                     logger.info(f"[TikTok] Using {len(videos)} item_list API videos, skip DOM fallback")
-                    return await self._save_tiktok_collected_videos(account_id, videos)
+                    result = await self._save_tiktok_collected_videos(account_id, videos)
+                    result.update(
+                        network_mode=network.get("mode"),
+                        proxy_ip_id=network.get("ip_id") or "",
+                        outbound_ip=outbound_ip,
+                    )
+                    return result
 
                 dom_videos = await page.evaluate(
                     """() => {
@@ -3095,6 +3251,15 @@ class VideoDataCollector:
                         video["cover_url"] = f"tiktok_covers/{cover_path.name}"
                     except Exception as exc:
                         logger.debug(f"[TikTok] Failed to capture thumbnail for {video.get('video_id')}: {exc}")
+            except Exception as exc:
+                logger.error(f"[TikTok Collector] account={account_id} page collection failed: {exc}")
+                return {
+                    "success": False,
+                    "error": f"TikTok页面采集失败: {exc}",
+                    "network_mode": network.get("mode"),
+                    "proxy_ip_id": network.get("ip_id") or "",
+                    "outbound_ip": outbound_ip,
+                }
             finally:
                 try:
                     await context.storage_state(path=str(cookie_path))
@@ -3103,7 +3268,13 @@ class VideoDataCollector:
                 await context.close()
                 await browser.close()
 
-        return await self._save_tiktok_collected_videos(account_id, videos)
+        result = await self._save_tiktok_collected_videos(account_id, videos)
+        result.update(
+            network_mode=network.get("mode"),
+            proxy_ip_id=network.get("ip_id") or "",
+            outbound_ip=outbound_ip,
+        )
+        return result
 
 
     async def collect_all_accounts(

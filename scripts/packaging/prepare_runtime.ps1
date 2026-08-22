@@ -80,7 +80,7 @@ $oldNoUserSite = $env:PYTHONNOUSERSITE
 try {
     $env:PYTHONPATH = $sitePackages
     $env:PYTHONNOUSERSITE = "1"
-    & (Join-Path $embeddedPython "python.exe") -c "import fastapi, celery, patchright, redis; print('Runtime dependency probe passed')"
+    & (Join-Path $embeddedPython "python.exe") -c "import fastapi, celery, patchright, redis, socksio; print('Runtime dependency probe passed')"
     if ($LASTEXITCODE -ne 0) {
         throw "Packaged runtime dependency probe failed"
     }

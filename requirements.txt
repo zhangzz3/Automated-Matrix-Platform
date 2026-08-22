@@ -59,6 +59,7 @@ gymnasium
 # HTTP 客户端
 # ============================================
 httpx
+socksio
 requests
 aiohttp
 aiohttp-cors

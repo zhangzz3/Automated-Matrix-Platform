@@ -30,7 +30,7 @@ class SiliconFlowProvider(BaseProvider):
         self._init_models()
         try:
             from openai import OpenAI
-            print(f"[SiliconFlow] Initializing with API key: {api_key[:20]}...")
+            print("[SiliconFlow] Initializing with configured API key")
             self.client = OpenAI(api_key=api_key, base_url=self.base_url)
             print(f"[SiliconFlow] Client initialized successfully")
         except ImportError as e:
@@ -428,7 +428,7 @@ class TongyiProvider(BaseProvider):
         self._init_models()
         try:
             import dashscope
-            print(f"[Tongyi] Initializing with API key: {api_key[:20]}...")
+            print("[Tongyi] Initializing with configured API key")
             dashscope.api_key = api_key
             self.dashscope = dashscope
             print(f"[Tongyi] Client initialized successfully")

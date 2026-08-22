@@ -44,7 +44,7 @@ setup_logging()
 
 # 创建FastAPI应用
 app = FastAPI(
-    title=settings.PROJECT_NAME,
+    title=f"{settings.PROJECT_NAME} API",
     description=settings.DESCRIPTION,
     version=settings.VERSION,
     docs_url="/api/docs",
@@ -322,6 +322,15 @@ async def startup_event():
     except Exception as e:
         logger.warning(f"账号数据清理调度器启动失败: {e}")
 
+    # 仅启动数据中心作品数据同步；账号清理和 Cookie 检查由各自现有模块负责。
+    try:
+        from myUtils.user_info_sync_scheduler import user_info_sync_scheduler
+        user_info_sync_scheduler.start_collection_scheduler()
+        app.state.user_info_sync_scheduler = user_info_sync_scheduler
+        logger.info("Analytics collection scheduler started")
+    except Exception as e:
+        logger.warning(f"数据中心同步调度器启动失败: {e}")
+
 
 
 @app.on_event("shutdown")
@@ -336,6 +345,21 @@ async def shutdown_event():
         logger.info("账号数据清理调度器已停止")
     except Exception as e:
         logger.warning(f"账号数据清理调度器停止失败: {e}")
+
+    try:
+        scheduler = getattr(app.state, "user_info_sync_scheduler", None)
+        if scheduler:
+            scheduler.stop_collection_scheduler()
+            logger.info("Analytics collection scheduler stopped")
+    except Exception as e:
+        logger.warning(f"数据中心同步调度器停止失败: {e}")
+
+    try:
+        from fastapi_app.services.vmess_adapter_service import vmess_adapter_service
+        vmess_adapter_service.stop_all()
+        logger.info("VMess adapters stopped")
+    except Exception as e:
+        logger.warning(f"VMess适配器停止失败: {e}")
 
     # 关闭数据库连接池
     from .db.session import main_db_pool, cookie_db_pool, ai_logs_db_pool

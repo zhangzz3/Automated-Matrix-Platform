@@ -52,13 +52,13 @@ def get_proxy_for_account(account_file_path: Path) -> dict:
              ip_obj = service.get_ip_for_account(core_id)
         
         if ip_obj:
-            proxy_url = ip_obj.to_proxy_url()
-            if proxy_url:
+            protocol = str(getattr(ip_obj.protocol, "value", ip_obj.protocol)).lower()
+            if protocol == "direct":
+                return None
+            proxy = service.get_playwright_proxy_config(ip_obj)
+            if proxy.get("server"):
                 print(f"[Proxy] Account {stem} bound to IP {ip_obj.ip}:{ip_obj.port}")
-                return {"server": proxy_url}
-            else:
-                # Direct mode
-                pass
+                return proxy
     except Exception as e:
         print(f"[Proxy] Lookup failed for {account_file_path}: {e}")
     return None

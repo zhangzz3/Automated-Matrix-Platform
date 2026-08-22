@@ -2,12 +2,15 @@
 账号管理API路由
 """
 from fastapi import APIRouter, HTTPException, status, Depends
+from pydantic import BaseModel, Field
 from typing import Optional, Any, Dict
 import asyncio
 import subprocess
+import re
 from datetime import datetime, timezone
 import json
 from pathlib import Path
+from urllib.parse import quote, urlparse
 
 from ....schemas.account import (
     AccountResponse,
@@ -41,6 +44,193 @@ router = APIRouter(tags=["账号管理"])
 
 # 包含工具路由
 router.include_router(tools_router)
+
+
+class OpenAccountVideoRequest(BaseModel):
+    platform: Optional[str] = Field(default=None, description="视频平台")
+    video_id: Optional[str] = Field(default=None, description="平台视频ID")
+    video_url: Optional[str] = Field(default=None, description="视频链接")
+
+
+_ACCOUNT_VIDEO_PLATFORM_ALIASES = {"tk": "tiktok", "tencent": "channels"}
+_ACCOUNT_VIDEO_DOMAINS = {
+    "douyin": ("douyin.com",),
+    "kuaishou": ("kuaishou.com",),
+    "xiaohongshu": ("xiaohongshu.com",),
+    "bilibili": ("bilibili.com",),
+    "channels": ("channels.weixin.qq.com",),
+    "tiktok": ("tiktok.com",),
+}
+_ACCOUNT_VIDEO_AUTH_COOKIES = {
+    "douyin": {"sessionid", "sessionid_ss", "sid_guard", "uid_tt", "uid_tt_ss"},
+    "kuaishou": {
+        "passtoken",
+        "userid",
+        "kuaishou.server.webday7_st",
+        "kuaishou.web.cp.api_st",
+    },
+    "xiaohongshu": {
+        "web_session",
+        "galaxy_creator_session_id",
+        "galaxy.creator.beaker.session.id",
+        "customer-sso-sid",
+    },
+    "bilibili": {"sessdata", "dedeuserid"},
+    "channels": {"sessionid", "wxuin"},
+    "tiktok": {
+        "sessionid",
+        "sessionid_ss",
+        "sid_tt",
+        "sid_guard",
+        "uid_tt",
+        "uid_tt_ss",
+        "sso_uid_tt",
+        "sso_uid_tt_ss",
+        "passport_auth_id",
+        "passport_auth_id_ss",
+    },
+}
+_ACCOUNT_VIDEO_MANAGE_URLS = {
+    "douyin": "https://creator.douyin.com/creator-micro/content/manage",
+    "kuaishou": "https://cp.kuaishou.com/article/manage/video",
+    "xiaohongshu": "https://creator.xiaohongshu.com/new/note-manager",
+    "channels": "https://channels.weixin.qq.com/platform/post/list",
+    "tiktok": "https://www.tiktok.com/tiktokstudio/content",
+}
+
+
+def _normalize_account_video_platform(platform: str) -> str:
+    value = str(platform or "").strip().lower()
+    return _ACCOUNT_VIDEO_PLATFORM_ALIASES.get(value, value)
+
+
+def _host_matches_platform(platform: str, host: str) -> bool:
+    normalized_host = str(host or "").strip().lower().rstrip(".")
+    return any(
+        normalized_host == domain or normalized_host.endswith(f".{domain}")
+        for domain in _ACCOUNT_VIDEO_DOMAINS.get(platform, ())
+    )
+
+
+def _is_platform_video_detail_path(platform: str, path: str) -> bool:
+    normalized_path = str(path or "/").lower()
+    if platform == "douyin":
+        return normalized_path.startswith(("/video/", "/note/"))
+    if platform == "kuaishou":
+        return normalized_path.startswith((
+            "/statistics/work/",
+            "/statistics/article/detail/",
+            "/short-video/",
+            "/photo/",
+            "/article/manage/video/detail/",
+        ))
+    if platform == "xiaohongshu":
+        return normalized_path.startswith(("/explore/", "/discovery/item/", "/search_result/"))
+    if platform == "bilibili":
+        return normalized_path.startswith("/video/")
+    if platform == "tiktok":
+        return bool(re.match(r"^/@[^/]+/video/\d+", normalized_path))
+    return False
+
+
+def _is_platform_manage_path(platform: str, path: str) -> bool:
+    normalized_path = str(path or "/").lower().rstrip("/") or "/"
+    allowed_prefixes = {
+        "douyin": ("/creator-micro/content/manage",),
+        "kuaishou": ("/article/manage/video",),
+        "xiaohongshu": ("/new/note-manager",),
+        "channels": ("/platform/post/list",),
+        "tiktok": ("/tiktokstudio/content",),
+    }
+    return normalized_path.startswith(allowed_prefixes.get(platform, ()))
+
+
+def _build_account_video_url(platform: str, account: Dict[str, Any], video_id: str, video_url: str) -> str:
+    platform = _normalize_account_video_platform(platform)
+    if platform not in _ACCOUNT_VIDEO_DOMAINS:
+        raise BadRequestException(f"暂不支持使用账号浏览器打开该平台视频: {platform or 'unknown'}")
+
+    candidate = str(video_url or "").strip()
+    if candidate:
+        parsed = urlparse(candidate)
+        host = (parsed.hostname or "").lower()
+        if parsed.scheme != "https" or not _host_matches_platform(platform, host):
+            raise BadRequestException("视频链接与所属平台不匹配或不是安全的 HTTPS 地址")
+        if _is_platform_video_detail_path(platform, parsed.path):
+            return candidate
+
+    clean_video_id = str(video_id or "").strip()
+    has_safe_id = bool(re.fullmatch(r"[A-Za-z0-9_-]+", clean_video_id))
+    synthetic_id = clean_video_id.startswith(("dy_dom_", "ks_dom_", "xhs_dom_", "channels_dom_", "tk_dom_"))
+    if clean_video_id:
+        if synthetic_id:
+            manage_url = _ACCOUNT_VIDEO_MANAGE_URLS.get(platform)
+            if manage_url:
+                return manage_url
+        if platform in {"douyin", "tiktok"} and not clean_video_id.isdigit():
+            raise BadRequestException("视频ID格式无效，无法构造平台视频地址")
+        if platform in {"kuaishou", "xiaohongshu"} and not has_safe_id:
+            raise BadRequestException("视频ID格式无效，无法构造平台视频地址")
+        if platform == "douyin":
+            return f"https://www.douyin.com/video/{clean_video_id}"
+        if platform == "kuaishou":
+            return f"https://cp.kuaishou.com/statistics/work/{quote(clean_video_id, safe='_-')}"
+        if platform == "xiaohongshu":
+            return f"https://www.xiaohongshu.com/explore/{quote(clean_video_id, safe='_-')}"
+        if platform == "bilibili":
+            if clean_video_id.upper().startswith("BV") and has_safe_id:
+                return f"https://www.bilibili.com/video/{clean_video_id}"
+            if clean_video_id.isdigit():
+                return f"https://www.bilibili.com/video/av{clean_video_id}"
+            raise BadRequestException("B站视频ID格式无效")
+        if platform == "channels":
+            return _ACCOUNT_VIDEO_MANAGE_URLS["channels"]
+        if platform == "tiktok":
+            handle = str(account.get("user_id") or "").strip().lstrip("@")
+            if not handle:
+                raise BadRequestException("该账号缺少 TikTok 用户名，无法按视频ID构造视频地址")
+            safe_handle = quote(handle, safe="._-")
+            return f"https://www.tiktok.com/@{safe_handle}/video/{clean_video_id}"
+
+    if candidate:
+        parsed = urlparse(candidate)
+        if _is_platform_manage_path(platform, parsed.path):
+            return candidate
+    if platform == "channels":
+        return _ACCOUNT_VIDEO_MANAGE_URLS["channels"]
+    raise BadRequestException("该记录缺少可用的平台视频链接或视频ID")
+
+
+def _build_tiktok_video_url(account: Dict[str, Any], video_id: str, video_url: str) -> str:
+    return _build_account_video_url("tiktok", account, video_id, video_url)
+
+
+def _has_platform_auth_cookie(storage_state: Dict[str, Any], platform: str) -> bool:
+    platform = _normalize_account_video_platform(platform)
+    auth_cookie_names = _ACCOUNT_VIDEO_AUTH_COOKIES.get(platform, set())
+    now_ts = datetime.now(timezone.utc).timestamp()
+    for cookie in storage_state.get("cookies") or []:
+        if not isinstance(cookie, dict):
+            continue
+        if str(cookie.get("name") or "").strip().lower() not in auth_cookie_names:
+            continue
+        cookie_domain = str(cookie.get("domain") or "").strip().lower().lstrip(".")
+        if (
+            not cookie.get("value")
+            or not _host_matches_platform(platform, cookie_domain)
+        ):
+            continue
+        try:
+            expires = float(cookie.get("expires", -1) or -1)
+        except (TypeError, ValueError):
+            expires = -1
+        if expires <= 0 or expires > now_ts:
+            return True
+    return False
+
+
+def _has_tiktok_auth_cookie(storage_state: Dict[str, Any]) -> bool:
+    return _has_platform_auth_cookie(storage_state, "tiktok")
 
 
 def _safe_json_dict(value: Any) -> Dict[str, Any]:
@@ -247,6 +437,8 @@ async def open_creator_center(account_id: str):
                 account_id=account_id,
                 apply_fingerprint=True,
                 headless=False,
+                enable_fingerprint_init_script=False,
+                enable_stealth_init_script=False,
             )
             return Response(success=True, data=data)
         except Exception as e:
@@ -263,6 +455,99 @@ async def open_creator_center(account_id: str):
     except Exception as e:
         logger.error(f"打开创作中心失败: {e}")
         raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.post("/{account_id}/video/open", response_model=Response[dict])
+async def open_account_video(account_id: str, payload: OpenAccountVideoRequest):
+    """使用所属账号的登录态、绑定代理和稳定指纹打开平台视频。"""
+    try:
+        account = cookie_manager.get_account_by_id(account_id)
+        if not account:
+            raise NotFoundException(f"账号不存在: {account_id}")
+
+        platform = _normalize_account_video_platform(account.get("platform") or "")
+        requested_platform = _normalize_account_video_platform(payload.platform or platform)
+        if platform not in _ACCOUNT_VIDEO_DOMAINS:
+            raise BadRequestException(f"当前平台暂不支持账号浏览器打开: {platform or 'unknown'}")
+        if requested_platform != platform:
+            raise BadRequestException("视频平台与所属账号平台不一致")
+
+        cookie_file = account.get("cookie_file") or account.get("cookieFile")
+        if not cookie_file:
+            raise BadRequestException("该账号缺少 Cookie 文件，无法打开视频")
+        cookie_path = Path(resolve_cookie_file(cookie_file))
+        if not cookie_path.exists():
+            raise BadRequestException(f"Cookie 文件不存在: {cookie_path}")
+        try:
+            raw_state = json.loads(cookie_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise BadRequestException("该账号 Cookie 文件无法读取，请重新登录") from exc
+        storage_state = raw_state
+        if platform == "bilibili" and isinstance(raw_state, dict) and "cookie_info" in raw_state:
+            storage_state = _build_storage_state_from_biliup_cookie(raw_state)
+        if not isinstance(storage_state, dict) or not storage_state.get("cookies"):
+            raise BadRequestException("该账号保存的 Cookie 为空，请重新登录")
+        if not _has_platform_auth_cookie(storage_state, platform):
+            raise BadRequestException("该账号缺少有效的平台登录 Cookie，请重新登录")
+
+        from fastapi_app.models.ip_pool import IPProtocol
+        from fastapi_app.services.ip_pool_service import get_ip_pool_service
+        ip_service = get_ip_pool_service()
+        bound_ip = ip_service.get_ip_for_account(account_id)
+        proxy = None
+        disable_proxy = True
+        verify_outbound_ip = False
+        network_mode = "unbound_direct"
+        if bound_ip:
+            protocol = str(getattr(bound_ip.protocol, "value", bound_ip.protocol)).strip().lower()
+            if protocol == IPProtocol.DIRECT.value:
+                network_mode = "bound_direct"
+            else:
+                status_value = str(getattr(bound_ip.status, "value", bound_ip.status)).strip().lower()
+                if status_value not in {"available", "in_use"}:
+                    raise BadRequestException(f"该账号绑定的代理状态为 {status_value}，已停止打开")
+                proxy = ip_service.get_playwright_proxy_config(bound_ip)
+                if not isinstance(proxy, dict) or not str(proxy.get("server") or "").strip():
+                    raise BadRequestException("该账号绑定的代理配置不完整，已停止打开")
+                disable_proxy = False
+                verify_outbound_ip = True
+                network_mode = "bound_proxy"
+
+        target_url = _build_account_video_url(
+            platform,
+            account,
+            payload.video_id or "",
+            payload.video_url or "",
+        )
+        from playwright_worker.client import get_worker_client
+        client = get_worker_client()
+        data = await client.open_creator_center(
+            platform=platform,
+            storage_state=storage_state,
+            account_id=account_id,
+            apply_fingerprint=True,
+            headless=False,
+            url=target_url,
+            proxy=proxy,
+            disable_proxy=disable_proxy,
+            enable_fingerprint_init_script=False,
+            enable_stealth_init_script=False,
+            verify_outbound_ip=verify_outbound_ip,
+            validate_account_video=True,
+        )
+        return Response(success=True, data={**data, "target_url": target_url, "network_mode": network_mode})
+
+    except NotFoundException as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except BadRequestException as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        logger.error(f"使用账号登录态打开视频失败: {e}")
+        worker_status = int(getattr(e, "status_code", 500) or 500)
+        raise HTTPException(
+            status_code=worker_status if 400 <= worker_status < 600 else 500,
+            detail=str(e),
+        )
 
 
 @router.post("/{account_id}/sec-uid", response_model=Response[dict])
@@ -464,6 +749,23 @@ async def update_account(account_id: str, update_data: AccountUpdate):
         raise HTTPException(status_code=500, detail=str(e))
 
 
+@router.delete("/invalid", response_model=StatusResponse)
+async def delete_invalid_accounts():
+    """
+    删除所有异常账号
+
+    - 删除账号状态不为 'valid' 的账号
+    - 删除登录状态为掉线或检测失败的账号
+    - 同时删除对应的 Cookie 文件
+    """
+    try:
+        result = await account_service.delete_invalid_accounts()
+        return StatusResponse(**result)
+    except Exception as e:
+        logger.error(f"删除失效账号失败: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
 @router.delete("/{account_id}", response_model=StatusResponse)
 async def delete_account(account_id: str):
     """
@@ -502,22 +804,6 @@ async def delete_account(account_id: str):
 #     except Exception as e:
 #         logger.error(f"深度同步失败: {e}")
 #         raise HTTPException(status_code=500, detail=str(e))
-
-
-@router.delete("/invalid", response_model=StatusResponse)
-async def delete_invalid_accounts():
-    """
-    删除所有失效账号
-
-    - 删除状态不为'valid'的账号
-    - 同时删除对应的Cookie文件
-    """
-    try:
-        result = await account_service.delete_invalid_accounts()
-        return StatusResponse(**result)
-    except Exception as e:
-        logger.error(f"删除失效账号失败: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
 
 
 @router.get("/stats/summary", response_model=Response[AccountStatsResponse])

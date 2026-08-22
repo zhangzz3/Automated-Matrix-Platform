@@ -6,10 +6,11 @@ import re
 import secrets
 import sqlite3
 import sys
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
-from urllib.parse import urlencode
+from typing import Any, Dict, Iterator, List, Optional
+from urllib.parse import parse_qs, urlencode, urlparse
 
 from fastapi_app.core.config import settings
 from fastapi_app.core.logger import logger
@@ -25,6 +26,8 @@ DOUYIN_OPENAPI_ACCESS_TOKEN_URL = "https://open.douyin.com/oauth/access_token/"
 DOUYIN_OPENAPI_REFRESH_TOKEN_URL = "https://open.douyin.com/oauth/refresh_token/"
 DOUYIN_OPENAPI_DEFAULT_SCOPE = "item.comment"
 DOUYIN_OPENAPI_REFRESH_LEEWAY_SECONDS = 3600
+DOUYIN_CREATOR_HOME_URL = "https://creator.douyin.com/creator-micro/home"
+DOUYIN_CREATOR_COMMENT_URL = "https://creator.douyin.com/creator-micro/interactive/comment"
 
 
 class CommentReplyService:
@@ -35,6 +38,7 @@ class CommentReplyService:
         self._auto_config: Dict[str, Any] = {}
         self._auto_last_result: Optional[Dict[str, Any]] = None
         self._auto_last_error: Optional[str] = None
+        self._operation_locks: Dict[str, asyncio.Lock] = {}
         self.ensure_schema()
 
     def ensure_schema(self) -> None:
@@ -50,6 +54,9 @@ class CommentReplyService:
                     video_title TEXT,
                     comment_id TEXT NOT NULL,
                     parent_comment_id TEXT,
+                    reply_to_reply_id TEXT,
+                    comment_level INTEGER NOT NULL DEFAULT 1,
+                    is_author_comment INTEGER NOT NULL DEFAULT 0,
                     commenter_id TEXT,
                     commenter_name TEXT,
                     comment_text TEXT NOT NULL,
@@ -72,6 +79,7 @@ class CommentReplyService:
                 CREATE TABLE IF NOT EXISTS auto_reply_rules (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     platform TEXT NOT NULL DEFAULT 'douyin',
+                    account_id TEXT,
                     name TEXT NOT NULL,
                     keywords TEXT NOT NULL DEFAULT '[]',
                     match_mode TEXT NOT NULL DEFAULT 'any',
@@ -91,6 +99,7 @@ class CommentReplyService:
                 CREATE TABLE IF NOT EXISTS auto_delete_rules (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     platform TEXT NOT NULL DEFAULT 'douyin',
+                    account_id TEXT,
                     name TEXT NOT NULL,
                     keywords TEXT NOT NULL DEFAULT '[]',
                     match_mode TEXT NOT NULL DEFAULT 'any',
@@ -105,8 +114,17 @@ class CommentReplyService:
             self._ensure_column(conn, "comment_items", "matched_delete_rule_id", "INTEGER")
             self._ensure_column(conn, "comment_items", "deleted_at", "TEXT")
             self._ensure_column(conn, "comment_items", "delete_error", "TEXT")
+            self._ensure_column(conn, "comment_items", "account_uid", "TEXT")
+            self._ensure_column(conn, "comment_items", "account_sec_uid", "TEXT")
+            self._ensure_column(conn, "comment_items", "account_unique_id", "TEXT")
+            self._ensure_column(conn, "comment_items", "reply_to_reply_id", "TEXT")
+            self._ensure_column(conn, "comment_items", "comment_level", "INTEGER NOT NULL DEFAULT 1")
+            self._ensure_column(conn, "comment_items", "is_author_comment", "INTEGER NOT NULL DEFAULT 0")
+            self._backfill_comment_account_identity(conn)
             self._ensure_column(conn, "auto_reply_rules", "reply_strategy", "TEXT NOT NULL DEFAULT 'random'")
             self._ensure_column(conn, "auto_reply_rules", "next_reply_index", "INTEGER NOT NULL DEFAULT 0")
+            self._ensure_column(conn, "auto_reply_rules", "account_id", "TEXT")
+            self._ensure_column(conn, "auto_delete_rules", "account_id", "TEXT")
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_comment_items_account ON comment_items(platform, account_id)"
             )
@@ -118,6 +136,12 @@ class CommentReplyService:
             )
             conn.execute(
                 """
+                CREATE INDEX IF NOT EXISTS idx_comment_items_parent
+                ON comment_items(platform, account_id, video_id, parent_comment_id)
+                """
+            )
+            conn.execute(
+                """
                 CREATE INDEX IF NOT EXISTS idx_comment_items_identity
                 ON comment_items(platform, video_id, comment_id, status)
                 """
@@ -126,6 +150,18 @@ class CommentReplyService:
                 """
                 CREATE INDEX IF NOT EXISTS idx_auto_delete_rules_platform
                 ON auto_delete_rules(platform, enabled, priority)
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_auto_reply_rules_scope
+                ON auto_reply_rules(platform, account_id, enabled, priority)
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_auto_delete_rules_scope
+                ON auto_delete_rules(platform, account_id, enabled, priority)
                 """
             )
             conn.execute(
@@ -165,10 +201,78 @@ class CommentReplyService:
         if column not in columns:
             conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
 
-    def _connect(self) -> sqlite3.Connection:
+    def _backfill_comment_account_identity(self, conn: sqlite3.Connection) -> None:
+        tables = {
+            str(row["name"])
+            for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
+        }
+        if "cookie_accounts" in tables:
+            conn.execute(
+                """
+                UPDATE comment_items
+                SET account_unique_id = (
+                    SELECT NULLIF(cookie_accounts.user_id, '')
+                    FROM cookie_accounts
+                    WHERE cookie_accounts.account_id = comment_items.account_id
+                    LIMIT 1
+                )
+                WHERE COALESCE(account_unique_id, '') = ''
+                  AND EXISTS (
+                    SELECT 1 FROM cookie_accounts
+                    WHERE cookie_accounts.account_id = comment_items.account_id
+                      AND COALESCE(cookie_accounts.user_id, '') != ''
+                  )
+                """
+            )
+        if "douyin_outbound_comments" in tables:
+            conn.execute(
+                """
+                UPDATE comment_items
+                SET account_uid = COALESCE(
+                        NULLIF(account_uid, ''),
+                        (
+                            SELECT NULLIF(outbound.account_uid, '')
+                            FROM douyin_outbound_comments AS outbound
+                            WHERE outbound.account_id = comment_items.account_id
+                            ORDER BY outbound.id DESC
+                            LIMIT 1
+                        )
+                    ),
+                    account_sec_uid = COALESCE(
+                        NULLIF(account_sec_uid, ''),
+                        (
+                            SELECT NULLIF(outbound.account_sec_uid, '')
+                            FROM douyin_outbound_comments AS outbound
+                            WHERE outbound.account_id = comment_items.account_id
+                            ORDER BY outbound.id DESC
+                            LIMIT 1
+                        )
+                    ),
+                    account_unique_id = COALESCE(
+                        NULLIF(account_unique_id, ''),
+                        (
+                            SELECT NULLIF(outbound.account_unique_id, '')
+                            FROM douyin_outbound_comments AS outbound
+                            WHERE outbound.account_id = comment_items.account_id
+                            ORDER BY outbound.id DESC
+                            LIMIT 1
+                        )
+                    )
+                WHERE COALESCE(account_uid, '') = ''
+                   OR COALESCE(account_sec_uid, '') = ''
+                   OR COALESCE(account_unique_id, '') = ''
+                """
+            )
+
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
         conn = sqlite3.connect(self.db_path)
         conn.row_factory = sqlite3.Row
-        return conn
+        try:
+            with conn:
+                yield conn
+        finally:
+            conn.close()
 
     def list_rules(self, platform: str = "douyin") -> List[Dict[str, Any]]:
         platform = self._normalize_platform(platform)
@@ -195,8 +299,10 @@ class CommentReplyService:
         auto_reply: bool = False,
         priority: int = 100,
         reply_strategy: str = "random",
+        account_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         platform = self._normalize_platform(platform)
+        account_id = self._normalize_rule_account_id(account_id)
         match_mode = (match_mode or "any").strip().lower()
         if match_mode not in {"any", "all", "regex"}:
             raise ValueError("match_mode must be any, all, or regex")
@@ -215,13 +321,14 @@ class CommentReplyService:
             cursor = conn.execute(
                 """
                 INSERT INTO auto_reply_rules (
-                    platform, name, keywords, match_mode, reply_template,
+                    platform, account_id, name, keywords, match_mode, reply_template,
                     enabled, auto_reply, priority, reply_strategy, created_at, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     platform,
+                    account_id,
                     name.strip(),
                     json.dumps(keywords, ensure_ascii=False),
                     match_mode,
@@ -249,11 +356,12 @@ class CommentReplyService:
             "auto_reply",
             "priority",
             "reply_strategy",
+            "account_id",
         }
         fields: List[str] = []
         values: List[Any] = []
         for key, value in updates.items():
-            if key not in allowed or value is None:
+            if key not in allowed or (value is None and key != "account_id"):
                 continue
             if key == "keywords":
                 value = json.dumps(
@@ -270,6 +378,8 @@ class CommentReplyService:
                 value = str(value).strip().lower()
                 if value not in {"any", "all", "regex"}:
                     raise ValueError("match_mode must be any, all, or regex")
+            elif key == "account_id":
+                value = self._normalize_rule_account_id(value)
             fields.append(f"{key} = ?")
             values.append(value)
 
@@ -323,8 +433,10 @@ class CommentReplyService:
         enabled: bool = True,
         auto_delete: bool = False,
         priority: int = 100,
+        account_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         platform = self._normalize_platform(platform)
+        account_id = self._normalize_rule_account_id(account_id)
         match_mode = (match_mode or "any").strip().lower()
         if match_mode not in {"any", "all", "regex"}:
             raise ValueError("match_mode must be any, all, or regex")
@@ -338,13 +450,14 @@ class CommentReplyService:
             cursor = conn.execute(
                 """
                 INSERT INTO auto_delete_rules (
-                    platform, name, keywords, match_mode, enabled, auto_delete,
+                    platform, account_id, name, keywords, match_mode, enabled, auto_delete,
                     priority, created_at, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     platform,
+                    account_id,
                     name.strip(),
                     json.dumps(keywords, ensure_ascii=False),
                     match_mode,
@@ -361,11 +474,11 @@ class CommentReplyService:
         return self._format_delete_rule(dict(row))
 
     def update_delete_rule(self, rule_id: int, updates: Dict[str, Any]) -> Dict[str, Any]:
-        allowed = {"name", "keywords", "match_mode", "enabled", "auto_delete", "priority"}
+        allowed = {"name", "keywords", "match_mode", "enabled", "auto_delete", "priority", "account_id"}
         fields: List[str] = []
         values: List[Any] = []
         for key, value in updates.items():
-            if key not in allowed or value is None:
+            if key not in allowed or (value is None and key != "account_id"):
                 continue
             if key == "keywords":
                 value = json.dumps(
@@ -378,6 +491,8 @@ class CommentReplyService:
                 value = str(value).strip().lower()
                 if value not in {"any", "all", "regex"}:
                     raise ValueError("match_mode must be any, all, or regex")
+            elif key == "account_id":
+                value = self._normalize_rule_account_id(value)
             fields.append(f"{key} = ?")
             values.append(value)
 
@@ -534,21 +649,75 @@ class CommentReplyService:
         platform = self._normalize_platform(platform)
         conditions = ["platform = ?"]
         values: List[Any] = [platform]
+        # account_id can change when a cookie is rebound. Keep historical rows
+        # visible and actionable by also matching the immutable platform user id.
+        bound_accounts = self._list_platform_accounts(platform)
         if account_id:
-            conditions.append("account_id = ?")
-            values.append(account_id)
+            selected_accounts = [
+                item for item in bound_accounts
+                if str(item.get("account_id") or "").strip() == str(account_id).strip()
+            ]
+        else:
+            selected_accounts = bound_accounts
+
+        scoped_ids = {
+            str(item.get("account_id") or "").strip()
+            for item in selected_accounts
+            if str(item.get("account_id") or "").strip()
+        }
+        scoped_unique_ids = {
+            str(item.get("user_id") or "").strip()
+            for item in selected_accounts
+            if str(item.get("user_id") or "").strip()
+        }
+        scope_clauses = []
+        scope_values: List[Any] = []
+        if scoped_ids:
+            placeholders = ", ".join("?" for _ in scoped_ids)
+            scope_clauses.append(f"account_id IN ({placeholders})")
+            scope_values.extend(sorted(scoped_ids))
+        if scoped_unique_ids:
+            placeholders = ", ".join("?" for _ in scoped_unique_ids)
+            scope_clauses.append(f"account_unique_id IN ({placeholders})")
+            scope_values.extend(sorted(scoped_unique_ids))
+        if scope_clauses:
+            conditions.append(f"({' OR '.join(scope_clauses)})")
+            values.extend(scope_values)
+        else:
+            conditions.append("1 = 0")
         if video_id:
             conditions.append("video_id = ?")
             values.append(video_id)
         if status:
             conditions.append("status = ?")
             values.append(status)
-        values.append(max(1, min(int(limit), 500)))
+        bounded_limit = max(1, min(int(limit), 500))
+        count_values = list(values)
+        values.append(bounded_limit)
 
         with self._connect() as conn:
+            total = int(
+                conn.execute(
+                    f"SELECT COUNT(*) FROM comment_items WHERE {' AND '.join(conditions)}",
+                    count_values,
+                ).fetchone()[0]
+                or 0
+            )
             rows = conn.execute(
                 f"""
-                SELECT * FROM comment_items
+                SELECT comment_items.*,
+                       COALESCE(
+                           (
+                               SELECT COALESCE(NULLIF(video_analytics.thumbnail, ''), NULLIF(video_analytics.cover_url, ''), '')
+                               FROM video_analytics
+                               WHERE video_analytics.platform = comment_items.platform
+                                 AND video_analytics.video_id = comment_items.video_id
+                               ORDER BY COALESCE(video_analytics.last_updated, video_analytics.collected_at) DESC
+                               LIMIT 1
+                           ),
+                           ''
+                       ) AS video_cover_url
+                FROM comment_items
                 WHERE {' AND '.join(conditions)}
                 ORDER BY COALESCE(comment_time, collected_at) DESC, id DESC
                 LIMIT ?
@@ -556,7 +725,7 @@ class CommentReplyService:
                 values,
             ).fetchall()
         items = [self._format_comment(dict(row)) for row in rows]
-        return {"total": len(items), "items": items}
+        return {"total": total, "items": items}
 
     async def sync_douyin_comments(
         self,
@@ -589,6 +758,8 @@ class CommentReplyService:
                             "account_name": account.get("name") or account.get("original_name") or current_id,
                             "video_count": result.get("video_count", 0),
                             "synced_count": result.get("synced_count", 0),
+                            "level1_count": result.get("level1_count", 0),
+                            "level2_count": result.get("level2_count", 0),
                             "auto_reply_count": result.get("auto_reply_count", 0),
                             "auto_delete_count": result.get("auto_delete_count", 0),
                         }
@@ -606,6 +777,8 @@ class CommentReplyService:
                 "account_count": len(accounts),
                 "video_count": sum(item.get("video_count", 0) for item in account_results),
                 "synced_count": len(synced_items),
+                "level1_count": sum(item.get("level1_count", 0) for item in account_results),
+                "level2_count": sum(item.get("level2_count", 0) for item in account_results),
                 "auto_reply_count": sum(item.get("auto_reply_count", 0) for item in account_results),
                 "auto_delete_count": sum(item.get("auto_delete_count", 0) for item in account_results),
                 "last_sync_at": now_beijing_iso(),
@@ -641,6 +814,8 @@ class CommentReplyService:
                 "platform": "douyin",
                 "video_count": 0,
                 "synced_count": 0,
+                "level1_count": 0,
+                "level2_count": 0,
                 "auto_reply_count": 0,
                 "auto_delete_count": 0,
                 "last_sync_at": now_beijing_iso(),
@@ -650,6 +825,8 @@ class CommentReplyService:
 
         crawler = await self._build_douyin_crawler(cookie_header)
         synced: List[Dict[str, Any]] = []
+        level1_count = 0
+        level2_count = 0
         auto_reply_count = 0
         auto_delete_count = 0
         per_video_limit = max(1, min(int(limit), 100))
@@ -665,52 +842,115 @@ class CommentReplyService:
                 normalized = self._normalize_douyin_comment(account, video, comment)
                 if not normalized:
                     continue
-                delete_rule = self._match_delete_rule("douyin", normalized["comment_text"])
-                rule = None if delete_rule else self._match_rule("douyin", normalized["comment_text"])
-                if delete_rule:
-                    normalized["matched_delete_rule_id"] = delete_rule["id"]
-                    normalized["status"] = "delete_pending"
-                elif rule:
-                    normalized["matched_rule_id"] = rule["id"]
-                    normalized["suggested_reply"] = self._render_reply(rule, normalized)
-                    normalized["status"] = "suggested"
-
-                saved = self._upsert_comment(normalized)
-                if delete_rule and delete_rule.get("auto_delete") and saved.get("status") != "deleted":
-                    try:
-                        delete_result = await self.delete_comment(saved["id"])
-                        if delete_result.get("deleted"):
-                            auto_delete_count += 1
-                            saved = delete_result.get("comment") or self.get_comment(saved["id"])
-                    except Exception as exc:  # noqa: BLE001
-                        logger.warning(f"[CommentReply] auto delete failed: {exc}")
-                        saved = self.get_comment(saved["id"])
-                    synced.append(saved)
-                    continue
-
-                if auto_reply and rule and rule.get("auto_reply") and saved.get("status") != "replied":
-                    try:
-                        reply_result = await self.reply_to_comment(
-                            saved["id"],
-                            reply_text=saved.get("suggested_reply") or "",
-                            send=True,
-                        )
-                        if reply_result.get("sent"):
-                            auto_reply_count += 1
-                    except Exception as exc:  # noqa: BLE001
-                        logger.warning(f"[CommentReply] auto reply failed: {exc}")
+                saved, replied, deleted = await self._save_synced_douyin_comment(
+                    normalized,
+                    auto_reply=auto_reply,
+                )
                 synced.append(saved)
+                level1_count += 1
+                auto_reply_count += replied
+                auto_delete_count += deleted
+
+                try:
+                    replies = await self._fetch_douyin_comment_replies(
+                        crawler,
+                        video_id=str(video["video_id"]),
+                        parent_comment=comment,
+                        count=min(per_video_limit, 20),
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "[CommentReply] secondary comment sync failed "
+                        f"account={account_id} video={video['video_id']} "
+                        f"parent={normalized['comment_id']}: {exc}"
+                    )
+                    replies = self._extract_embedded_douyin_replies(comment)
+
+                for reply in replies:
+                    normalized_reply = self._normalize_douyin_comment(
+                        account,
+                        video,
+                        reply,
+                        parent_comment_id=normalized["comment_id"],
+                        comment_level=2,
+                    )
+                    if not normalized_reply:
+                        continue
+                    saved_reply, replied, deleted = await self._save_synced_douyin_comment(
+                        normalized_reply,
+                        auto_reply=auto_reply,
+                    )
+                    synced.append(saved_reply)
+                    level2_count += 1
+                    auto_reply_count += replied
+                    auto_delete_count += deleted
 
         return {
             "account_id": account_id,
-                "platform": "douyin",
-                "video_count": len(videos),
-                "synced_count": len(synced),
-                "auto_reply_count": auto_reply_count,
-                "auto_delete_count": auto_delete_count,
-                "last_sync_at": now_beijing_iso(),
-                "items": synced,
-            }
+            "platform": "douyin",
+            "video_count": len(videos),
+            "synced_count": len(synced),
+            "level1_count": level1_count,
+            "level2_count": level2_count,
+            "auto_reply_count": auto_reply_count,
+            "auto_delete_count": auto_delete_count,
+            "last_sync_at": now_beijing_iso(),
+            "items": synced,
+        }
+
+    async def _save_synced_douyin_comment(
+        self,
+        normalized: Dict[str, Any],
+        *,
+        auto_reply: bool,
+    ) -> tuple[Dict[str, Any], int, int]:
+        delete_rule: Optional[Dict[str, Any]] = None
+        rule: Optional[Dict[str, Any]] = None
+        if not normalized.get("is_author_comment"):
+            delete_rule = self._match_delete_rule(
+                "douyin",
+                normalized["comment_text"],
+                account_id=normalized["account_id"],
+            )
+            rule = None if delete_rule else self._match_rule(
+                "douyin",
+                normalized["comment_text"],
+                account_id=normalized["account_id"],
+            )
+            if delete_rule:
+                normalized["matched_delete_rule_id"] = delete_rule["id"]
+                normalized["status"] = "delete_pending"
+            elif rule:
+                normalized["matched_rule_id"] = rule["id"]
+                normalized["suggested_reply"] = self._render_reply(rule, normalized)
+                normalized["status"] = "suggested"
+
+        saved = self._upsert_comment(normalized)
+        if delete_rule and delete_rule.get("auto_delete") and saved.get("status") != "deleted":
+            try:
+                delete_result = await self.delete_comment(saved["id"])
+                if delete_result.get("deleted"):
+                    saved = delete_result.get("comment") or self.get_comment(saved["id"])
+                    return saved, 0, 1
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"[CommentReply] auto delete failed: {exc}")
+                saved = self.get_comment(saved["id"])
+            return saved, 0, 0
+
+        if auto_reply and rule and rule.get("auto_reply") and saved.get("status") != "replied":
+            try:
+                reply_result = await self.reply_to_comment(
+                    saved["id"],
+                    reply_text=saved.get("suggested_reply") or "",
+                    send=True,
+                )
+                if reply_result.get("sent"):
+                    saved = reply_result.get("comment") or self.get_comment(saved["id"])
+                    return saved, 1, 0
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"[CommentReply] auto reply failed: {exc}")
+                saved = self.get_comment(saved["id"])
+        return saved, 0, 0
 
     async def start_auto_reply_worker(
         self,
@@ -789,6 +1029,20 @@ class CommentReplyService:
         reply_text = (reply_text or "").strip()
         if not reply_text:
             raise ValueError("reply_text cannot be empty")
+        async with self._operation_lock(f"reply:{int(comment_db_id)}"):
+            return await self._reply_to_comment_locked(
+                comment_db_id,
+                reply_text=reply_text,
+                send=send,
+            )
+
+    async def _reply_to_comment_locked(
+        self,
+        comment_db_id: int,
+        *,
+        reply_text: str,
+        send: bool,
+    ) -> Dict[str, Any]:
         comment = self.get_comment(comment_db_id)
         if comment["platform"] != "douyin":
             raise ValueError("only douyin comments are supported in this version")
@@ -817,7 +1071,11 @@ class CommentReplyService:
             }
 
         try:
-            response = await self._send_douyin_reply(comment, reply_text)
+            account = self._find_account_for_comment(comment, "douyin")
+            effective_comment = dict(comment)
+            effective_comment["account_id"] = str(account.get("account_id") or "").strip()
+            effective_comment["account_unique_id"] = str(account.get("user_id") or "").strip() or None
+            response = await self._send_douyin_reply(effective_comment, reply_text)
             sent = self._is_douyin_reply_success(response)
             if sent:
                 self._mark_replied(comment_db_id, reply_text, response)
@@ -834,6 +1092,10 @@ class CommentReplyService:
             raise
 
     async def delete_comment(self, comment_db_id: int) -> Dict[str, Any]:
+        async with self._operation_lock(f"delete:{int(comment_db_id)}"):
+            return await self._delete_comment_locked(comment_db_id)
+
+    async def _delete_comment_locked(self, comment_db_id: int) -> Dict[str, Any]:
         comment = self.get_comment(comment_db_id)
         if comment["platform"] != "douyin":
             raise ValueError("only douyin comments are supported in this version")
@@ -849,7 +1111,11 @@ class CommentReplyService:
             }
 
         try:
-            response = await self._delete_douyin_comment(comment)
+            account = self._find_account_for_comment(comment, "douyin")
+            effective_comment = dict(comment)
+            effective_comment["account_id"] = str(account.get("account_id") or "").strip()
+            effective_comment["account_unique_id"] = str(account.get("user_id") or "").strip() or None
+            response = await self._delete_douyin_comment(effective_comment)
             deleted = self._is_douyin_delete_success(response)
             if deleted:
                 self._mark_deleted(comment_db_id, response)
@@ -878,6 +1144,13 @@ class CommentReplyService:
             raise ValueError(f"unsupported platform: {platform}")
         return normalized
 
+    @staticmethod
+    def _normalize_rule_account_id(account_id: Any) -> Optional[str]:
+        normalized = str(account_id or "").strip()
+        if not normalized or normalized.lower() in {"all", "global", "*"}:
+            return None
+        return normalized
+
     def _format_rule(self, row: Dict[str, Any]) -> Dict[str, Any]:
         keywords = row.get("keywords") or "[]"
         try:
@@ -887,6 +1160,8 @@ class CommentReplyService:
         row["keywords"] = parsed_keywords if isinstance(parsed_keywords, list) else []
         row["enabled"] = bool(row.get("enabled"))
         row["auto_reply"] = bool(row.get("auto_reply"))
+        row["account_id"] = self._normalize_rule_account_id(row.get("account_id"))
+        row["scope"] = "account" if row["account_id"] else "global"
         row["reply_strategy"] = row.get("reply_strategy") or "random"
         row["next_reply_index"] = self._safe_int(row.get("next_reply_index"))
         return row
@@ -900,6 +1175,8 @@ class CommentReplyService:
         row["keywords"] = parsed_keywords if isinstance(parsed_keywords, list) else []
         row["enabled"] = bool(row.get("enabled"))
         row["auto_delete"] = bool(row.get("auto_delete"))
+        row["account_id"] = self._normalize_rule_account_id(row.get("account_id"))
+        row["scope"] = "account" if row["account_id"] else "global"
         return row
 
     def _format_comment(self, row: Dict[str, Any], *, include_raw: bool = False) -> Dict[str, Any]:
@@ -911,6 +1188,8 @@ class CommentReplyService:
                 row["raw_data"] = raw_data
         else:
             row.pop("raw_data", None)
+        row["comment_level"] = max(1, self._safe_int(row.get("comment_level")))
+        row["is_author_comment"] = bool(row.get("is_author_comment"))
         return row
 
     def _find_account(self, account_id: str, platform: str) -> Dict[str, Any]:
@@ -921,6 +1200,29 @@ class CommentReplyService:
         if account_platform != platform:
             raise ValueError(f"account platform is {account_platform}, expected {platform}")
         return account
+
+    def _find_account_for_comment(self, comment: Dict[str, Any], platform: str) -> Dict[str, Any]:
+        account_id = str(comment.get("account_id") or "").strip()
+        if account_id:
+            account = cookie_manager.get_account_by_id(account_id)
+            if account and str(account.get("platform") or "").strip().lower() == platform:
+                return account
+
+        for key in ("account_unique_id", "account_uid", "account_sec_uid"):
+            value = str(comment.get(key) or "").strip()
+            if not value:
+                continue
+            account = cookie_manager.get_account_by_user_id(value, platform=platform)
+            if account:
+                return account
+        raise ValueError("评论所属账号不存在或已重新绑定且缺少平台身份标识")
+
+    def _operation_lock(self, key: str) -> asyncio.Lock:
+        lock = self._operation_locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._operation_locks[key] = lock
+        return lock
 
     def _list_platform_accounts(self, platform: str) -> List[Dict[str, Any]]:
         platform = self._normalize_platform(platform)
@@ -1033,11 +1335,86 @@ class CommentReplyService:
                 return [item for item in candidate if isinstance(item, dict)]
         return []
 
+    def _extract_embedded_douyin_replies(self, comment: Dict[str, Any]) -> List[Dict[str, Any]]:
+        replies = comment.get("reply_comment")
+        if not isinstance(replies, list):
+            return []
+        return [item for item in replies if isinstance(item, dict)]
+
+    async def _fetch_douyin_comment_replies(
+        self,
+        crawler: Any,
+        *,
+        video_id: str,
+        parent_comment: Dict[str, Any],
+        count: int = 20,
+        max_pages: int = 50,
+    ) -> List[Dict[str, Any]]:
+        parent_comment_id = str(
+            parent_comment.get("cid")
+            or parent_comment.get("comment_id")
+            or parent_comment.get("id")
+            or ""
+        ).strip()
+        if not parent_comment_id:
+            return []
+
+        embedded = self._extract_embedded_douyin_replies(parent_comment)
+        replies: List[Dict[str, Any]] = []
+        seen_ids: set[str] = set()
+
+        def append_unique(items: List[Dict[str, Any]]) -> None:
+            for item in items:
+                comment_id = str(
+                    item.get("cid") or item.get("comment_id") or item.get("id") or ""
+                ).strip()
+                if not comment_id or comment_id in seen_ids:
+                    continue
+                seen_ids.add(comment_id)
+                replies.append(item)
+
+        append_unique(embedded)
+        reply_total = self._safe_int(
+            parent_comment.get("reply_comment_total")
+            or parent_comment.get("comment_reply_total")
+        )
+        if reply_total <= len(replies):
+            return replies
+
+        cursor = 0
+        page_size = max(1, min(int(count or 20), 20))
+        for _ in range(max(1, int(max_pages))):
+            payload = await crawler.fetch_video_comments_reply(
+                item_id=str(video_id),
+                comment_id=parent_comment_id,
+                cursor=cursor,
+                count=page_size,
+            )
+            if not isinstance(payload, dict):
+                raise RuntimeError("secondary comment endpoint returned invalid payload")
+            status_code = payload.get("status_code")
+            if status_code is not None and str(status_code) != "0":
+                raise RuntimeError(
+                    f"secondary comment endpoint failed with status_code={status_code}"
+                )
+            append_unique(self._extract_douyin_comments(payload))
+            if reply_total > 0 and len(replies) >= reply_total:
+                break
+            has_more = payload.get("has_more") in (1, "1", True)
+            next_cursor = self._safe_int(payload.get("cursor"))
+            if not has_more or next_cursor <= cursor:
+                break
+            cursor = next_cursor
+        return replies
+
     def _normalize_douyin_comment(
         self,
         account: Dict[str, Any],
         video: Dict[str, Any],
         comment: Dict[str, Any],
+        *,
+        parent_comment_id: Optional[str] = None,
+        comment_level: Optional[int] = None,
     ) -> Optional[Dict[str, Any]]:
         comment_id = comment.get("cid") or comment.get("comment_id") or comment.get("id")
         text = comment.get("text") or comment.get("content") or ""
@@ -1045,14 +1422,33 @@ class CommentReplyService:
             return None
 
         user = comment.get("user") if isinstance(comment.get("user"), dict) else {}
+        raw_parent_comment_id = str(
+            parent_comment_id
+            or comment.get("reply_id")
+            or comment.get("parent_id")
+            or ""
+        ).strip()
+        normalized_parent_comment_id = "" if raw_parent_comment_id == "0" else raw_parent_comment_id
+        raw_reply_to_reply_id = str(comment.get("reply_to_reply_id") or "").strip()
+        normalized_reply_to_reply_id = "" if raw_reply_to_reply_id == "0" else raw_reply_to_reply_id
+        normalized_level = self._safe_int(comment_level or comment.get("level"))
+        if normalized_level <= 0:
+            normalized_level = 2 if normalized_parent_comment_id else 1
+        is_author_comment = self._is_douyin_author_comment(account, comment, user)
         return {
             "platform": "douyin",
             "account_id": account.get("account_id") or "",
+            "account_uid": str(account.get("uid") or account.get("douyin_uid") or "").strip() or None,
+            "account_sec_uid": str(account.get("sec_uid") or account.get("douyin_sec_uid") or "").strip() or None,
+            "account_unique_id": str(account.get("user_id") or "").strip() or None,
             "account_name": account.get("name") or account.get("original_name") or "",
             "video_id": str(video.get("video_id") or ""),
             "video_title": video.get("title") or "",
             "comment_id": str(comment_id),
-            "parent_comment_id": str(comment.get("reply_id") or comment.get("parent_id") or ""),
+            "parent_comment_id": normalized_parent_comment_id,
+            "reply_to_reply_id": normalized_reply_to_reply_id,
+            "comment_level": normalized_level,
+            "is_author_comment": is_author_comment,
             "commenter_id": str(user.get("uid") or user.get("sec_uid") or ""),
             "commenter_name": user.get("nickname") or user.get("unique_id") or "",
             "comment_text": str(text).strip(),
@@ -1064,6 +1460,34 @@ class CommentReplyService:
             "suggested_reply": None,
             "raw_data": json.dumps(comment, ensure_ascii=False),
         }
+
+    def _is_douyin_author_comment(
+        self,
+        account: Dict[str, Any],
+        comment: Dict[str, Any],
+        user: Dict[str, Any],
+    ) -> bool:
+        if self._safe_int(comment.get("label_type")) == 1:
+            return True
+        if str(comment.get("label_text") or "").strip() == "作者":
+            return True
+        account_identity = {
+            str(value).strip()
+            for value in (
+                account.get("uid"),
+                account.get("douyin_uid"),
+                account.get("sec_uid"),
+                account.get("douyin_sec_uid"),
+                account.get("user_id"),
+            )
+            if str(value or "").strip()
+        }
+        user_identity = {
+            str(value).strip()
+            for value in (user.get("uid"), user.get("sec_uid"), user.get("unique_id"))
+            if str(value or "").strip()
+        }
+        return bool(account_identity.intersection(user_identity))
 
     def _format_comment_time(self, value: Any) -> str:
         if value is None or value == "":
@@ -1085,6 +1509,7 @@ class CommentReplyService:
                 SELECT *
                 FROM comment_items
                 WHERE platform = ?
+                  AND account_id = ?
                   AND video_id = ?
                   AND comment_id = ?
                   AND (
@@ -1097,21 +1522,28 @@ class CommentReplyService:
                   id DESC
                 LIMIT 1
                 """,
-                (comment["platform"], comment["video_id"], comment["comment_id"]),
+                (comment["platform"], comment["account_id"], comment["video_id"], comment["comment_id"]),
             ).fetchone()
             conn.execute(
                 """
                 INSERT INTO comment_items (
-                    platform, account_id, account_name, video_id, video_title,
-                    comment_id, parent_comment_id, commenter_id, commenter_name,
+                    platform, account_id, account_uid, account_sec_uid, account_unique_id, account_name, video_id, video_title,
+                    comment_id, parent_comment_id, reply_to_reply_id, comment_level, is_author_comment,
+                    commenter_id, commenter_name,
                     comment_text, like_count, comment_time, collected_at, status,
                     matched_rule_id, matched_delete_rule_id, suggested_reply, raw_data
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(platform, account_id, video_id, comment_id) DO UPDATE SET
+                    account_uid = COALESCE(excluded.account_uid, comment_items.account_uid),
+                    account_sec_uid = COALESCE(excluded.account_sec_uid, comment_items.account_sec_uid),
+                    account_unique_id = COALESCE(excluded.account_unique_id, comment_items.account_unique_id),
                     account_name = excluded.account_name,
                     video_title = excluded.video_title,
                     parent_comment_id = excluded.parent_comment_id,
+                    reply_to_reply_id = excluded.reply_to_reply_id,
+                    comment_level = excluded.comment_level,
+                    is_author_comment = excluded.is_author_comment,
                     commenter_id = excluded.commenter_id,
                     commenter_name = excluded.commenter_name,
                     comment_text = excluded.comment_text,
@@ -1132,11 +1564,17 @@ class CommentReplyService:
                 (
                     comment["platform"],
                     comment["account_id"],
+                    comment.get("account_uid"),
+                    comment.get("account_sec_uid"),
+                    comment.get("account_unique_id"),
                     comment["account_name"],
                     comment["video_id"],
                     comment["video_title"],
                     comment["comment_id"],
                     comment["parent_comment_id"],
+                    comment.get("reply_to_reply_id"),
+                    self._safe_int(comment.get("comment_level")) or 1,
+                    1 if comment.get("is_author_comment") else 0,
                     comment["commenter_id"],
                     comment["commenter_name"],
                     comment["comment_text"],
@@ -1195,6 +1633,7 @@ class CommentReplyService:
                 SELECT *
                 FROM comment_items
                 WHERE platform = ?
+                  AND account_id = ?
                   AND video_id = ?
                   AND comment_id = ?
                   AND (
@@ -1204,13 +1643,26 @@ class CommentReplyService:
                 ORDER BY COALESCE(replied_at, collected_at) DESC, id DESC
                 LIMIT 1
                 """,
-                (comment.get("platform"), comment.get("video_id"), comment.get("comment_id")),
+                (comment.get("platform"), comment.get("account_id"), comment.get("video_id"), comment.get("comment_id")),
             ).fetchone()
         return self._format_comment(dict(row)) if row else None
 
-    def _match_rule(self, platform: str, text: str) -> Optional[Dict[str, Any]]:
+    def _match_rule(
+        self,
+        platform: str,
+        text: str,
+        *,
+        account_id: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
         text = text or ""
-        for rule in self.list_rules(platform):
+        normalized_account_id = self._normalize_rule_account_id(account_id)
+        rules = [
+            rule
+            for rule in self.list_rules(platform)
+            if self._rule_applies_to_account(rule, normalized_account_id)
+        ]
+        rules.sort(key=self._rule_match_order)
+        for rule in rules:
             if not rule.get("enabled"):
                 continue
             keywords = rule.get("keywords") or []
@@ -1225,9 +1677,22 @@ class CommentReplyService:
                 return rule
         return None
 
-    def _match_delete_rule(self, platform: str, text: str) -> Optional[Dict[str, Any]]:
+    def _match_delete_rule(
+        self,
+        platform: str,
+        text: str,
+        *,
+        account_id: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
         text = text or ""
-        for rule in self.list_delete_rules(platform):
+        normalized_account_id = self._normalize_rule_account_id(account_id)
+        rules = [
+            rule
+            for rule in self.list_delete_rules(platform)
+            if self._rule_applies_to_account(rule, normalized_account_id)
+        ]
+        rules.sort(key=self._rule_match_order)
+        for rule in rules:
             if not rule.get("enabled"):
                 continue
             keywords = rule.get("keywords") or []
@@ -1241,6 +1706,21 @@ class CommentReplyService:
             if matched:
                 return rule
         return None
+
+    def _rule_applies_to_account(
+        self,
+        rule: Dict[str, Any],
+        account_id: Optional[str],
+    ) -> bool:
+        rule_account_id = self._normalize_rule_account_id(rule.get("account_id"))
+        return rule_account_id is None or rule_account_id == account_id
+
+    def _rule_match_order(self, rule: Dict[str, Any]) -> tuple[int, int, int]:
+        return (
+            self._safe_int(rule.get("priority")),
+            0 if self._normalize_rule_account_id(rule.get("account_id")) else 1,
+            self._safe_int(rule.get("id")),
+        )
 
     def _render_reply(self, rule: Dict[str, Any], comment: Dict[str, Any]) -> str:
         template = self._pick_reply_template(rule)
@@ -1294,6 +1774,15 @@ class CommentReplyService:
         if self._is_douyin_reply_success(creator_response):
             return creator_response
 
+        if creator_response.get("error_code") == "creator_navigation_failed":
+            return {
+                **creator_response,
+                "error": (
+                    "抖音创作者后台无法打开，已停止发送。请检查该账号绑定代理的 DNS/出口连通性，"
+                    "以及账号 Cookie 是否仍有效；本次未继续调用旧网页接口。"
+                ),
+            }
+
         await self._ensure_douyin_oauth_token(comment["account_id"])
         openapi_config = self._douyin_openapi_config(account)
         if openapi_config["available"]:
@@ -1342,21 +1831,18 @@ class CommentReplyService:
         if not storage_state:
             raise ValueError("account storage_state is missing")
 
-        launch_kwargs = self._douyin_creator_launch_kwargs()
-        async with async_playwright() as playwright:
-            browser = await playwright.chromium.launch(**launch_kwargs)
-            context = await browser.new_context(
+        playwright = await async_playwright().start()
+        browser = None
+        context = None
+        try:
+            browser, context = await self._create_douyin_account_context(
+                playwright,
+                account=account,
                 storage_state=storage_state,
-                ignore_https_errors=True,
-                locale="zh-CN",
             )
             page = await context.new_page()
             try:
-                await page.goto(
-                    "https://creator.douyin.com/creator-micro/interactive/comment",
-                    wait_until="commit",
-                    timeout=30000,
-                )
+                await self._open_douyin_creator_comment_page(page)
                 await page.wait_for_timeout(12000)
                 return await self._send_douyin_creator_browser_api_delete(page, comment)
             finally:
@@ -1365,14 +1851,21 @@ class CommentReplyService:
                         await context.storage_state(path=str(Path(settings.COOKIE_FILES_DIR) / account["cookie_file"]))
                 except Exception:
                     pass
+        finally:
+            if context is not None:
                 try:
                     await context.close()
                 except Exception:
                     pass
+            if browser is not None:
                 try:
                     await browser.close()
                 except Exception:
                     pass
+            try:
+                await playwright.stop()
+            except Exception:
+                pass
 
     async def _send_douyin_creator_browser_api_delete(
         self,
@@ -1510,11 +2003,14 @@ class CommentReplyService:
             return await self._send_douyin_creator_ui_reply_inner(comment, reply_text, account)
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"[CommentReply] Douyin creator UI reply failed: {exc}")
-            return {
+            result = {
                 "provider": "douyin_creator_ui",
                 "http_status": 0,
                 "error": str(exc),
             }
+            if str(exc).startswith("creator_navigation_failed:"):
+                result["error_code"] = "creator_navigation_failed"
+            return result
 
     async def _send_douyin_creator_ui_reply_inner(
         self,
@@ -1528,20 +2024,24 @@ class CommentReplyService:
         if not storage_state:
             raise ValueError("account storage_state is missing")
 
-        launch_kwargs = self._douyin_creator_launch_kwargs()
         response_events: List[Dict[str, Any]] = []
-        page_text_after = ""
         send_clicked = False
-        async with async_playwright() as playwright:
-            browser = await playwright.chromium.launch(**launch_kwargs)
-            context = await browser.new_context(
+        playwright = await async_playwright().start()
+        browser = None
+        context = None
+        try:
+            browser, context = await self._create_douyin_account_context(
+                playwright,
+                account=account,
                 storage_state=storage_state,
-                ignore_https_errors=True,
-                locale="zh-CN",
             )
             page = await context.new_page()
 
             async def on_response(resp: Any) -> None:
+                request = getattr(resp, "request", None)
+                method = str(getattr(request, "method", "") or "").upper()
+                if method != "POST":
+                    return
                 if "comment/multi_publish" not in resp.url and "comment/reply" not in resp.url:
                     return
                 try:
@@ -1555,17 +2055,15 @@ class CommentReplyService:
                     {
                         "url": resp.url,
                         "status": resp.status,
+                        "method": method,
+                        "post_data": str(getattr(request, "post_data", "") or ""),
                         "data": data,
                     }
                 )
 
             page.on("response", on_response)
             try:
-                await page.goto(
-                    "https://creator.douyin.com/creator-micro/interactive/comment",
-                    wait_until="commit",
-                    timeout=30000,
-                )
+                await self._open_douyin_creator_comment_page(page)
                 await page.wait_for_timeout(12000)
                 browser_api_response = await self._send_douyin_creator_browser_api_reply(page, comment, reply_text)
                 if self._is_douyin_reply_success(browser_api_response):
@@ -1601,30 +2099,31 @@ class CommentReplyService:
                     await page.wait_for_timeout(8000)
                 except Exception as exc:
                     if self._is_target_closed_error(exc):
-                        logger.warning("[CommentReply] creator page closed after reply send click; treat as submitted")
-                        return {
-                            "provider": "douyin_creator_ui",
-                            "http_status": 200,
-                            "status_code": 0,
-                            "reply_method": "creator_ui",
-                            "submitted_after_browser_closed": True,
-                            "message": "已点击发送，浏览器随后关闭，按已提交处理",
-                        }
+                        raise RuntimeError("已点击发送，但浏览器随后关闭，未能确认平台回复结果") from exc
                     raise
-                try:
-                    page_text_after = await page.locator("body").inner_text(timeout=5000)
-                except Exception:
-                    page_text_after = ""
             finally:
                 try:
                     if account.get("cookie_file"):
                         await context.storage_state(path=str(Path(settings.COOKIE_FILES_DIR) / account["cookie_file"]))
                 except Exception:
                     pass
-                await context.close()
-                await browser.close()
+        finally:
+            if context is not None:
+                try:
+                    await context.close()
+                except Exception:
+                    pass
+            if browser is not None:
+                try:
+                    await browser.close()
+                except Exception:
+                    pass
+            try:
+                await playwright.stop()
+            except Exception:
+                pass
 
-        publish_event = self._pick_douyin_creator_publish_event(response_events)
+        publish_event = self._pick_douyin_creator_publish_event(response_events, comment, reply_text)
         if publish_event:
             data = publish_event.get("data")
             payload = data if isinstance(data, dict) else {"raw": data}
@@ -1632,20 +2131,58 @@ class CommentReplyService:
             payload.setdefault("http_status", publish_event.get("status"))
             payload.setdefault("reply_method", "creator_ui")
             return payload
-        if reply_text and reply_text in page_text_after:
-            return {
-                "provider": "douyin_creator_ui",
-                "http_status": 200,
-                "status_code": 0,
-                "reply_method": "creator_ui",
-                "message": "creator UI showed reply text after send",
-            }
         return {
             "provider": "douyin_creator_ui",
             "http_status": 0,
-            "error": "未捕获到创作者后台回复成功响应，页面也未显示回复内容",
+            "error": "未捕获到与当前作品、评论和回复文字匹配的成功响应",
             "send_clicked": send_clicked,
         }
+
+    async def _open_douyin_creator_comment_page(self, page: Any) -> Dict[str, Any]:
+        """Open a usable creator session without relying only on the deep link."""
+        errors: List[str] = []
+        home_loaded = False
+
+        for url in (DOUYIN_CREATOR_HOME_URL, DOUYIN_CREATOR_COMMENT_URL):
+            try:
+                response = await page.goto(
+                    url,
+                    wait_until="domcontentloaded",
+                    timeout=30000,
+                )
+                status = int(response.status) if response is not None else 0
+                if status >= 400:
+                    raise RuntimeError(f"HTTP {status} at {url}")
+                if url == DOUYIN_CREATOR_HOME_URL:
+                    home_loaded = True
+                    await page.wait_for_timeout(1500)
+                    continue
+                return {"url": page.url, "home_loaded": home_loaded, "comment_loaded": True}
+            except Exception as exc:  # noqa: BLE001
+                errors.append(self._format_user_facing_browser_error(str(exc)))
+
+        if home_loaded:
+            # The failed deep-link may leave the page on a provider error
+            # document. Re-open the known-good home before using page-owned APIs.
+            try:
+                await page.goto(
+                    DOUYIN_CREATOR_HOME_URL,
+                    wait_until="domcontentloaded",
+                    timeout=30000,
+                )
+            except Exception as exc:  # noqa: BLE001
+                errors.append(self._format_user_facing_browser_error(str(exc)))
+                raise RuntimeError(
+                    f"creator_navigation_failed: {errors[-1] or 'creator home reload failed'}"
+                ) from exc
+            logger.warning(
+                "[CommentReply] creator comment route unavailable; using loaded creator home for page API: %s",
+                errors[-1] if errors else "unknown error",
+            )
+            return {"url": page.url, "home_loaded": True, "comment_loaded": False}
+
+        detail = next((item for item in errors if item), "unknown creator page error")
+        raise RuntimeError(f"creator_navigation_failed: {detail}")
 
     async def _send_douyin_creator_browser_api_reply(
         self,
@@ -1784,14 +2321,68 @@ class CommentReplyService:
             raise ValueError(f"creator comment not found: commenter={commenter}, text={text}")
         return locator.first
 
-    def _pick_douyin_creator_publish_event(self, events: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    def _pick_douyin_creator_publish_event(
+        self,
+        events: List[Dict[str, Any]],
+        comment: Dict[str, Any],
+        reply_text: str,
+    ) -> Optional[Dict[str, Any]]:
         for event in reversed(events):
-            if "multi_publish" in str(event.get("url") or ""):
-                return event
-        for event in reversed(events):
-            if "comment/reply" in str(event.get("url") or ""):
+            if self._douyin_reply_event_matches(event, comment, reply_text):
                 return event
         return None
+
+    def _douyin_reply_event_matches(
+        self,
+        event: Dict[str, Any],
+        comment: Dict[str, Any],
+        reply_text: str,
+    ) -> bool:
+        if str(event.get("method") or "").upper() != "POST":
+            return False
+
+        url = str(event.get("url") or "")
+        if "comment/multi_publish" not in url and "comment/reply" not in url:
+            return False
+
+        values: Dict[str, str] = {}
+
+        def add_values(payload: Any) -> None:
+            if not isinstance(payload, dict):
+                return
+            for key, value in payload.items():
+                if isinstance(value, list):
+                    if value:
+                        values[str(key)] = str(value[0])
+                elif value is not None:
+                    values[str(key)] = str(value)
+
+        add_values(parse_qs(urlparse(url).query, keep_blank_values=True))
+        post_data = str(event.get("post_data") or "").strip()
+        if post_data:
+            try:
+                parsed_body = json.loads(post_data)
+            except Exception:
+                parsed_body = parse_qs(post_data, keep_blank_values=True)
+            add_values(parsed_body)
+
+        expected_video = str(comment.get("video_id") or "").strip()
+        expected_comment = str(comment.get("comment_id") or "").strip()
+        expected_text = str(reply_text or "").strip()
+        request_video = values.get("aweme_id") or values.get("item_id") or ""
+        request_comment = (
+            values.get("reply_to_comment_ids")
+            or values.get("reply_id")
+            or values.get("comment_id")
+            or ""
+        )
+        request_text = values.get("text") or values.get("content") or ""
+        return (
+            bool(expected_video and expected_comment and expected_text)
+            and request_video == expected_video
+            and expected_comment in {item.strip() for item in request_comment.split(",") if item.strip()}
+            and request_text == expected_text
+        )
 
     def _is_target_closed_error(self, exc: Exception) -> bool:
         text = str(exc).lower()
@@ -1834,6 +2425,82 @@ class CommentReplyService:
         else:
             logger.warning("[CommentReply] packaged Chrome not found, fallback to runtime browser")
         return kwargs
+
+    def _resolve_account_proxy_config(self, account_id: str) -> Optional[Dict[str, str]]:
+        from fastapi_app.models.ip_pool import IPProtocol
+        from fastapi_app.services.ip_pool_service import get_ip_pool_service
+
+        ip_service = get_ip_pool_service()
+        bound_ip = ip_service.get_ip_for_account(str(account_id or "").strip())
+        if not bound_ip:
+            return None
+
+        protocol = str(getattr(bound_ip.protocol, "value", bound_ip.protocol)).strip().lower()
+        if protocol == IPProtocol.DIRECT.value:
+            return None
+
+        status_value = str(getattr(bound_ip.status, "value", bound_ip.status)).strip().lower()
+        if status_value not in {"available", "in_use"}:
+            raise RuntimeError(f"账号绑定代理状态为 {status_value}，已停止评论操作")
+
+        proxy = ip_service.get_playwright_proxy_config(bound_ip)
+        if not isinstance(proxy, dict) or not str(proxy.get("server") or "").strip():
+            raise RuntimeError("账号绑定代理配置不完整，已停止评论操作")
+        return {
+            "server": str(proxy.get("server") or "").strip(),
+            "username": str(proxy.get("username") or ""),
+            "password": str(proxy.get("password") or ""),
+        }
+
+    async def _create_douyin_account_context(
+        self,
+        playwright: Any,
+        *,
+        account: Dict[str, Any],
+        storage_state: Any,
+    ) -> tuple[Any, Any]:
+        from myUtils.playwright_context_factory import create_context_with_policy
+
+        account_id = str(account.get("account_id") or "").strip()
+        if not account_id:
+            raise ValueError("account_id is missing")
+
+        launch_kwargs = self._douyin_creator_launch_kwargs()
+        proxy = self._resolve_account_proxy_config(account_id)
+        disable_proxy = proxy is None
+        if proxy:
+            launch_kwargs["proxy"] = proxy
+
+        browser, context, _, _ = await create_context_with_policy(
+            playwright,
+            platform="douyin",
+            account_id=account_id,
+            headless=False,
+            storage_state=storage_state,
+            force_ephemeral=True,
+            launch_kwargs=launch_kwargs,
+            disable_proxy=disable_proxy,
+            ignore_policy_proxy=True,
+            # Patchright init-script transport can make direct creator-center
+            # navigation fail with ERR_NAME_NOT_RESOLVED. Keep the stable
+            # account fingerprint context options, but let this page load
+            # with the browser's native navigation path.
+            enable_fingerprint_init_script=False,
+            enable_stealth_init_script=False,
+            require_fingerprint=True,
+        )
+        return browser, context
+
+    def _httpx_proxy_for_account(self, account_id: str) -> Any:
+        import httpx
+
+        proxy = self._resolve_account_proxy_config(account_id)
+        if not proxy:
+            return None
+        auth = None
+        if proxy.get("username"):
+            auth = (proxy.get("username") or "", proxy.get("password") or "")
+        return httpx.Proxy(proxy["server"], auth=auth)
 
     def _resolve_douyin_creator_chrome_path(self) -> str:
         candidates: List[Path] = []
@@ -1903,7 +2570,13 @@ class CommentReplyService:
             "comment_id": str(comment["comment_id"]),
             "content": reply_text,
         }
-        async with httpx.AsyncClient(timeout=30, follow_redirects=False) as client:
+        proxy = self._httpx_proxy_for_account(str(comment.get("account_id") or ""))
+        async with httpx.AsyncClient(
+            timeout=30,
+            follow_redirects=False,
+            proxy=proxy,
+            trust_env=False,
+        ) as client:
             response = await client.post(url, params=params, headers=headers, json=body)
 
         content_type = response.headers.get("content-type", "")
@@ -1972,7 +2645,13 @@ class CommentReplyService:
             "text_extra": "[]",
             "image_extra": "[]",
         }
-        async with httpx.AsyncClient(timeout=30, follow_redirects=False) as client:
+        proxy = self._httpx_proxy_for_account(str(account.get("account_id") or ""))
+        async with httpx.AsyncClient(
+            timeout=30,
+            follow_redirects=False,
+            proxy=proxy,
+            trust_env=False,
+        ) as client:
             response = await client.post(endpoint, headers=headers, data=data)
 
         content_type = response.headers.get("content-type", "")
@@ -2300,15 +2979,17 @@ class CommentReplyService:
             if code in (0, "0", None):
                 return not response.get("error")
             return False
-        if response.get("status_code") == 0 or response.get("error_code") == 0:
-            return True
         if response.get("already_replied") or response.get("submitted_after_browser_closed"):
             return True
-        if response.get("comment") or response.get("reply"):
-            return True
-        if isinstance(response.get("comments"), list) and response.get("comments"):
-            return True
-        return False
+        codes = [
+            response.get("status_code"),
+            response.get("error_code"),
+            response.get("code"),
+        ]
+        present_codes = [code for code in codes if code is not None]
+        if not present_codes:
+            return False
+        return all(code in (0, "0") for code in present_codes) and not response.get("error")
 
     def _is_douyin_delete_success(self, response: Dict[str, Any]) -> bool:
         if not isinstance(response, dict):

@@ -66,6 +66,16 @@ class CallbackTask(Task):
     def on_failure(self, exc, task_id, args, kwargs, einfo):
         """任务失败回调"""
         logger.error(f"[Celery] Task {task_id} failed: {exc}")
+
+        # Celery may report a result-backend/Redis error after the uploader has
+        # already published successfully and written the success result to the
+        # durable task history. Do not overwrite that terminal success state.
+        if self._publish_history_is_successful(task_id):
+            logger.warning(
+                f"[Celery] Ignoring post-publish infrastructure failure for {task_id}: {exc}"
+            )
+            return
+
         error_msg = f"{str(exc)}\n{traceback.format_exc()}"
 
         task_state_manager.update_task_state(
@@ -87,6 +97,30 @@ class CallbackTask(Task):
         )
         if any(marker in str(exc) for marker in verification_markers):
             self._handle_sms_verification(task_id, kwargs.get('task_data', {}), str(exc))
+
+    def _publish_history_is_successful(self, task_id: str) -> bool:
+        """Return whether durable publish history already records a real success."""
+        try:
+            from fastapi_app.db.session import main_db_pool
+
+            with main_db_pool.get_connection() as db:
+                row = db.execute(
+                    "SELECT status, published_at, result_metrics FROM publish_tasks "
+                    "WHERE celery_task_id = ? OR task_id = ? LIMIT 1",
+                    (task_id, task_id),
+                ).fetchone()
+
+            if not row or row[0] != "success":
+                return False
+            if row[1]:
+                return True
+            if not row[2]:
+                return False
+            payload = json.loads(row[2])
+            return isinstance(payload, dict) and payload.get("success") is True
+        except Exception as check_error:
+            logger.warning(f"[Celery] Could not verify prior publish success for {task_id}: {check_error}")
+            return False
 
     def on_retry(self, exc, task_id, args, kwargs, einfo):
         """任务重试回调"""
@@ -269,15 +303,8 @@ def publish_single_task(self, task_data: Dict[str, Any]) -> Dict[str, Any]:
             asyncio.set_event_loop(loop)
             try:
                 result = loop.run_until_complete(service.handle_single_publish(task_data))
-                if isinstance(result, dict) and (result.get("success") or result.get("video_id")):
-                    task_state_manager.update_task_state(
-                        task_id=task_id,
-                        status="success",
-                        result=result,
-                        completed_at=now_beijing_naive(),
-                        error_message=None,
-                    )
-                    _update_publish_task_result(task_id, result, task_data)
+                if not isinstance(result, dict) or result.get("success") is not True:
+                    raise RuntimeError("发布器未返回明确的成功结果")
                 try:
                     loop.run_until_complete(
                         asyncio.wait_for(_sync_tiktok_page_after_publish(task_data, result), timeout=90)
@@ -294,14 +321,13 @@ def publish_single_task(self, task_data: Dict[str, Any]) -> Dict[str, Any]:
                 _update_material_status(task_data)
             _update_publish_task_result(task_id, result, task_data)
             _sync_publish_result_to_analytics(task_data, result)
-            if isinstance(result, dict) and (result.get("success") or result.get("video_id")):
-                task_state_manager.update_task_state(
-                    task_id=task_id,
-                    status="success",
-                    result=result,
-                    completed_at=now_beijing_naive(),
-                    error_message=None,
-                )
+            task_state_manager.update_task_state(
+                task_id=task_id,
+                status="success",
+                result=result,
+                completed_at=now_beijing_naive(),
+                error_message=None,
+            )
 
             logger.info(f"[Celery] Task {task_id} completed successfully")
             return result

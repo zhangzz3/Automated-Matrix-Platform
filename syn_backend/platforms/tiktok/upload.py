@@ -9,6 +9,7 @@ TikTok 上传模块 - 平台层统一入口
 from __future__ import annotations
 
 from datetime import datetime
+import re
 from typing import Any, Dict, Optional
 
 from ..base import BasePlatform
@@ -41,6 +42,36 @@ class TikTokUpload(BasePlatform):
                         continue
         return publish_date
 
+    @staticmethod
+    def _normalize_tags(tags: Optional[list]) -> list[str]:
+        result: list[str] = []
+        seen: set[str] = set()
+        for raw_tag in tags or []:
+            tag = str(raw_tag or "").strip().lstrip("#").strip()
+            if not tag or tag.casefold() in seen:
+                continue
+            seen.add(tag.casefold())
+            result.append(tag)
+        return result
+
+    @staticmethod
+    def _clean_description(title: str, description: str, tags: list[str]) -> str:
+        value = str(description or "").strip()
+        title_value = str(title or "").strip()
+
+        # Older task data may already contain the title and hashtags in description.
+        while title_value and value.startswith(title_value):
+            value = value[len(title_value):].lstrip(" \t\r\n")
+
+        for tag in tags:
+            value = re.sub(
+                rf"(?<!\S)#{re.escape(tag)}(?=\s|$)",
+                "",
+                value,
+                flags=re.IGNORECASE,
+            )
+        return re.sub(r"[ \t]+", " ", value).strip()
+
     async def upload(
         self,
         account_file: str,
@@ -58,39 +89,39 @@ class TikTokUpload(BasePlatform):
         file_path = resolve_video_file(file_path)
         publish_value = self._parse_publish_date(publish_date)
 
-        upload_title = str(title or "").splitlines()[0].strip()
-        if description:
-            upload_title = f"{upload_title}\n{description.strip()}" if upload_title else description.strip()
+        title_value = str(title or "").splitlines()[0].strip()
+        normalized_tags = self._normalize_tags(tags)
+        clean_description = self._clean_description(title_value, description, normalized_tags)
+        upload_title = title_value
+        if clean_description:
+            upload_title = f"{upload_title}\n{clean_description}" if upload_title else clean_description
 
         uploader = TiktokVideo(
             upload_title,
             file_path,
-            tags or [],
+            normalized_tags,
             publish_value,
             account_file,
             thumbnail_path=thumbnail_path,
+            proxy=kwargs.get("proxy"),
+            account_id=kwargs.get("account_id"),
+            user_id=kwargs.get("user_id"),
         )
         result = await uploader.main()
-        if isinstance(result, dict) and result:
-            return {
-                "success": True,
-                "message": result.get("message") or "TikTok 上传成功",
-                "video_id": result.get("video_id") or "",
-                "video_url": result.get("video_url") or "",
-                "data": {
-                    "title": result.get("title") or upload_title,
-                    "thumbnail": result.get("thumbnail") or thumbnail_path or "",
-                    "file_path": result.get("file_path") or file_path,
-                },
-            }
+        if not isinstance(result, dict) or result.get("success") is not True:
+            raise RuntimeError("TikTok 上传器未返回明确的成功结果")
 
         return {
             "success": True,
-            "message": "TikTok 上传成功",
-            "video_url": None,
+            "message": result.get("message") or "TikTok 上传成功",
+            "video_id": result.get("video_id") or "",
+            "video_url": result.get("video_url") or "",
+            "fingerprint_status": result.get("fingerprint_status") or "unknown",
             "data": {
-                "title": upload_title,
-                "file_path": file_path,
+                "title": result.get("title") or upload_title,
+                "thumbnail": result.get("thumbnail") or thumbnail_path or "",
+                "file_path": result.get("file_path") or file_path,
+                "fingerprint_status": result.get("fingerprint_status") or "unknown",
             },
         }
 

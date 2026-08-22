@@ -57,6 +57,7 @@ syn_frontend_react/.env.local
 .idea/
 .claude/
 .codex-tmp/
+.codex-runtime/
 .agent/
 .codex/
 *.swp
@@ -72,6 +73,9 @@ Thumbs.db
 /logs/
 logs/*
 .env
+.env.*
+!.env.example
+!**/.env.example
 *.sqlite
 *.sqlite3
 *.db
@@ -85,10 +89,15 @@ dump.rdb
 
 # Uploads
 upload/
+_installer_audit_*/
+_packaging_staging_*/
+/scripts/setup/*.zip
 
 # Backend runtime artifacts
 syn_backend/logs/*
 syn_backend/videoFile/*
+syn_backend/uploads/*
+syn_backend/backups/*
 syn_backend/cookiesFile/*.json
 syn_backend/fastapi_app/cache/
 syn_backend/.deps_installed
@@ -97,11 +106,18 @@ syn_backend/data/ip_pool.json
 syn_backend/data/account_stats.json
 syn_backend/data/campaigns.json
 syn_backend/data/published_works.json
+syn_backend/data/*.json
+syn_backend/data/logs/
+syn_backend/ip_pool.json
+syn_backend/ip_pool.json.tmp
 syn_backend/db/account_warmup.json
 syn_backend/db/frontend_accounts_snapshot.json
+syn_backend/db/*.json
 syn_backend/debug_screenshots/
 syn_backend/uploader/**/qrcode.png
 syn_backend/Redis/
+syn_backend/runtime/xray/
+syn_backend/xray_adapters/
 
 # Root config runtime artifacts
 config/cookiesFile/*.json
@@ -151,6 +167,9 @@ scripts/packaging/*
 !scripts/packaging/backend_service.py
 !scripts/packaging/celery_worker_service.py
 !scripts/packaging/playwright_worker_service.py
+!scripts/packaging/audit-release.ps1
+!scripts/packaging/release-manifest.json
+!scripts/packaging/RELEASE_CHECKLIST.md
 
 # Desktop Electron build artifacts
 desktop-electron/dist*/

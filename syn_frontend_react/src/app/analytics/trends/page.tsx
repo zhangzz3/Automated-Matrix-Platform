@@ -13,6 +13,7 @@ import { StatsCard } from "../components/stats-card"
 import { AnalyticsSummary, VideoAnalytics } from "../types"
 import { useToast } from "@/components/ui/use-toast"
 import { cn } from "@/lib/utils"
+import { collectionErrorMessage, collectionFailureDescription, collectionResultDescription } from "../lib/collection-result"
 
 const METRICS = {
     play: { label: "播放量", key: "playCount", color: "#3b82f6", icon: <Play className="h-4 w-4" /> },
@@ -48,7 +49,7 @@ export default function TrendsPage() {
         return []
     }, [accountsData])
 
-    const accountIds = useMemo(() => {
+    const accountIds = useMemo<string[]>(() => {
         return accounts.map(accountIdOf).filter(Boolean)
     }, [accounts, accountIdOf])
 
@@ -117,19 +118,24 @@ export default function TrendsPage() {
             const data = await res.json()
             const result = data?.data || {}
             const successCount = Number(result?.success || 0)
-            const failedCount = Number(result?.failed || 0)
 
             if (!res.ok || data?.success === false || successCount === 0) {
-                throw new Error(data?.error || data?.message || "采集失败")
+                throw new Error(collectionFailureDescription(result) || data?.error || data?.message || "采集失败")
             }
 
             toast({
                 title: "数据采集完成",
-                description: `成功 ${successCount} 个账号${failedCount ? `，失败 ${failedCount} 个账号` : ""}`,
+                description: collectionResultDescription(result),
+                duration: Number(result?.failed || 0) > 0 ? 30000 : undefined,
             })
             await refetch()
         } catch (error) {
-            toast({ variant: "destructive", title: "采集失败", description: String(error) })
+            toast({
+                variant: "destructive",
+                title: "采集失败",
+                description: collectionErrorMessage(error),
+                duration: 30000,
+            })
         } finally {
             setIsCollecting(false)
         }

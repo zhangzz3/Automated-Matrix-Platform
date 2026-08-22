@@ -47,22 +47,21 @@ class BatchPublishService:
                 logger.info(f"[Publish Proxy] 账号 {account_id} 未绑定代理IP，使用默认网络")
                 return None
 
-            if str(ip_obj.protocol) == IPProtocol.DIRECT.value:
+            protocol = str(getattr(ip_obj.protocol, "value", ip_obj.protocol)).lower()
+            status = str(getattr(ip_obj.status, "value", ip_obj.status)).lower()
+            if protocol == IPProtocol.DIRECT.value:
                 logger.info(f"[Publish Proxy] 账号 {account_id} 绑定本机直连，不使用代理")
                 return None
 
-            if str(ip_obj.status) != IPStatus.AVAILABLE.value:
+            if status != IPStatus.AVAILABLE.value:
                 raise ValueError(
                     f"账号 {account_id} 绑定的代理 {ip_obj.ip}:{ip_obj.port} 当前状态为 {ip_obj.status}，"
                     "请先在 IP 资源池检测通过后再发布"
                 )
 
-            server = f"{ip_obj.protocol}://{ip_obj.ip}:{ip_obj.port}"
-            proxy: Dict[str, str] = {"server": server}
-            if ip_obj.username:
-                proxy["username"] = ip_obj.username
-            if ip_obj.password:
-                proxy["password"] = ip_obj.password
+            # HTTP/SOCKS5 直接返回远端代理；VMess 在这里启动 Xray 并返回本机 SOCKS5。
+            proxy = service.get_playwright_proxy_config(ip_obj)
+            server = proxy["server"]
 
             logger.info(f"[Publish Proxy] 账号 {account_id} 使用代理: {server}")
             return proxy
@@ -162,6 +161,7 @@ class BatchPublishService:
                 "description": description or "",
                 "account_id": account_id,
                 "account_name": account_name,
+                "user_id": account_info.get("user_id") or "",
                 "proxy": proxy,
             }
 
@@ -186,20 +186,12 @@ class BatchPublishService:
             result = await uploader.upload(**upload_kwargs)
 
             # 检查结果中是否包含验证码标识
-            # 注意：post_video_* 函数可能没有返回值，如果执行成功（没抛出异常），则认为成功
             if result is None:
-                # 没有返回值，但没抛出异常，认为成功
-                logger.info(f"[Publish] 发布成功: {account_id} @ platform_{platform}")
-                cookie_manager.update_account(account_id, status='valid')
-                return {
-                    "success": True,
-                    "account_id": account_id,
-                    "platform": platform,
-                    "video_url": None,
-                    "published_at": now_beijing_iso()
-                }
+                raise RuntimeError("平台上传器未返回发布结果，无法确认是否发布成功")
+            if not isinstance(result, dict):
+                raise RuntimeError(f"平台上传器返回了不支持的结果类型: {type(result).__name__}")
 
-            if result and result.get('captcha_required'):
+            if result.get('captcha_required'):
                 logger.warning(f"[Publish] 检测到验证码: {account_id} @ platform_{platform}")
                 # 标记账号状态为需要验证
                 cookie_manager.update_account(account_id, status='needs_verification')
@@ -210,7 +202,7 @@ class BatchPublishService:
                 )
 
             # 检查账号是否被封禁
-            if result and result.get('account_blocked'):
+            if result.get('account_blocked'):
                 logger.error(f"[Publish] 账号被封禁: {account_id} @ platform_{platform}")
                 cookie_manager.update_account(account_id, status='blocked')
                 raise AccountBlockedException(
@@ -218,7 +210,7 @@ class BatchPublishService:
                     platform=platform
                 )
 
-            if result and result.get('success'):
+            if result.get('success') is True:
                 logger.info(f"[Publish] 发布成功: {account_id} @ platform_{platform}")
                 # 更新账号状态为正常
                 cookie_manager.update_account(account_id, status='valid')
@@ -241,7 +233,7 @@ class BatchPublishService:
                     or result.get('message')
                     or result.get('detail')
                     or json.dumps(result, ensure_ascii=False)
-                ) if result else '发布函数返回空'
+                )
                 raise Exception(error)
 
         except CaptchaRequiredException:

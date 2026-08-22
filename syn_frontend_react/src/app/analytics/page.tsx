@@ -19,6 +19,7 @@ import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetDescription } from "
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { cn } from "@/lib/utils"
+import { collectionErrorMessage, collectionFailureDescription, collectionResultDescription } from "./lib/collection-result"
 
 const PLATFORMS = [
     { value: "douyin", label: "抖音", icon: "/Tiktok.svg" },
@@ -94,7 +95,9 @@ export default function AnalyticsPage() {
 
     useEffect(() => {
         if (accounts.length === 0 || initializedRef.current) return
-        const defaultPlatforms = Array.from(new Set(accounts.map((account: any) => account.platform).filter(Boolean)))
+        const defaultPlatforms = Array.from(
+            new Set<string>(accounts.map((account: any) => String(account?.platform || "").trim()).filter(Boolean))
+        )
         const defaultAccountIds = accounts
             .filter((account: any) => defaultPlatforms.includes(account.platform))
             .map(accountIdOf)
@@ -117,7 +120,7 @@ export default function AnalyticsPage() {
             const accountId = accountIdOf(account)
             return selectedPlatforms.includes(platformValue) && Boolean(accountId)
         })
-    }, [accounts, selectedPlatforms])
+    }, [accounts, selectedPlatforms, accountIdOf])
 
     const accountIds = useMemo(
         () => filteredAccounts.map(accountIdOf).filter(Boolean),
@@ -210,6 +213,8 @@ export default function AnalyticsPage() {
             if (!res.ok) throw new Error("获取数据分析失败")
             return res.json()
         },
+        refetchInterval: 30000,
+        refetchOnWindowFocus: true,
     })
 
     const summary: AnalyticsSummary = analyticsData?.summary || {
@@ -221,8 +226,14 @@ export default function AnalyticsPage() {
         avgPlayCount: 0,
     }
 
-    const videos: VideoAnalytics[] = analyticsData?.videos || []
-    const chartData = analyticsData?.chartData || []
+    const videos: VideoAnalytics[] = useMemo(
+        () => analyticsData?.videos || [],
+        [analyticsData?.videos]
+    )
+    const chartData = useMemo(
+        () => analyticsData?.chartData || [],
+        [analyticsData?.chartData]
+    )
     const safeChartData = useMemo(() => {
         return chartData.filter((item: any) => {
             const dateValue = item?.date
@@ -233,7 +244,9 @@ export default function AnalyticsPage() {
         return videos.map((video: any) => ({
             ...video,
             title: String(video?.title || "未命名视频"),
-            videoId: String(video?.videoId || "-"),
+            accountId: String(video?.accountId ?? video?.account_id ?? "").trim(),
+            videoId: String(video?.videoId ?? video?.video_id ?? "").trim(),
+            videoUrl: String(video?.videoUrl ?? video?.video_url ?? "").trim(),
             publishDate: typeof video?.publishDate === "string" ? video.publishDate : "",
             platform: String(video?.platform || "-"),
         }))
@@ -292,19 +305,24 @@ export default function AnalyticsPage() {
             const data = await res.json()
             const result = data?.data || {}
             const successCount = Number(result?.success || 0)
-            const failedCount = Number(result?.failed || 0)
 
             if (!res.ok || data?.success === false || successCount === 0) {
-                throw new Error(data?.error || data?.message || "采集失败")
+                throw new Error(collectionFailureDescription(result) || data?.error || data?.message || "采集失败")
             }
 
             toast({
                 title: "数据采集完成",
-                description: `成功 ${successCount} 个账号${failedCount ? `，失败 ${failedCount} 个账号` : ""}`,
+                description: collectionResultDescription(result),
+                duration: Number(result?.failed || 0) > 0 ? 30000 : undefined,
             })
             await refetch()
         } catch (error) {
-            toast({ variant: "destructive", title: "采集失败", description: String(error) })
+            toast({
+                variant: "destructive",
+                title: "采集失败",
+                description: collectionErrorMessage(error),
+                duration: 30000,
+            })
         } finally {
             setIsCollecting(false)
         }

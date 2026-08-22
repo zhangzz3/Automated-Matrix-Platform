@@ -664,15 +664,7 @@ function AccountPageContent() {
       id: "login_status",
       header: "登录状态",
       cell: ({ row }) => {
-        // B站特殊处理：无论 login_status 是什么，都默认显示为在线（因为使用biliup库）
-        const platform = row.original.platform
-        let loginStatus = (row.original as any).login_status || "unknown"
-
-        if (platform === "bilibili") {
-          // B站账号始终显示为在线
-          loginStatus = "logged_in"
-        }
-
+        const loginStatus = (row.original as any).login_status || "unknown"
         const loginConfig = loginStatusMap[loginStatus] || { label: loginStatus, variant: "outline" }
         const accountId = row.original.id
 

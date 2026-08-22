@@ -72,15 +72,79 @@ async def get_tiktok_cookie(account_file):
 
 
 class TiktokVideo(object):
-    def __init__(self, title, file_path, tags, publish_date, account_file, thumbnail_path=None):
+    def __init__(
+        self,
+        title,
+        file_path,
+        tags,
+        publish_date,
+        account_file,
+        thumbnail_path=None,
+        proxy=None,
+        account_id=None,
+        user_id=None,
+    ):
         self.title = title
         self.file_path = file_path
         self.tags = tags
         self.publish_date = publish_date
         self.thumbnail_path = thumbnail_path
+        self.proxy = proxy
+        self.account_id = str(account_id or "").strip()
+        self.user_id = str(user_id or "").strip()
+        self.fingerprint = None
         self.account_file = account_file
         self.local_executable_path = LOCAL_CHROME_PATH
         self.locator_base = None
+
+    def _build_account_fingerprint_context_options(self) -> dict:
+        """Load the persisted per-account fingerprint for publishing."""
+        if not self.account_id:
+            tiktok_logger.warning(
+                "[Fingerprint] TikTok publish account_id missing; using legacy browser context"
+            )
+            return {}
+
+        try:
+            from myUtils.cookie_manager import cookie_manager
+            from myUtils.device_fingerprint import device_fingerprint_manager
+            from myUtils.fingerprint_policy import get_fingerprint_policy
+
+            user_id = self.user_id
+            if not user_id:
+                account = cookie_manager.get_account_by_id(self.account_id) or {}
+                user_id = str(account.get("user_id") or "").strip()
+            if not user_id:
+                raise RuntimeError("TikTok账号缺少用户标识，无法加载稳定发布指纹，请重新同步账号")
+
+            policy = get_fingerprint_policy(self.account_id, "tiktok")
+            if not bool(policy.get("apply_fingerprint", True)):
+                tiktok_logger.info(
+                    f"[Fingerprint] TikTok publish fingerprint disabled for account={self.account_id}"
+                )
+                return {}
+
+            fingerprint = device_fingerprint_manager.get_or_create_fingerprint(
+                account_id=self.account_id,
+                user_id=user_id,
+                platform="tiktok",
+                policy=policy,
+            )
+            if not fingerprint or not fingerprint.get("device_id"):
+                raise RuntimeError("TikTok账号稳定发布指纹生成失败")
+
+            self.fingerprint = fingerprint
+            context_options = device_fingerprint_manager.apply_to_context(fingerprint, {})
+            device_suffix = str(fingerprint.get("device_id") or "")[-8:]
+            tiktok_logger.info(
+                f"[Fingerprint] TikTok publish stable account={self.account_id} "
+                f"device=***{device_suffix}"
+            )
+            return context_options
+        except RuntimeError:
+            raise
+        except Exception as exc:
+            raise RuntimeError(f"TikTok账号稳定发布指纹加载失败: {exc}") from exc
 
     async def set_schedule_time(self, page, publish_date):
         await self.dismiss_publish_blockers(page)
@@ -1115,9 +1179,22 @@ class TiktokVideo(object):
             pass
 
     async def upload(self, playwright: Playwright) -> dict:
-        browser = await playwright.chromium.launch(headless=HEADLESS_FLAG, executable_path=self.local_executable_path)
-        context = await browser.new_context(storage_state=f"{self.account_file}")
-        # context = await set_init_script(context)
+        launch_options = {
+            "headless": HEADLESS_FLAG,
+            "executable_path": self.local_executable_path,
+        }
+        if self.proxy and self.proxy.get("server"):
+            launch_options["proxy"] = self.proxy
+            tiktok_logger.info(f"[Proxy] TikTok browser using {self.proxy.get('server')}")
+        else:
+            tiktok_logger.info("[Proxy] TikTok browser using default network")
+
+        browser = await playwright.chromium.launch(**launch_options)
+        context_options = self._build_account_fingerprint_context_options()
+        context_options["storage_state"] = f"{self.account_file}"
+        context = await browser.new_context(**context_options)
+        # TikTok currently closes the upload connection when an init script is injected.
+        # Keep the persisted account-level context fingerprint without JS surface overrides.
         page = await context.new_page()
 
         await self.goto_upload_page(page)
@@ -1192,6 +1269,7 @@ class TiktokVideo(object):
             "video_url": f"https://www.tiktok.com/tiktokstudio/content" if video_id else "https://www.tiktok.com/tiktokstudio/content",
             "title": self.title,
             "thumbnail": self.thumbnail_path or "",
+            "fingerprint_status": "stable" if self.fingerprint else "default",
             "file_path": self.file_path,
         }
 
@@ -1935,9 +2013,21 @@ class TiktokVideo(object):
             or "TikTok publish did not complete" in message
         )
 
+    @staticmethod
+    def get_publish_button_horizontal_bounds(viewport_width):
+        """Keep publish clicks inside TikTok Studio's main editor column."""
+        width = max(float(viewport_width or 1280), 1.0)
+        return {
+            "min_x": max(80.0, width * 0.18),
+            "max_x": width * 0.78,
+        }
+
     async def click_primary_publish_button(self, page):
         is_scheduled = self.publish_date != 0
         button_names = ["预约发布", "Schedule", "Schedule video"] if is_scheduled else ["发布", "Post", "Publish"]
+        viewport = page.viewport_size or {"width": 1280, "height": 768}
+        horizontal_bounds = self.get_publish_button_horizontal_bounds(viewport.get("width"))
+        button_search = {"names": button_names, **horizontal_bounds}
         if is_scheduled:
             if not await self.schedule_target_confirmed(page, self.publish_date):
                 screenshot = await self.save_debug_screenshot(page, "schedule_not_confirmed_before_click")
@@ -1946,10 +2036,9 @@ class TiktokVideo(object):
                     + (f"; target={self.publish_date.strftime('%Y-%m-%d %H:%M')}")
                     + (f"; screenshot={screenshot}" if screenshot else "")
                 )
-            viewport = page.viewport_size or {"width": 1280, "height": 768}
             button_box = await page.evaluate(
                 """
-                (names) => {
+                ({ names, min_x: minX, max_x: maxX }) => {
                     const visible = (el) => {
                         if (!el) return false;
                         const style = window.getComputedStyle(el);
@@ -1970,7 +2059,7 @@ class TiktokVideo(object):
                             if (!names.includes(item.text) || item.disabled) return false;
                             const centerX = item.rect.left + item.rect.width / 2;
                             const centerY = item.rect.top + item.rect.height / 2;
-                            if (centerX < 80 || centerX > 360) return false;
+                            if (centerX < minX || centerX > maxX) return false;
                             if (centerY < window.innerHeight * 0.72) return false;
                             if (item.rect.width < 120 || item.rect.height < 32) return false;
                             return true;
@@ -1981,7 +2070,7 @@ class TiktokVideo(object):
                     return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2, text: buttons[0].text };
                 }
                 """,
-                button_names,
+                button_search,
             )
             if not button_box:
                 screenshot = await self.save_debug_screenshot(page, "scheduled_publish_button_not_found")
@@ -2004,7 +2093,7 @@ class TiktokVideo(object):
             return True
         button_box = await page.evaluate(
             """
-            (names) => {
+            ({ names, min_x: minX, max_x: maxX }) => {
                 const visible = (el) => {
                     if (!el) return false;
                     const style = window.getComputedStyle(el);
@@ -2025,7 +2114,7 @@ class TiktokVideo(object):
                         if (!names.includes(item.text) || item.disabled) return false;
                         const centerX = item.rect.left + item.rect.width / 2;
                         const centerY = item.rect.top + item.rect.height / 2;
-                        if (centerX < 80 || centerX > 360) return false;
+                        if (centerX < minX || centerX > maxX) return false;
                         if (centerY < window.innerHeight * 0.65) return false;
                         if (item.rect.width < 120 || item.rect.height < 32) return false;
                         return true;
@@ -2036,12 +2125,12 @@ class TiktokVideo(object):
                 return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2, text: buttons[0].text };
             }
             """,
-            button_names,
+            button_search,
         )
         if not button_box:
             button_box = await page.evaluate(
                 """
-                (names) => {
+                ({ names, min_x: minX, max_x: maxX }) => {
                     const visible = (el) => {
                         if (!el) return false;
                         const style = window.getComputedStyle(el);
@@ -2059,7 +2148,7 @@ class TiktokVideo(object):
                             const rect = el.getBoundingClientRect();
                             const centerX = rect.left + rect.width / 2;
                             const centerY = rect.top + rect.height / 2;
-                            if (centerX < 80 || centerX > 360) continue;
+                            if (centerX < minX || centerX > maxX) continue;
                             if (centerY < window.innerHeight * 0.65) continue;
                             if (rect.width < 90 || rect.width > 260 || rect.height < 30 || rect.height > 80) continue;
                             const style = window.getComputedStyle(el);
@@ -2074,7 +2163,7 @@ class TiktokVideo(object):
                     return boxes[0];
                 }
                 """,
-                button_names,
+                button_search,
             )
         if not button_box:
             await self.save_debug_screenshot(page, "publish_button_not_found")

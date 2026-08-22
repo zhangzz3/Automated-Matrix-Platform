@@ -150,11 +150,12 @@ class PlatformMetadataAdapter:
             }
 
         elif config.layout == PlatformLayout.TITLE_DESCRIPTION:
-            # 抖音：话题在 UI 中单独输入，避免把 tags 拼进 description 造成重复
-            if platform_code == 3:
+            # 抖音/TikTok：话题在 UI 中单独输入，避免把 tags 拼进 description 造成重复
+            if platform_code in (3, 6):
                 return {
                     "title": PlatformMetadataAdapter._truncate(title, config.title_max_length),
                     "description": description.strip(),
+                    "tags": tags[:config.tags_max_count] if config.tags_max_count else tags,
                 }
 
             # 小红书：标题 + 描述（描述中包含话题）

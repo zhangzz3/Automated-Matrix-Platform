@@ -9,70 +9,34 @@ $redis = Join-Path $backend "Redis\redis-server.exe"
 $logs = Join-Path $root "logs\startup"
 New-Item -ItemType Directory -Force -Path $logs | Out-Null
 
-function Test-SynapseDataPayload([string]$DataDir) {
-  $database = Join-Path $DataDir "db\database.db"
-
-  if ((Test-Path $database) -and ((Get-Item $database).Length -gt 262144)) {
-    return $true
-  }
-  return $false
-}
-
 function Resolve-AppDataSynapseDataDir {
-  $candidates = @()
-  if ($env:APPDATA -and (Test-Path $env:APPDATA)) {
-    $candidates += Get-ChildItem $env:APPDATA -Directory -ErrorAction SilentlyContinue | ForEach-Object {
-      $_.FullName
-      Join-Path $_.FullName "data"
-    }
+  if (-not $env:APPDATA) {
+    throw "APPDATA is not available; cannot resolve the persistent data directory."
   }
-
-  $bestCandidate = $null
-  $bestSize = 0
-  foreach ($candidate in $candidates) {
-    if (-not $candidate) {
-      continue
-    }
-    $database = Join-Path $candidate "db\database.db"
-    if ((Test-Path $database) -and ((Get-Item $database).Length -gt $bestSize)) {
-      $bestCandidate = $candidate
-      $bestSize = (Get-Item $database).Length
-    }
-  }
-
-  if ($bestSize -gt 262144) {
-    return $bestCandidate
-  }
-  return $null
+  # Windows PowerShell 5.1 may decode UTF-8 scripts without a BOM as ANSI.
+  # Build the application folder from code points so the data path is stable.
+  $appFolderName = -join @(
+    [char]25968,
+    [char]26234,
+    [char]33258,
+    [char]21160,
+    [char]21270,
+    [char]24179,
+    [char]21488
+  )
+  return Join-Path (Join-Path $env:APPDATA $appFolderName) "data"
 }
 
-function Copy-SynapseDataPayloadIfNeeded([string]$SourceDir, [string]$TargetDir) {
-  if (-not (Test-Path $SourceDir)) {
-    return
+function Initialize-SynapseDataDir([string]$SourceDir, [string]$TargetDir) {
+  $migrationScript = Join-Path $root "scripts\maintenance\migrate_data_to_appdata.py"
+  if (-not (Test-Path $migrationScript)) {
+    throw "Data migration script not found: $migrationScript"
   }
-  if (-not (Test-SynapseDataPayload $SourceDir)) {
-    return
-  }
-  $sourceDatabase = Join-Path $SourceDir "db\database.db"
-  $targetDatabase = Join-Path $TargetDir "db\database.db"
-  $sourceSize = (Get-Item $sourceDatabase).Length
-  $targetSize = 0
-  if (Test-Path $targetDatabase) {
-    $targetSize = (Get-Item $targetDatabase).Length
-  }
-  if ($targetSize -ge $sourceSize) {
-    return
-  }
-
-  Write-Host "[INFO] Restoring local development data: $SourceDir -> $TargetDir"
-  foreach ($name in @("db", "cookiesFile", "fingerprints", "browser_profiles", "videoFile", "uploads")) {
-    $source = Join-Path $SourceDir $name
-    if (-not (Test-Path $source)) {
-      continue
-    }
-    $target = Join-Path $TargetDir $name
-    New-Item -ItemType Directory -Force -Path $target | Out-Null
-    Copy-Item -Path (Join-Path $source "*") -Destination $target -Recurse -Force -ErrorAction SilentlyContinue
+  New-Item -ItemType Directory -Force -Path $TargetDir | Out-Null
+  Write-Host "[INFO] Persistent data directory: $TargetDir"
+  & $python $migrationScript --source $SourceDir --target $TargetDir
+  if ($LASTEXITCODE -ne 0) {
+    throw "Data migration failed with exit code $LASTEXITCODE. Existing data was not replaced."
   }
 }
 
@@ -95,6 +59,7 @@ function Stop-SynapseRuntimeProcesses {
   $targets = Get-CimInstance Win32_Process | Where-Object {
     $cmd = ([string]$_.CommandLine).ToLowerInvariant()
     $exe = ([string]$_.ExecutablePath).ToLowerInvariant()
+    $isProjectXray = $_.Name -eq "xray.exe" -and $exe.StartsWith($rootLower)
     $matched = $false
     foreach ($keyword in $keywords) {
       if ($cmd.Contains($keyword.ToLowerInvariant())) {
@@ -102,7 +67,9 @@ function Stop-SynapseRuntimeProcesses {
         break
       }
     }
-    $matched -and ($cmd.Contains($rootLower) -or $exe.Contains($rootLower) -or $cmd.Contains("fastapi_app.main:app") -or $cmd.Contains("fastapi_app.tasks.celery_app") -or $cmd.Contains("playwright_worker"))
+    $isProjectXray -or (
+      $matched -and ($cmd.Contains($rootLower) -or $exe.Contains($rootLower) -or $cmd.Contains("fastapi_app.main:app") -or $cmd.Contains("fastapi_app.tasks.celery_app") -or $cmd.Contains("playwright_worker"))
+    )
   } | Select-Object -ExpandProperty ProcessId -Unique
 
   foreach ($targetPid in $targets) {
@@ -111,6 +78,7 @@ function Stop-SynapseRuntimeProcesses {
       Stop-Process -Id $targetPid -Force -ErrorAction SilentlyContinue
     }
   }
+
 }
 
 function Stop-SynapsePortOwner([int]$Port) {
@@ -201,8 +169,9 @@ function Ensure-PlaywrightWorker {
 $env:PYTHONUTF8 = "1"
 $env:PYTHONIOENCODING = "utf-8"
 $env:SYNAPSE_APP_ROOT = $root
+$appDataDir = Resolve-AppDataSynapseDataDir
 if (-not $env:SYNAPSE_DATA_DIR) {
-  $env:SYNAPSE_DATA_DIR = $backend
+  $env:SYNAPSE_DATA_DIR = $appDataDir
 }
 $env:PLAYWRIGHT_BROWSERS_PATH = Join-Path $root "browsers"
 $env:PLAYWRIGHT_AUTO_INSTALL = "0"
@@ -219,22 +188,30 @@ Stop-SynapseElectron
 Stop-SynapsePortOwner 3000
 Stop-SynapsePortOwner 7000
 Stop-SynapsePortOwner 7001
+$redisOwner = Get-NetTCPConnection -LocalPort 6379 -State Listen -ErrorAction SilentlyContinue |
+  Select-Object -ExpandProperty OwningProcess -Unique
+foreach ($ownerPid in $redisOwner) {
+  $owner = Get-CimInstance Win32_Process -Filter "ProcessId = $ownerPid" -ErrorAction SilentlyContinue
+  $ownerPath = ([string]$owner.ExecutablePath).ToLowerInvariant()
+  if ($ownerPath.StartsWith($root.ToLowerInvariant())) {
+    Stop-Process -Id $ownerPid -Force -ErrorAction SilentlyContinue
+  }
+}
 Start-Sleep -Seconds 1
 
-$legacyDataDir = Resolve-AppDataSynapseDataDir
-if ($legacyDataDir) {
-  Copy-SynapseDataPayloadIfNeeded $legacyDataDir $env:SYNAPSE_DATA_DIR
+if ($env:SYNAPSE_DATA_DIR -eq $appDataDir) {
+  Initialize-SynapseDataDir $backend $env:SYNAPSE_DATA_DIR
 }
 
 if (-not (Test-ListeningPort 6379)) {
-  Start-Process -FilePath $redis -ArgumentList @("--port", "6379") -WorkingDirectory $backend -WindowStyle Hidden -RedirectStandardOutput (Join-Path $logs "redis.out.log") -RedirectStandardError (Join-Path $logs "redis.err.log")
+  Start-Process -FilePath $redis -ArgumentList @("--bind", "127.0.0.1", "--protected-mode", "yes", "--port", "6379") -WorkingDirectory $backend -WindowStyle Hidden -RedirectStandardOutput (Join-Path $logs "redis.out.log") -RedirectStandardError (Join-Path $logs "redis.err.log")
 }
 
 Start-Sleep -Seconds 1
 
 if (-not (Test-ListeningPort 7000)) {
   $env:PORT = "7000"
-  Start-Process -FilePath $python -ArgumentList @("-m", "uvicorn", "fastapi_app.main:app", "--host", "0.0.0.0", "--port", "7000", "--log-level", "info") -WorkingDirectory $backend -WindowStyle Hidden -RedirectStandardOutput (Join-Path $logs "backend.out.log") -RedirectStandardError (Join-Path $logs "backend.err.log")
+  Start-Process -FilePath $python -ArgumentList @("-m", "uvicorn", "fastapi_app.main:app", "--host", "127.0.0.1", "--port", "7000", "--log-level", "info") -WorkingDirectory $backend -WindowStyle Hidden -RedirectStandardOutput (Join-Path $logs "backend.out.log") -RedirectStandardError (Join-Path $logs "backend.err.log")
 }
 
 Ensure-PlaywrightWorker
@@ -249,7 +226,7 @@ if (-not $celeryRunning) {
 
 if (-not (Test-ListeningPort 3000)) {
   $env:PORT = "3000"
-  Start-Process -FilePath "npm.cmd" -ArgumentList @("run", "dev") -WorkingDirectory $frontend -WindowStyle Hidden -RedirectStandardOutput (Join-Path $logs "frontend.out.log") -RedirectStandardError (Join-Path $logs "frontend.err.log")
+  Start-Process -FilePath "npm.cmd" -ArgumentList @("run", "dev", "--", "--hostname", "127.0.0.1") -WorkingDirectory $frontend -WindowStyle Hidden -RedirectStandardOutput (Join-Path $logs "frontend.out.log") -RedirectStandardError (Join-Path $logs "frontend.err.log")
 }
 
 for ($i = 0; $i -lt 45; $i++) {

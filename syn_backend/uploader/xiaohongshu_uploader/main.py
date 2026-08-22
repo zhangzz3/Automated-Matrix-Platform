@@ -181,6 +181,14 @@ XHS_PAGE_BLOCK_TEXTS = [
     "登录后查看",
 ]
 
+XHS_VIDEO_ENTRY_SELECTORS = [
+    'text=发布视频笔记',
+    'text=上传视频',
+    'div.publish-card:has-text("发布视频")',
+    'button:has-text("发布视频")',
+    '[role="button"]:has-text("发布视频")',
+]
+
 XHS_LOCAL_PROXY_CANDIDATES = [
     ("127.0.0.1", 7890),
     ("127.0.0.1", 7897),
@@ -219,13 +227,43 @@ def detect_xhs_proxy():
 
 
 async def open_xhs_publish_page(page):
-    """打开小红书发布页；新版入口连接被关闭时回退到旧上传入口。"""
+    """打开小红书视频发布页；优先从创作首页点击真实入口，避免硬编码路由失效。"""
     last_error = None
     try:
         xiaohongshu_logger.info("[-] 正在进入小红书创作服务平台首页...")
         await page.goto("https://creator.xiaohongshu.com/", wait_until="domcontentloaded", timeout=30000)
         await page.wait_for_timeout(1500)
         await dismiss_xhs_tour(page)
+        body_text = await get_xhs_body_text(page)
+        if any(text in body_text for text in XHS_PAGE_BLOCK_TEXTS):
+            await dump_xhs_debug(page, "xhs_home_unavailable")
+            raise RuntimeError("小红书创作首页不可用或账号未进入创作者后台")
+
+        deadline = asyncio.get_running_loop().time() + 10
+        while asyncio.get_running_loop().time() < deadline:
+            for selector in XHS_VIDEO_ENTRY_SELECTORS:
+                try:
+                    entry = page.locator(selector).first
+                    if await entry.count() > 0 and await entry.is_visible(timeout=800):
+                        xiaohongshu_logger.info(f"[-] 正在点击小红书视频发布入口: {selector}")
+                        await entry.click(timeout=5000, force=True)
+                        try:
+                            await page.wait_for_load_state("domcontentloaded", timeout=8000)
+                        except Exception:
+                            pass
+                        await page.wait_for_timeout(2000)
+                        await dismiss_xhs_tour(page)
+                        await page.wait_for_selector(
+                            ",".join(XHS_UPLOAD_INPUT_SELECTORS),
+                            state="attached",
+                            timeout=30000,
+                        )
+                        xiaohongshu_logger.info(f"[+] 小红书视频发布页已就绪: {page.url}")
+                        return page.url
+                except Exception as exc:
+                    last_error = exc
+                    xiaohongshu_logger.warning(f"[!] 小红书视频发布入口点击失败: {selector}，原因: {exc}")
+            await page.wait_for_timeout(500)
     except Exception as exc:
         xiaohongshu_logger.warning(f"[!] 小红书首页预热失败，将继续尝试发布页: {exc}")
 
@@ -241,7 +279,7 @@ async def open_xhs_publish_page(page):
             body_text = await get_xhs_body_text(page)
             if any(text in body_text for text in XHS_PAGE_BLOCK_TEXTS):
                 await dump_xhs_debug(page, "xhs_publish_page_unavailable")
-                raise RuntimeError("小红书发布页不可用，请重新扫码绑定小红书账号后再发布")
+                raise RuntimeError("小红书发布页入口不可用，当前页面返回不存在或未授权提示")
             await page.wait_for_selector(
                 ",".join(XHS_UPLOAD_INPUT_SELECTORS),
                 state="attached",
