@@ -73,6 +73,7 @@ class ProxyIP(BaseModel):
     # 时间戳
     last_used_at: Optional[datetime] = Field(None, description="最后使用时间")
     last_check_at: Optional[datetime] = Field(None, description="最后检测时间")
+    last_check_error: Optional[str] = Field(None, description="最近一次检测失败原因")
     created_at: datetime = Field(default_factory=datetime.now, description="创建时间")
     updated_at: datetime = Field(default_factory=datetime.now, description="更新时间")
     

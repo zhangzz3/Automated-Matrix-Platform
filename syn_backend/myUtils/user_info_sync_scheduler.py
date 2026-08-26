@@ -70,6 +70,7 @@ class UserInfoSyncScheduler:
                 validator.validate_cookie_fast(
                     account.get("platform"),
                     account_file=account.get("cookie_file"),
+                    account_id=account.get("account_id"),
                     fallback=False,
                 )
             )

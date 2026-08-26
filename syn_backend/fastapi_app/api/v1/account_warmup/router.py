@@ -260,7 +260,20 @@ async def _verify_warmup_browser_outbound_ip(
 
     detail = "；".join(errors[-2:])
     if network.get("mode") == "bound_proxy":
-        raise RuntimeError(f"{platform_label}账号绑定代理的浏览器出口验证失败，已停止且不会改用本机直连：{detail}")
+        failure_reason = f"{platform_label}浏览器出口验证失败：{detail}"
+        ip_id = str(network.get("ip_id") or "").strip()
+        if ip_id:
+            try:
+                get_ip_pool_service().mark_ip_failed(ip_id, failure_reason)
+            except Exception as exc:
+                logger.exception(
+                    f"[AccountWarmup] failed to mark proxy IP as failed "
+                    f"record={record_id} ip_id={ip_id}: {exc}"
+                )
+        raise RuntimeError(
+            f"{platform_label}账号绑定IP已失效，养号已停止且不会改用本机直连，"
+            f"请更换或重新检测IP：{detail}"
+        )
     logger.warning(
         f"[AccountWarmup] {platform} outbound check unavailable record={record_id} "
         f"mode={network.get('mode')}: {detail}"
@@ -824,6 +837,7 @@ def _platform_accounts(platforms: Optional[set[str]] = None) -> List[Dict[str, A
             "account_id": account_id,
             "name": _account_display_name(row),
             "user_id": row.get("user_id") or "",
+            "note": row.get("note") or "",
             "cookie_file": row.get("cookie_file") or row.get("cookieFile") or "",
             "avatar": row.get("avatar") or "",
             "status": row.get("status") or "",

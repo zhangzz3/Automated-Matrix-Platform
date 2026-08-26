@@ -262,6 +262,7 @@ class AccountService:
                 validator.validate_cookie_fast(
                     acc.get("platform"),
                     account_file=acc.get("cookie_file"),
+                    account_id=acc.get("account_id"),
                     fallback=fallback,
                 )
                 for acc in sample_accounts

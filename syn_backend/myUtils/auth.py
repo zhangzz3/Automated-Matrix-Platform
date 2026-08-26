@@ -56,16 +56,29 @@ except ImportError:
         pass
 
 
-async def _open_context_with_policy(playwright, platform: str, file_path: Path):
-    account_id = file_path.stem if file_path else None
+async def _open_context_with_policy(
+    playwright,
+    platform: str,
+    file_path: Path,
+    *,
+    account_id: str | None = None,
+    proxy: dict | None = None,
+    disable_proxy: bool = False,
+    ignore_policy_proxy: bool = True,
+):
+    account_id = account_id or (file_path.stem if file_path else None)
+    launch_kwargs = _build_auth_launch_kwargs()
+    if proxy:
+        launch_kwargs["proxy"] = proxy
     return await create_context_with_policy(
         playwright,
         platform=platform,
         account_id=account_id,
         headless=HEADLESS_FLAG,
         storage_state=str(file_path),
-        launch_kwargs=_build_auth_launch_kwargs(),
-        ignore_policy_proxy=True,
+        launch_kwargs=launch_kwargs,
+        disable_proxy=disable_proxy,
+        ignore_policy_proxy=ignore_policy_proxy,
     )
 
 
@@ -624,10 +637,16 @@ async def cookie_auth_bilibili(file_path):
             await _close_context(browser, context)
 
 
-async def cookie_auth_tiktok(file_path):
+async def cookie_auth_tiktok(file_path, account_id: str | None = None, proxy: dict | None = None):
     """Validate TikTok cookie by opening TikTok Studio."""
     async with async_playwright() as p:
-        browser, context, _, _ = await _open_context_with_policy(p, "tiktok", Path(file_path))
+        browser, context, _, _ = await _open_context_with_policy(
+            p,
+            "tiktok",
+            Path(file_path),
+            account_id=account_id,
+            proxy=proxy,
+        )
         page = await context.new_page()
         try:
             await page.goto(

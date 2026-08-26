@@ -301,6 +301,8 @@ class EnrichAccountRequest(BaseModel):
     # None => 使用环境变量 `PLAYWRIGHT_HEADLESS` 的默认值
     headless: bool | None = Field(default=None, description="是否无头模式（None 表示使用 PLAYWRIGHT_HEADLESS）")
     timeout_ms: int = Field(default=30000, description="页面加载超时(ms)")
+    proxy: Dict[str, str] | None = Field(default=None, description="可选，显式 Playwright 代理配置")
+    disable_proxy: bool = Field(default=False, description="是否明确禁用全部代理并使用本机网络")
 
 
 class OpenCreatorCenterRequest(BaseModel):
@@ -1505,6 +1507,7 @@ async def _check_single_account_login_worker(account_id: str, platform: str, coo
     import json
     import random
     from myUtils.cookie_manager import cookie_manager
+    from myUtils.account_network import resolve_account_network
 
     result = {
         "account_id": account_id,
@@ -1556,6 +1559,11 @@ async def _check_single_account_login_worker(account_id: str, platform: str, coo
         from utils.playwright_provider import async_playwright
         from myUtils.playwright_context_factory import create_context_with_policy
 
+        network = resolve_account_network(account_id, account_file=cookie_file, platform=platform)
+        launch_kwargs = _creator_launch_kwargs(prefer_system_chrome=True)
+        if network.get("proxy"):
+            launch_kwargs["proxy"] = network["proxy"]
+
         pw = await async_playwright().start()
         browser, context, _, _ = await create_context_with_policy(
             pw,
@@ -1564,8 +1572,8 @@ async def _check_single_account_login_worker(account_id: str, platform: str, coo
             headless=True,
             storage_state=storage_state,
             force_ephemeral=True,
-            ignore_policy_proxy=True,
-            launch_kwargs=_creator_launch_kwargs(prefer_system_chrome=True),
+            ignore_policy_proxy=bool(network.get("proxy")),
+            launch_kwargs=launch_kwargs,
         )
 
         page = await context.new_page()
@@ -1756,11 +1764,14 @@ async def enrich_account(req: EnrichAccountRequest):
             return JSONResponse(status_code=400, content={"success": False, "error": f"No profile url for platform: {req.platform}"})
 
         from utils.playwright_provider import async_playwright
+        from myUtils.account_network import resolve_account_network
         from myUtils.playwright_context_factory import create_context_with_policy
         import inspect
 
         headless = req.headless if req.headless is not None else _env_bool("PLAYWRIGHT_HEADLESS", True)
         adapter = adapter_class(config={"headless": headless, "account_id": req.account_id})
+        network = resolve_account_network(req.account_id, platform=platform_code)
+        proxy = req.proxy or network.get("proxy")
 
         pw = await async_playwright().start()
         browser = None
@@ -1782,6 +1793,8 @@ async def enrich_account(req: EnrichAccountRequest):
                 }
                 if chrome_executable:
                     launch_kwargs["executable_path"] = chrome_executable
+                if proxy:
+                    launch_kwargs["proxy"] = proxy
                 browser = await pw.chromium.launch(**launch_kwargs)
                 context = await browser.new_context(
                     storage_state=req.storage_state,
@@ -1789,6 +1802,9 @@ async def enrich_account(req: EnrichAccountRequest):
                     locale="en-US",
                 )
             else:
+                launch_kwargs = {"args": ["--no-sandbox"]}
+                if proxy:
+                    launch_kwargs["proxy"] = proxy
                 browser, context, _, _ = await create_context_with_policy(
                     pw,
                     platform=platform_code,
@@ -1796,7 +1812,9 @@ async def enrich_account(req: EnrichAccountRequest):
                     headless=headless,
                     storage_state=req.storage_state,
                     force_ephemeral=bool(req.storage_state),
-                    launch_kwargs={"args": ["--no-sandbox"]},
+                    disable_proxy=req.disable_proxy and not proxy,
+                    ignore_policy_proxy=bool(proxy),
+                    launch_kwargs=launch_kwargs,
                 )
 
             page = await context.new_page()

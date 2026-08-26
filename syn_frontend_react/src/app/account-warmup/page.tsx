@@ -14,6 +14,7 @@ import {
   MessageCircle,
   Play,
   RefreshCw,
+  Search,
   ShieldCheck,
   Sparkles,
   Trash2,
@@ -104,6 +105,7 @@ type WarmupAccount = {
   account_id: string
   name: string
   user_id: string
+  note?: string
   avatar?: string
   status?: string
   platform: WarmupPlatform
@@ -652,6 +654,7 @@ function AccountWarmupPageContent() {
   const [bindingPage, setBindingPage] = useState(1)
   const [startBinding, setStartBinding] = useState("")
   const [selectedStartBindingIds, setSelectedStartBindingIds] = useState<string[]>([])
+  const [startBindingSearch, setStartBindingSearch] = useState("")
   const [personaSearch, setPersonaSearch] = useState("")
   const [personaPage, setPersonaPage] = useState(1)
   const [recordAccountFilter, setRecordAccountFilter] = useState("all")
@@ -867,15 +870,30 @@ function AccountWarmupPageContent() {
     return Object.entries(map).sort(([a], [b]) => a.localeCompare(b))
   }, [unboundAccounts])
 
-  const groupedBindings = useMemo(() => {
+  const filteredStartBindings = useMemo(() => {
+    const keyword = startBindingSearch.trim().toLowerCase()
+    if (!keyword) return bindings
+
+    return bindings.filter((binding) =>
+      [
+        binding.account?.name,
+        binding.account_name,
+        binding.account?.user_id,
+        binding.account_id,
+        binding.account?.note,
+      ].some((value) => String(value || "").toLowerCase().includes(keyword)),
+    )
+  }, [bindings, startBindingSearch])
+
+  const groupedStartBindings = useMemo(() => {
     const map: Record<string, Binding[]> = {}
-    for (const b of bindings) {
+    for (const b of filteredStartBindings) {
       const p = b.platform || "other"
       if (!map[p]) map[p] = []
       map[p].push(b)
     }
     return Object.entries(map).sort(([a], [b]) => a.localeCompare(b))
-  }, [bindings])
+  }, [filteredStartBindings])
   const bindingPageSize = 10
   const bindingTotalPages = Math.max(1, Math.ceil(bindings.length / bindingPageSize))
   const safeBindingPage = Math.min(bindingPage, bindingTotalPages)
@@ -1707,6 +1725,15 @@ function AccountWarmupPageContent() {
                   <DialogTitle>选择账号</DialogTitle>
                   <DialogDescription>选择本次要执行自动辅助的账号，运行中的账号不可重复启动。</DialogDescription>
                 </DialogHeader>
+                <div className="relative">
+                  <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-white/40" />
+                  <Input
+                    value={startBindingSearch}
+                    onChange={(event) => setStartBindingSearch(event.target.value)}
+                    placeholder="搜索账号名称、账号 ID 或备注"
+                    className="pl-9"
+                  />
+                </div>
                 <div className="rounded-md border border-white/10 bg-white/[0.03]">
                   <div className="flex items-center justify-between border-b border-white/10 px-3 py-2 text-xs text-white/55">
                     <span>已选择 {selectedStartBindings.length} / {bindings.length} 个账号</span>
@@ -1739,7 +1766,7 @@ function AccountWarmupPageContent() {
                     </div>
                   </div>
                   <div className="max-h-[52vh] divide-y divide-white/10 overflow-auto">
-                    {groupedBindings.map(([platform, bindingList]) => (
+                    {groupedStartBindings.map(([platform, bindingList]) => (
                       <div key={platform}>
                         <div className="sticky top-0 bg-black/60 px-3 py-1.5 text-xs font-medium text-white/50">
                           {platformLabel(platform)}
@@ -1772,6 +1799,9 @@ function AccountWarmupPageContent() {
                     ))}
                     {bindings.length === 0 && (
                       <div className="px-3 py-8 text-center text-sm text-white/45">请先关联账号与人设</div>
+                    )}
+                    {bindings.length > 0 && filteredStartBindings.length === 0 && (
+                      <div className="px-3 py-8 text-center text-sm text-white/45">未找到匹配的账号</div>
                     )}
                   </div>
                 </div>

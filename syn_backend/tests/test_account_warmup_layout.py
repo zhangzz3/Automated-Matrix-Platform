@@ -1,6 +1,7 @@
 import unittest
+from unittest.mock import patch
 
-from fastapi_app.api.v1.account_warmup.router import _warmup_layout_profile
+from fastapi_app.api.v1.account_warmup.router import _platform_accounts, _warmup_layout_profile
 
 
 class AccountWarmupLayoutProfileTests(unittest.TestCase):
@@ -31,6 +32,25 @@ class AccountWarmupLayoutProfileTests(unittest.TestCase):
         self.assertEqual(profile["name"], "compact")
         self.assertEqual(profile["width"], 1280.0)
         self.assertEqual(profile["height"], 720.0)
+
+    def test_platform_accounts_keeps_account_note_for_warmup_search(self):
+        rows = [
+            {
+                "account_id": "tiktok-001",
+                "platform": "tiktok",
+                "name": "账号名称",
+                "user_id": "platform-user-001",
+                "note": "美妆测试号",
+                "status": "valid",
+                "cookie_file": "tiktok_001.json",
+            }
+        ]
+        with patch("fastapi_app.api.v1.account_warmup.router.cookie_manager.list_flat_accounts", return_value=rows):
+            accounts = _platform_accounts({"tiktok"})
+
+        self.assertEqual(len(accounts), 1)
+        self.assertEqual(accounts[0]["name"], "账号名称")
+        self.assertEqual(accounts[0]["note"], "美妆测试号")
 
 
 if __name__ == "__main__":

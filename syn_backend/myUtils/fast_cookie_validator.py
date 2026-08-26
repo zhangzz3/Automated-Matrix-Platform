@@ -5,11 +5,13 @@ import json
 import os
 import tempfile
 import time
-from urllib.parse import urlencode, urlparse
+from urllib.parse import quote, urlencode, urlparse
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
+
+from myUtils.account_network import resolve_account_network
 
 
 DEFAULT_UA = os.getenv(
@@ -514,6 +516,9 @@ class FastCookieValidator:
         account_file: Optional[str],
         cookie_data: Any,
         domain_filter: Optional[str],
+        *,
+        account_id: Optional[str] = None,
+        proxy: Optional[Dict[str, str]] = None,
     ) -> Optional[Dict[str, Any]]:
         try:
             auth = importlib.import_module("myUtils.auth")
@@ -551,7 +556,16 @@ class FastCookieValidator:
             handler = fn_map.get(platform_name)
             if not handler:
                 return None
-            result = await run_playwright_task(handler(file_path))
+            if platform_name == "tiktok":
+                result = await run_playwright_task(
+                    handler(
+                        file_path,
+                        account_id=account_id,
+                        proxy=proxy,
+                    )
+                )
+            else:
+                result = await run_playwright_task(handler(file_path))
             if isinstance(result, dict):
                 return result
             return None
@@ -566,6 +580,7 @@ class FastCookieValidator:
         account_file: Optional[str] = None,
         cookie_data: Any = None,
         *,
+        account_id: Optional[str] = None,
         timeout: float = 3.0,
         include_raw: bool = False,
         fallback: Optional[bool] = None,
@@ -582,7 +597,15 @@ class FastCookieValidator:
 
         if platform_name == "tiktok":
             start = time.monotonic()
-            result = await self._fallback_playwright(platform_name, account_file, cookie_data, ".tiktok.com")
+            network = resolve_account_network(account_id, account_file=account_file, platform=platform_name)
+            result = await self._fallback_playwright(
+                platform_name,
+                account_file,
+                cookie_data,
+                ".tiktok.com",
+                account_id=network.get("account_id") or account_id,
+                proxy=network.get("proxy"),
+            )
             elapsed_ms = int((time.monotonic() - start) * 1000)
             if result:
                 status = result.get("status") or "error"
@@ -633,6 +656,21 @@ class FastCookieValidator:
         json_body = conf.get("json")
         note: Optional[str] = None
         source = "http"
+        network = resolve_account_network(account_id, account_file=account_file, platform=platform_name)
+        proxy = network.get("proxy") if isinstance(network, dict) else None
+        proxy_url = None
+        if isinstance(proxy, dict):
+            server = str(proxy.get("server") or "").strip()
+            if server:
+                username = str(proxy.get("username") or "").strip()
+                password = str(proxy.get("password") or "").strip()
+                if username or password:
+                    proxy_url = server
+                    if "://" in proxy_url:
+                        scheme, rest = proxy_url.split("://", 1)
+                        proxy_url = f"{scheme}://{quote(username)}:{quote(password)}@{rest}"
+                else:
+                    proxy_url = server
 
         def _preview(response: httpx.Response) -> str:
             try:
@@ -655,7 +693,12 @@ class FastCookieValidator:
 
         start = time.monotonic()
         try:
-            async with httpx.AsyncClient(timeout=timeout, follow_redirects=True, trust_env=False) as client:
+            async with httpx.AsyncClient(
+                timeout=timeout,
+                follow_redirects=True,
+                trust_env=False,
+                proxy=proxy_url,
+            ) as client:
                 resp = await _send(client, headers)
                 text_preview = _preview(resp)
 
@@ -688,7 +731,12 @@ class FastCookieValidator:
             elapsed_ms = int((time.monotonic() - start) * 1000)
             if use_fallback:
                 fallback_result = await self._fallback_playwright(
-                    platform_name, account_file, cookie_data, domain_filter
+                    platform_name,
+                    account_file,
+                    cookie_data,
+                    domain_filter,
+                    account_id=network.get("account_id") or account_id,
+                    proxy=network.get("proxy"),
                 )
                 if fallback_result:
                     status = fallback_result.get("status") or "error"
@@ -731,7 +779,12 @@ class FastCookieValidator:
         if resp.status_code >= 400:
             if use_fallback:
                 fallback_result = await self._fallback_playwright(
-                    platform_name, account_file, cookie_data, domain_filter
+                    platform_name,
+                    account_file,
+                    cookie_data,
+                    domain_filter,
+                    account_id=network.get("account_id") or account_id,
+                    proxy=network.get("proxy"),
                 )
                 if fallback_result:
                     return _wrap_fallback_result(fallback_result)

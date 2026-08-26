@@ -9,6 +9,7 @@ import sys
 import os
 from loguru import logger
 
+from myUtils.account_network import resolve_account_network
 from myUtils.cookie_persistence import atomic_write_json, restore_json_backup
 
 # 添加父目录到 Python 路径
@@ -594,20 +595,27 @@ class CookieManager:
             import httpx
 
             worker_base_url = os.environ.get("PLAYWRIGHT_WORKER_URL", "http://127.0.0.1:7001").rstrip("/")
+            account_id = str(account.get("account_id") or "").strip()
+            network = resolve_account_network(account_id or None, account_file=cookie_file, platform=platform)
             try:
                 from config.conf import PLAYWRIGHT_HEADLESS
                 desired_headless = bool(PLAYWRIGHT_HEADLESS)
             except Exception:
                 desired_headless = True
 
+            payload = {
+                "platform": self._normalize_platform(platform),
+                "storage_state": storage_state,
+                "headless": desired_headless,
+                "account_id": account_id or account.get("account_id"),
+            }
+            if network.get("proxy"):
+                payload["proxy"] = network["proxy"]
+                payload["disable_proxy"] = False
+
             resp = httpx.post(
                 f"{worker_base_url}/account/enrich",
-                json={
-                    "platform": self._normalize_platform(platform),
-                    "storage_state": storage_state,
-                    "headless": desired_headless,
-                    "account_id": account.get("account_id"),
-                },
+                json=payload,
                 timeout=30.0,
             )
             if resp.status_code >= 400:

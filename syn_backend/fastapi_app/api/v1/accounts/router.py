@@ -28,6 +28,7 @@ from ....core.logger import logger
 from ....core.exceptions import NotFoundException, BadRequestException
 from .tools import router as tools_router
 from myUtils.cookie_manager import cookie_manager
+from myUtils.cookie_persistence import atomic_write_json
 from platforms.path_utils import resolve_cookie_file
 
 _PLATFORM_PROFILE_URLS = {
@@ -386,6 +387,100 @@ async def get_creator_center_data(account_id: str):
     except Exception as e:
         logger.error(f"获取创作中心数据失败: {e}")
         raise HTTPException(status_code=500, detail=str(e))
+
+
+def _persist_tiktok_avatar_refresh(
+    account_id: str,
+    cookie_path: Path,
+    storage_state: Dict[str, Any],
+    avatar: str,
+) -> bool:
+    """Persist a newly collected TikTok avatar without replacing other account fields."""
+    normalized_avatar = str(avatar or "").strip()
+    parsed_avatar = urlparse(normalized_avatar)
+    if parsed_avatar.scheme not in {"http", "https"} or not parsed_avatar.netloc:
+        raise BadRequestException("TikTok 返回的头像地址无效，未覆盖原头像")
+
+    existing_user_info = storage_state.get("user_info")
+    current_avatar = (
+        str(existing_user_info.get("avatar") or "").strip()
+        if isinstance(existing_user_info, dict)
+        else ""
+    )
+    changed = current_avatar != normalized_avatar
+    if not changed:
+        return False
+
+    user_info = storage_state.get("user_info")
+    if not isinstance(user_info, dict):
+        user_info = {}
+        storage_state["user_info"] = user_info
+    user_info["avatar"] = normalized_avatar
+
+    if not cookie_manager.update_account(account_id, avatar=normalized_avatar):
+        raise NotFoundException(f"账号不存在或头像更新失败: {account_id}")
+    atomic_write_json(cookie_path, storage_state)
+    return True
+
+
+@router.post("/{account_id}/tiktok-avatar/refresh", response_model=Response[dict])
+async def refresh_tiktok_avatar(account_id: str):
+    """Refresh a broken TikTok avatar after a successful manual login check."""
+    try:
+        account = cookie_manager.get_account_by_id(account_id)
+        if not account:
+            raise NotFoundException(f"账号不存在: {account_id}")
+
+        platform = (account.get("platform") or "").strip().lower()
+        if platform != "tiktok":
+            raise BadRequestException("仅支持刷新 TikTok 账号头像")
+
+        cookie_file = account.get("cookie_file") or account.get("cookieFile")
+        if not cookie_file:
+            raise BadRequestException("该账号缺少 Cookie 文件，无法刷新头像")
+
+        cookie_path = Path(resolve_cookie_file(cookie_file))
+        if not cookie_path.is_file():
+            raise BadRequestException("该账号 Cookie 文件不存在，无法刷新头像")
+
+        try:
+            storage_state = json.loads(cookie_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise BadRequestException("该账号 Cookie 文件无法读取，无法刷新头像") from exc
+        if not isinstance(storage_state, dict) or not isinstance(storage_state.get("cookies"), list):
+            raise BadRequestException("该账号 Cookie 数据无效，无法刷新头像")
+
+        from config.conf import PLAYWRIGHT_HEADLESS
+        from playwright_worker.client import get_worker_client
+
+        data = await get_worker_client().enrich_account(
+            platform="tiktok",
+            storage_state=storage_state,
+            account_id=account_id,
+            headless=bool(PLAYWRIGHT_HEADLESS),
+        )
+        avatar = str((data or {}).get("avatar") or "").strip()
+        if not avatar:
+            return Response(success=True, data={
+                "updated": False,
+                "avatar": account.get("avatar") or "",
+                "reason": "TikTok 页面未返回头像，已保留原头像",
+            })
+
+        updated = _persist_tiktok_avatar_refresh(account_id, cookie_path, storage_state, avatar)
+        return Response(success=True, data={
+            "updated": updated,
+            "avatar": avatar,
+            "source": "tiktok_studio",
+        })
+
+    except NotFoundException as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except BadRequestException as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        logger.error(f"刷新 TikTok 账号头像失败: {e}")
+        raise HTTPException(status_code=500, detail="刷新 TikTok 账号头像失败")
 
 
 @router.post("/{account_id}/creator-center/open", response_model=Response[dict])

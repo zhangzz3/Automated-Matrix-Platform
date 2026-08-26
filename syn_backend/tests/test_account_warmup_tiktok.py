@@ -290,12 +290,17 @@ class TikTokWarmupActionTests(unittest.IsolatedAsyncioTestCase):
         browser = MagicMock()
         browser.new_context = AsyncMock(return_value=verification_context)
 
-        with self.assertRaisesRegex(RuntimeError, "不会改用本机直连"):
-            await warmup._verify_tiktok_browser_outbound_ip(
-                browser,
-                {"mode": "bound_proxy", "ip_id": "ip-1"},
-                "record-1",
-            )
+        ip_service = MagicMock()
+        with patch.object(warmup, "get_ip_pool_service", return_value=ip_service):
+            with self.assertRaisesRegex(RuntimeError, "绑定IP已失效.*不会改用本机直连"):
+                await warmup._verify_tiktok_browser_outbound_ip(
+                    browser,
+                    {"mode": "bound_proxy", "ip_id": "ip-1"},
+                    "record-1",
+                )
+
+        ip_service.mark_ip_failed.assert_called_once()
+        self.assertEqual(ip_service.mark_ip_failed.call_args.args[0], "ip-1")
 
         self.assertEqual(check_page.goto.await_count, 3)
         self.assertEqual(verification_context.new_page.await_count, 3)

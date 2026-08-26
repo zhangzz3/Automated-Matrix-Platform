@@ -936,6 +936,7 @@ export default function CommentRepliesPage() {
                       <div className="space-y-2 p-3">
                         <p className="line-clamp-2 min-h-10 text-sm font-medium text-white">{group.title}</p>
                         <p className="truncate text-xs text-white/45">{group.accountName}</p>
+                        <p className="break-all text-[11px] leading-4 text-white/40">作品 ID：{group.videoId}</p>
                         <div className="flex flex-wrap gap-1.5 text-xs text-white/55">
                           <span>{groupComments.length} 条</span>
                           <span>一级 {groupComments.filter((comment) => (comment.comment_level || 1) <= 1).length}</span>

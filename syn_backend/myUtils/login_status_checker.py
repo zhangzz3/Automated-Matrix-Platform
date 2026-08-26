@@ -14,6 +14,7 @@ from typing import Optional, Dict, Any
 from loguru import logger
 
 import httpx
+from myUtils.account_network import resolve_account_network
 from myUtils.cookie_manager import cookie_manager
 
 
@@ -130,6 +131,7 @@ class LoginStatusChecker:
 
         # 调用 Playwright Worker 的 /creator/open 接口
         try:
+            network = resolve_account_network(account_id, account_file=cookie_file, platform=platform)
             async with httpx.AsyncClient(timeout=60.0) as client:
                 payload = {
                     "platform": platform,
@@ -138,6 +140,9 @@ class LoginStatusChecker:
                     "headless": True,  # 无头模式
                     "keep_alive": False,  # 检查完立即关闭
                 }
+                if network.get("proxy"):
+                    payload["proxy"] = network["proxy"]
+                    payload["disable_proxy"] = False
 
                 logger.info(f"[LoginStatusChecker] 调用 Playwright Worker 检查 {platform} 账号: {account_id}")
 

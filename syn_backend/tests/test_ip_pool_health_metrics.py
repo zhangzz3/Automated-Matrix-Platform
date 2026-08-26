@@ -5,7 +5,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import AsyncMock, patch
 
-from fastapi_app.models.ip_pool import IPProtocol, ProxyIP
+from fastapi_app.models.ip_pool import IPProtocol, IPStatus, ProxyIP
 from fastapi_app.api.v1.ip_pool.router import _public_ip
 from fastapi_app.services.ip_pool_service import IPPoolService
 
@@ -151,6 +151,22 @@ class IPPoolHealthMetricsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(proxy.success_count, 0)
         self.assertEqual(proxy.fail_count, 1)
         self.assertEqual(proxy.success_rate, 0.0)
+
+    def test_mark_ip_failed_persists_failure_details(self):
+        proxy = ProxyIP(ip="192.0.2.10", port=8080, protocol=IPProtocol.HTTP)
+        self.service.ips[proxy.id] = proxy
+
+        with patch.object(self.service, "_save_ips") as save_ips:
+            marked = self.service.mark_ip_failed(proxy.id, "TikTok浏览器出口验证失败")
+
+        self.assertTrue(marked)
+        self.assertEqual(proxy.status, IPStatus.FAILED)
+        self.assertEqual(proxy.fail_count, 1)
+        self.assertEqual(proxy.last_check_error, "TikTok浏览器出口验证失败")
+        self.assertIsNotNone(proxy.last_check_at)
+        self.assertIsNotNone(proxy.updated_at)
+        save_ips.assert_called_once_with()
+        self.assertFalse(self.service.mark_ip_failed("missing-ip", "unavailable"))
 
     async def test_direct_connection_is_not_included_in_proxy_health_metrics(self):
         direct = ProxyIP(ip="127.0.0.1", port=0, protocol=IPProtocol.DIRECT)

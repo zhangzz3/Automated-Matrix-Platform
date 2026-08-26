@@ -70,7 +70,12 @@ async def fix_and_validate_accounts():
 
         # 验证Cookie
         try:
-            result = await validator.validate_cookie_fast(platform_code, cookie_file, timeout=10)
+            result = await validator.validate_cookie_fast(
+                platform_code,
+                cookie_file,
+                account_id=account_id,
+                timeout=10,
+            )
             status = result.get("status")
 
             if status == "valid":

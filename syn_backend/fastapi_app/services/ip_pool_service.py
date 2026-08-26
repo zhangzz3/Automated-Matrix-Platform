@@ -284,6 +284,24 @@ class IPPoolService:
             self.ips[ip_id].status = status
             self.ips[ip_id].updated_at = datetime.now()
             self._save_ips()
+
+    def mark_ip_failed(self, ip_id: str, reason: str = "") -> bool:
+        """Mark a proxy as failed after a live consumer cannot use it."""
+        ip = self.ips.get(ip_id)
+        if not ip:
+            return False
+
+        now = datetime.now()
+        ip.status = IPStatus.FAILED
+        ip.last_check_at = now
+        ip.last_check_error = str(reason or "代理出口验证失败")[:1000]
+        ip.fail_count += 1
+        ip.updated_at = now
+        self._save_ips()
+        logger.warning(
+            f"IP {ip.ip}:{ip.port} 已标记为失效: {ip.last_check_error}"
+        )
+        return True
     
     def bind_account_to_ip(self, ip_id: str, account_id: str) -> bool:
         """绑定账号到IP"""

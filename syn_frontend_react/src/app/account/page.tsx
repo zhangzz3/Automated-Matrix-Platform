@@ -74,16 +74,6 @@ export default function AccountPage() {
   )
 }
 
-const platformTypeMap: Record<PlatformKey, string> = {
-  all: "3",
-  kuaishou: "4",
-  douyin: "3",
-  channels: "2",
-  xiaohongshu: "1",
-  bilibili: "5",
-  tiktok: "6",
-}
-
 const statusMap: Record<string, { label: string; variant: "default" | "secondary" | "destructive" | "outline" }> = {
   正常: { label: "正常", variant: "secondary" },
   valid: { label: "正常", variant: "secondary" },
@@ -106,6 +96,7 @@ loginStatusMap.error = { label: "检测失败", variant: "destructive" }
 interface AccountFormState {
   id?: string
   name: string
+  note: string
   platform: PlatformKey
 }
 
@@ -143,10 +134,11 @@ function AccountPageContent() {
   const [isSyncing, setIsSyncing] = useState(false)
   const [isStatusChecking, setIsStatusChecking] = useState(false)
   const [dialogOpen, setDialogOpen] = useState(false)
-  const [formState, setFormState] = useState<AccountFormState>({ name: "", platform: "kuaishou" })
+  const [formState, setFormState] = useState<AccountFormState>({ name: "", note: "", platform: "kuaishou" })
   const [bindingStatus, setBindingStatus] = useState<"idle" | "pending" | "code" | "success" | "error">("idle")
   const [qrImage, setQrImage] = useState<string | null>(null)
   const [loginMessage, setLoginMessage] = useState("")
+  const [brokenAvatarIds, setBrokenAvatarIds] = useState<Set<string>>(() => new Set())
   const { toast } = useToast()
   const keywordInputRef = useRef<HTMLInputElement | null>(null)
   const pollIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null)
@@ -210,12 +202,14 @@ function AccountPageContent() {
   }, [searchParams])
 
   const filteredAccounts = useMemo(() => {
+    const normalizedKeyword = keyword.trim().toLowerCase()
     return accounts.filter((account) => {
       const matchTab = activeTab === "all" || account.platform === activeTab
       const matchKeyword =
-        !keyword ||
-        account.name.toLowerCase().includes(keyword.toLowerCase()) ||
-        account.id.toLowerCase().includes(keyword.toLowerCase())
+        !normalizedKeyword ||
+        [account.name, account.id, account.user_id, account.note].some((value) =>
+          String(value || "").toLowerCase().includes(normalizedKeyword),
+        )
       return matchTab && matchKeyword
     })
   }, [accounts, activeTab, keyword])
@@ -244,7 +238,7 @@ function AccountPageContent() {
   }, [])
 
   const resetDialogState = () => {
-    setFormState({ id: undefined, name: "", platform: "kuaishou" })
+    setFormState({ id: undefined, name: "", note: "", platform: "kuaishou" })
     setBindingStatus("idle")
     setQrImage(null)
   }
@@ -252,8 +246,9 @@ function AccountPageContent() {
   const openEditDialog = (account: Account) => {
     setFormState({
       id: account.id,
-      name: (account as any).note || account.name,
-      platform: account.platform
+      name: account.name,
+      note: account.note || "",
+      platform: account.platform,
     })
     setBindingStatus("success")
     setDialogOpen(true)
@@ -310,9 +305,12 @@ function AccountPageContent() {
       }
 
       const platform = platformMap[formState.platform]
-      const qrRes = await fetch(`/api/v1/auth/qrcode/generate?platform=${platform}&account_id=${encodeURIComponent(loginId)}`, {
+      const qrRes = await fetch(
+        `/api/v1/auth/qrcode/generate?platform=${platform}&account_id=${encodeURIComponent(loginId)}&note=${encodeURIComponent(formState.note)}`,
+        {
         method: 'POST'
-      })
+        },
+      )
 
       let qrData: any = null
       let rawText = ""
@@ -378,7 +376,7 @@ function AccountPageContent() {
 
             setTimeout(() => {
               setDialogOpen(false)
-              setFormState({ id: "", name: "", platform: "kuaishou" })
+              setFormState({ id: "", name: "", note: "", platform: "kuaishou" })
               setBindingStatus("idle")
               toast({
                 variant: "success",
@@ -444,20 +442,15 @@ function AccountPageContent() {
   const handleSaveAccount = async () => {
     if (formState.id) {
       try {
-        const payload = {
-          id: formState.id,
-          type: Number(platformTypeMap[formState.platform]),
-          userName: formState.name,
-        }
         const response = await fetch(`${backendBaseUrl}/api/v1/accounts/${formState.id}`, {
           method: "PATCH",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
-            name: formState.name
+            note: formState.note,
           }),
         })
         if (!response.ok) throw new Error("更新账号失败")
-        toast({ variant: "success", title: "账号信息已更新", description: `${formState.name || '账号'} 已完成修改` })
+        toast({ variant: "success", title: "账号信息已更新", description: `${formState.name || "账号"} 的备注已保存` })
         setDialogOpen(false)
         await refetch()
       } catch (error) {
@@ -518,6 +511,35 @@ function AccountPageContent() {
     }
   }
 
+  const refreshBrokenTikTokAvatar = async (account: Account): Promise<boolean> => {
+    if (account.platform !== "tiktok" || !brokenAvatarIds.has(account.id)) return false
+
+    const response = await fetch(
+      `${backendBaseUrl}/api/v1/accounts/${encodeURIComponent(account.id)}/tiktok-avatar/refresh`,
+      { method: "POST" },
+    )
+    const result = await response.json().catch(() => ({}))
+    if (!response.ok || !result?.success) {
+      throw new Error(result?.detail || result?.message || "TikTok 头像刷新失败")
+    }
+
+    const avatar = String(result?.data?.avatar || "").trim()
+    if (!result?.data?.updated || !avatar) return false
+
+    startTransition(() => {
+      setAccounts((current) => current.map((item) => (
+        item.id === account.id ? { ...item, avatar } : item
+      )))
+      setBrokenAvatarIds((current) => {
+        const next = new Set(current)
+        next.delete(account.id)
+        return next
+      })
+    })
+    await queryClient.invalidateQueries({ queryKey: ["accounts"] })
+    return Boolean(result?.data?.updated)
+  }
+
   // 检查单个账号登录状态
   const checkAccountLoginStatus = async (accountId: string) => {
     try {
@@ -536,6 +558,22 @@ function AccountPageContent() {
 
       if (result.success) {
         applyLoginStatusDetails(result.details)
+        const detail = result.details?.find((item: LoginStatusDetail) => item.account_id === accountId)
+        const account = accounts.find((item) => item.id === accountId)
+        if (detail?.login_status === "logged_in" && account) {
+          try {
+            const updated = await refreshBrokenTikTokAvatar(account)
+            if (updated) {
+              toast({ title: "头像已刷新", description: "已从 TikTok Studio 获取最新头像" })
+            }
+          } catch (refreshError) {
+            toast({
+              variant: "destructive",
+              title: "登录正常，但头像刷新失败",
+              description: refreshError instanceof Error ? refreshError.message : String(refreshError),
+            })
+          }
+        }
         const failedDetail = result.details?.find((item: LoginStatusDetail) => item.login_status === "error")
         if (failedDetail?.error) {
           toast({ variant: "destructive", title: "检测失败", description: failedDetail.error })
@@ -560,15 +598,31 @@ function AccountPageContent() {
       cell: ({ row }) => {
         const originalName = (row.original as any).original_name || row.original.name
         const displayName = originalName || row.original.name
+        const avatarFallback = `https://api.dicebear.com/9.x/identicon/svg?seed=${encodeURIComponent(displayName)}`
+        const avatarBroken = brokenAvatarIds.has(row.original.id)
 
         return (
           <div className="flex items-center gap-3">
-            <img
-              src={row.original.avatar || `https://api.dicebear.com/9.x/identicon/svg?seed=${encodeURIComponent(row.original.name)}`}
-              alt={row.original.name}
-              referrerPolicy="no-referrer"
-              className="h-10 w-10 shrink-0 rounded-full border border-white/10 bg-black object-cover p-0.5"
-            />
+            {avatarBroken ? (
+              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full border border-white/10 bg-black text-sm font-medium text-white/60">
+                {displayName.slice(0, 1).toUpperCase() || "?"}
+              </div>
+            ) : (
+              <img
+                src={row.original.avatar || avatarFallback}
+                alt={row.original.name}
+                referrerPolicy="no-referrer"
+                className="h-10 w-10 shrink-0 rounded-full border border-white/10 bg-black object-cover p-0.5"
+                onError={() => {
+                  setBrokenAvatarIds((current) => {
+                    if (current.has(row.original.id)) return current
+                    const next = new Set(current)
+                    next.add(row.original.id)
+                    return next
+                  })
+                }}
+              />
+            )}
             <div className="flex flex-col">
               <TooltipProvider delayDuration={150}>
                 <Tooltip>
@@ -667,6 +721,7 @@ function AccountPageContent() {
         const loginStatus = (row.original as any).login_status || "unknown"
         const loginConfig = loginStatusMap[loginStatus] || { label: loginStatus, variant: "outline" }
         const accountId = row.original.id
+        const refreshesBrokenTikTokAvatar = row.original.platform === "tiktok" && brokenAvatarIds.has(accountId)
 
         // 所有状态都可点击重新检测
         return (
@@ -674,12 +729,14 @@ function AccountPageContent() {
             <button
               onClick={() => checkAccountLoginStatus(accountId)}
               className="group transition-all"
+              title={refreshesBrokenTikTokAvatar ? "点击检测登录状态并刷新头像" : "点击检测登录状态"}
             >
               <Badge
                 variant={loginConfig.variant as any}
                 className="border-none text-xs cursor-pointer group-hover:ring-2 group-hover:ring-white/20 group-hover:scale-105 transition-all"
               >
                 {loginConfig.label}
+                {refreshesBrokenTikTokAvatar && <RefreshCcw className="ml-1 h-3 w-3" aria-hidden="true" />}
               </Badge>
             </button>
           </div>
@@ -799,8 +856,8 @@ function AccountPageContent() {
                     <Label>备注（可选）</Label>
                     <Input
                       placeholder="为账号添加备注"
-                      value={formState.name}
-                      onChange={(event) => setFormState((prev) => ({ ...prev, name: event.target.value }))}
+                      value={formState.note}
+                      onChange={(event) => setFormState((prev) => ({ ...prev, note: event.target.value }))}
                     />
                   </div>
                   {!formState.id && (
@@ -939,9 +996,24 @@ function AccountPageContent() {
                   const errorCount = allDetails.filter((item) => item.login_status === "error").length
                   const loggedInCount = allDetails.filter((item) => item.login_status === "logged_in").length
                   const expiredCount = allDetails.filter((item) => item.login_status === "session_expired").length
+                  let refreshedAvatarCount = 0
+                  for (const account of accounts) {
+                    const isBrokenTikTokAvatar = account.platform === "tiktok" && brokenAvatarIds.has(account.id)
+                    const isLoggedIn = allDetails.some((item) => (
+                      item.account_id === account.id && item.login_status === "logged_in"
+                    ))
+                    if (!isBrokenTikTokAvatar || !isLoggedIn) continue
+                    try {
+                      if (await refreshBrokenTikTokAvatar(account)) {
+                        refreshedAvatarCount += 1
+                      }
+                    } catch (refreshError) {
+                      console.warn(`Refresh TikTok avatar failed for ${account.id}:`, refreshError)
+                    }
+                  }
                   toast({
                     title: failedBatches || errorCount ? "检测完成，部分账号失败" : "检测完成",
-                    description: `在线 ${loggedInCount} 个，掉线 ${expiredCount} 个，失败 ${errorCount} 个`,
+                    description: `在线 ${loggedInCount} 个，掉线 ${expiredCount} 个，失败 ${errorCount} 个${refreshedAvatarCount ? `，头像已刷新 ${refreshedAvatarCount} 个` : ""}`,
                     variant: failedBatches || errorCount ? "destructive" : "default",
                   })
                 } catch (e) {
@@ -985,7 +1057,7 @@ function AccountPageContent() {
         <div className="flex flex-wrap gap-4">
           <Input
             ref={keywordInputRef}
-            placeholder="输入名称或 ID 搜索..."
+            placeholder="输入名称、账号 ID 或备注搜索..."
             value={keyword}
             onChange={(event) => setKeyword(event.target.value)}
             className="max-w-sm rounded-2xl border-white/10 bg-black text-white placeholder:text-white/40"

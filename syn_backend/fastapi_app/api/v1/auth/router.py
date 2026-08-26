@@ -344,7 +344,8 @@ def _ensure_account_persisted(platform_name: str, account_id: str, account_detai
 @router.post("/qrcode/generate", response_model=QRCodeResponse, summary="Generate login QR code")
 async def generate_qrcode(
     platform: PlatformType = Query(..., description="骞冲彴绫诲瀷"),
-    account_id: str = Query(..., description="璐﹀彿ID")
+    account_id: str = Query(..., description="璐﹀彿ID"),
+    note: str = Query(default="", max_length=500, description="璐﹀彿澶囨敞"),
 ):
     """
     鐢熸垚鐧诲綍浜岀淮鐮?
@@ -378,6 +379,7 @@ async def generate_qrcode(
         login_sessions[session_id] = {
             "platform": platform,
             "account_id": account_id,
+            "note": note.strip(),
             "worker_session_id": session_id,  # Worker 鐨?session ID
             "status": "waiting",
             "created_at": time.time()
@@ -527,6 +529,7 @@ async def poll_login_status(session_id: str = Query(..., description="鐧诲綍�
                         fast_result = await validator.validate_cookie_fast(
                             platform.value.lower(),
                             cookie_data=cookie_data,
+                            account_id=session.get("account_id"),
                             fallback=False,
                         )
                         if fast_result.get('status') == 'valid':
@@ -552,6 +555,7 @@ async def poll_login_status(session_id: str = Query(..., description="鐧诲綍�
                     fast_result = await validator.validate_cookie_fast(
                         platform.value.lower(),
                         cookie_data=cookie_data,
+                        account_id=session.get("account_id"),
                         fallback=False,
                     )
                     if fast_result.get("status") == "valid":
@@ -690,7 +694,7 @@ async def _save_bilibili_login(session: dict, login_data: dict):
             'cookie': cookie_data,
             'user_id': user_info.get("user_id", ""),
             'avatar': user_info.get("avatar", ""),
-            'note': '-'
+            'note': session.get("note") or '-'
         }
         _merge_from_cookie_file(account_details, account_file, "bilibili")
         _reject_invalid_login_identity("bilibili", account_id, account_details)
@@ -762,7 +766,7 @@ async def _save_xiaohongshu_login(session: dict, login_data: dict):
             'cookie': cookie_data,
             'user_id': user_info.get("user_id", ""),
             'avatar': user_info.get("avatar", ""),
-            'note': '-'
+            'note': session.get("note") or '-'
         }
         _merge_from_cookie_file(account_details, account_file, "xiaohongshu")
 
@@ -835,7 +839,7 @@ async def _save_douyin_login(session: dict, login_data: dict):
             'cookie': cookie_data,
             'user_id': user_info.get("user_id", ""),
             'avatar': user_info.get("avatar", ""),
-            'note': '-'
+            'note': session.get("note") or '-'
         }
         _merge_from_cookie_file(account_details, account_file, "douyin")
         _reject_invalid_login_identity("douyin", account_id, account_details)
@@ -901,7 +905,7 @@ async def _save_kuaishou_login(session: dict, login_data: dict):
             'cookie': cookie_data,
             'user_id': user_info.get("user_id", ""),
             'avatar': user_info.get("avatar", ""),
-            'note': '-'
+            'note': session.get("note") or '-'
         }
         _merge_from_cookie_file(account_details, account_file, "kuaishou")
         _reject_invalid_login_identity("kuaishou", account_id, account_details)
@@ -967,7 +971,7 @@ async def _save_tiktok_login(session: dict, login_data: dict):
             "cookie": cookie_data,
             "user_id": user_info.get("user_id", ""),
             "avatar": user_info.get("avatar", ""),
-            "note": "-",
+            "note": session.get("note") or "-",
         }
         _merge_from_cookie_file(account_details, account_file, "tiktok")
         _reject_invalid_login_identity("tiktok", account_id, account_details)
@@ -1031,7 +1035,7 @@ async def _save_tencent_login(session: dict, login_data: dict):
             'cookie': cookie_data,
             'user_id': account_user_id,
             'avatar': user_info.get("avatar", ""),
-            'note': '-'
+            'note': session.get("note") or '-'
         }
         _merge_from_cookie_file(account_details, account_file, "channels")
         _reject_invalid_login_identity("channels", account_id, account_details)
