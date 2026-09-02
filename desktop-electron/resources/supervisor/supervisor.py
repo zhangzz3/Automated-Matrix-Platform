@@ -36,8 +36,9 @@ _SUPERVISOR_DIR = Path(__file__).resolve().parent
 if str(_SUPERVISOR_DIR) not in sys.path:
     sys.path.insert(0, str(_SUPERVISOR_DIR))
 
-_LOGS_DIR = Path("logs")
-_LOGS_DIR.mkdir(exist_ok=True)
+_DATA_DIR = Path(os.environ["SYNAPSE_DATA_DIR"]) if os.environ.get("SYNAPSE_DATA_DIR") else None
+_LOGS_DIR = _DATA_DIR / "logs" / "supervisor" if _DATA_DIR else Path("logs")
+_LOGS_DIR.mkdir(parents=True, exist_ok=True)
 _LOG_FORMATTER = logging.Formatter("[%(asctime)s] [%(levelname)s] %(message)s")
 
 _stream_handler = logging.StreamHandler(sys.stdout)
@@ -97,8 +98,8 @@ class ProcessManager:
                 pass
             old_handler.close()
 
-        logs_dir = Path("logs")
-        logs_dir.mkdir(exist_ok=True)
+        logs_dir = _LOGS_DIR
+        logs_dir.mkdir(parents=True, exist_ok=True)
         handler = RotatingFileHandler(
             logs_dir / f"{name}.log",
             maxBytes=LOG_MAX_BYTES,
@@ -553,6 +554,7 @@ class Supervisor:
         env["PYTHONUTF8"] = "1"
         env["PYTHONIOENCODING"] = "utf-8"
         env["PYTHONNOUSERSITE"] = "1"
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
         env["PYTHONPATH"] = self._build_pythonpath(
             self.backend_dir,
             self.synenv_site_packages,
@@ -560,6 +562,15 @@ class Supervisor:
         )
         env["PLAYWRIGHT_BROWSERS_PATH"] = str(self.browsers_dir)
         env["PLAYWRIGHT_AUTO_INSTALL"] = "0"
+        data_dir = env.get("SYNAPSE_DATA_DIR")
+        if data_dir:
+            chrome_log_dir = Path(data_dir) / "logs"
+            chrome_log_dir.mkdir(parents=True, exist_ok=True)
+            env["CHROME_LOG_FILE"] = str(chrome_log_dir / "chromium.log")
+            env["SYNAPSE_DATA_DIR"] = str(Path(data_dir).resolve())
+            env["SYNAPSE_DATABASE_PATH"] = str(
+                Path(env["SYNAPSE_DATA_DIR"]) / "db" / "database.db"
+            )
         env["PLAYWRIGHT_HEADLESS"] = (
             "true" if isinstance(browser_headless, bool) and browser_headless else
             "false" if isinstance(browser_headless, bool) else

@@ -34,7 +34,7 @@ try:
     from config.conf import PLAYWRIGHT_HEADLESS
     from fastapi_app.core.timezone_utils import now_beijing_naive
 except ImportError:
-    DB_PATH = BASE_DIR / os.getenv("DB_PATH_REL", "db/database.db")
+    DB_PATH = runtime_database_path()
     PLAYWRIGHT_HEADLESS = True  # Default to headless if config missing
     # Fallback timezone helper
     from datetime import datetime as dt
@@ -49,6 +49,7 @@ from myUtils.analytics_db import (
 from myUtils.functional_route_manager import functional_route_manager
 from myUtils.cookie_manager import cookie_manager
 from myUtils.tikhub_client import get_tikhub_client, TikHubClient
+from utils.runtime_paths import runtime_database_path, runtime_logs_dir
 
 WAIT_TIMEOUT = int(os.getenv("COLLECT_WAIT_MS", "45000"))
 HEADLESS = PLAYWRIGHT_HEADLESS
@@ -58,6 +59,7 @@ DEFAULT_UA = os.getenv(
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
     "Chrome/120.0.0.0 Safari/537.36",
 )
+LOG_DIR = runtime_logs_dir()
 
 LOCAL_PROXY_CANDIDATES = [
     ("127.0.0.1", 7890),
@@ -1518,7 +1520,7 @@ class VideoDataCollector:
                     await page.wait_for_selector(".video-item, .works-manage", timeout=WAIT_TIMEOUT)
                 except PlaywrightTimeoutError:
                     try:
-                        debug_path = BASE_DIR / "logs" / f"kuaishou_collect_timeout_{int(datetime.now().timestamp())}.png"
+                        debug_path = LOG_DIR / f"kuaishou_collect_timeout_{int(datetime.now().timestamp())}.png"
                         await page.screenshot(path=str(debug_path), full_page=True)
                     except Exception:
                         pass
@@ -1829,14 +1831,14 @@ class VideoDataCollector:
 
             except PlaywrightTimeoutError:
                 try:
-                    await page.screenshot(path=BASE_DIR / "logs" / f"xhs_collect_timeout_{now_beijing_naive().strftime('%Y%m%d_%H%M%S')}.png")
+                    await page.screenshot(path=LOG_DIR / f"xhs_collect_timeout_{now_beijing_naive().strftime('%Y%m%d_%H%M%S')}.png")
                 except Exception:
                     pass
                 return {"success": False, "error": "Timeout waiting for content list (login expired or layout changed)"}
             except Exception as e:  # noqa: BLE001
                 print(f"[XHS] Collect failed: {e}")
                 try:
-                    await page.screenshot(path=BASE_DIR / "logs" / f"xhs_collect_error_{now_beijing_naive().strftime('%Y%m%d_%H%M%S')}.png")
+                    await page.screenshot(path=LOG_DIR / f"xhs_collect_error_{now_beijing_naive().strftime('%Y%m%d_%H%M%S')}.png")
                 except Exception:
                     pass
                 return {"success": False, "error": str(e)}
@@ -2093,14 +2095,14 @@ class VideoDataCollector:
 
             except PlaywrightTimeoutError:
                 try:
-                    await page.screenshot(path=BASE_DIR / "logs" / f"douyin_timeout_{now_beijing_naive().strftime('%Y%m%d_%H%M%S')}.png")
+                    await page.screenshot(path=LOG_DIR / f"douyin_timeout_{now_beijing_naive().strftime('%Y%m%d_%H%M%S')}.png")
                 except Exception:
                     pass
                 return {"success": False, "error": "Timeout waiting for video list (login expired or layout changed)"}
             except Exception as e:  # noqa: BLE001
                 print(f"[Douyin] Collect failed: {e}")
                 try:
-                    await page.screenshot(path=BASE_DIR / "logs" / f"douyin_error_{now_beijing_naive().strftime('%Y%m%d_%H%M%S')}.png")
+                    await page.screenshot(path=LOG_DIR / f"douyin_error_{now_beijing_naive().strftime('%Y%m%d_%H%M%S')}.png")
                 except Exception:
                     pass
                 return {"success": False, "error": str(e)}

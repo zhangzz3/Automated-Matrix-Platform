@@ -71,7 +71,7 @@ async def data_publish_status():
 
 
 def _db_path() -> Path:
-    return Path(settings.BASE_DIR) / "db" / "database.db"
+    return Path(settings.DATABASE_PATH)
 
 
 def _get_data_crawler_service():

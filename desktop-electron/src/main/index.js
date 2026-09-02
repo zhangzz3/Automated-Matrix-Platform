@@ -529,6 +529,7 @@ class SynapseApp {
     return {
       ...baseEnv,
       PYTHONNOUSERSITE: '1',
+      PYTHONDONTWRITEBYTECODE: '1',
       PYTHONPATH: [sitePackagesPath, ...existing].join(path.delimiter)
     };
   }
@@ -1683,6 +1684,10 @@ class SynapseApp {
       env.SYNAPSE_DATA_DIR = dataDir;
       log.info('  - SYNAPSE_DATA_DIR:', dataDir);
     }
+    const runtimeLogsDir = path.join(env.SYNAPSE_DATA_DIR, 'logs');
+    fs.mkdirSync(runtimeLogsDir, { recursive: true });
+    env.CHROME_LOG_FILE = path.join(runtimeLogsDir, 'chromium.log');
+    env.SYNAPSE_DATABASE_PATH = path.join(env.SYNAPSE_DATA_DIR, 'db', 'database.db');
     if (!env.PLAYWRIGHT_AUTO_INSTALL) {
       env.PLAYWRIGHT_AUTO_INSTALL = this.isDev ? '1' : '0';
     }

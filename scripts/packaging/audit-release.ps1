@@ -64,7 +64,8 @@ function Test-PersistentUserDataPolicy {
         ("app.setName('" + $productNameExpected + "')"),
         "app.getPath('userData')",
         "path.join(userDataDir, 'data')",
-        "env.SYNAPSE_DATA_DIR = dataDir"
+        "env.SYNAPSE_DATA_DIR = dataDir",
+        "env.CHROME_LOG_FILE = path.join(runtimeLogsDir, 'chromium.log')"
     )) {
         if ($mainContent.IndexOf($marker, [System.StringComparison]::Ordinal) -lt 0) {
             throw "Persistent-data policy failed: Electron main process missing marker '$marker'"
@@ -80,6 +81,7 @@ function Test-PersistentUserDataPolicy {
         'StrCpy $deleteSynapseUserData "1"',
         '!insertmacro KillSynapseProcess "supervisor.exe"',
         '!insertmacro KillSynapseProcess "redis-server.exe"',
+        ('CreateShortCut "$DESKTOP\' + $productNameExpected + '.lnk" "$INSTDIR\' + $productNameExpected + '.exe"'),
         $appDataProductMarker,
         "MB_YESNO"
     )) {
@@ -192,6 +194,33 @@ function Test-ReleaseTree {
     Write-Host "[audit-release] $Label passed: $resolvedRoot"
 }
 
+function Test-PackagedPythonRuntime {
+    param([string]$Root, [string]$Label)
+
+    $resolvedRoot = Resolve-ExistingPath -Path $Root -Label $Label
+    $pythonPath = Join-Path $resolvedRoot "resources\synenv\_python\python.exe"
+    $sitePackages = Join-Path $resolvedRoot "resources\synenv\Lib\site-packages"
+    $pythonPath = Resolve-ExistingPath -Path $pythonPath -Label "$Label Python runtime"
+    $sitePackages = Resolve-ExistingPath -Path $sitePackages -Label "$Label site-packages"
+
+    $previousPythonPath = $env:PYTHONPATH
+    try {
+        $env:PYTHONPATH = $sitePackages
+        & $pythonPath -c "import celery, fastapi, openai, patchright, playwright, redis, socks, socksio, uvicorn; print('packaged Python dependency probe passed')"
+        if ($LASTEXITCODE -ne 0) {
+            throw "$Label packaged Python dependency probe failed"
+        }
+        & $pythonPath -m pip check
+        if ($LASTEXITCODE -ne 0) {
+            throw "$Label packaged Python dependency consistency check failed"
+        }
+    } finally {
+        $env:PYTHONPATH = $previousPythonPath
+    }
+
+    Write-Host "[audit-release] $Label packaged Python runtime passed"
+}
+
 $resolvedProjectRoot = Resolve-ExistingPath -Path $ProjectRoot -Label "Project root"
 $resolvedManifestPath = Resolve-ExistingPath -Path $ManifestPath -Label "Release manifest"
 $null = Test-PersistentUserDataPolicy -ProjectRoot $resolvedProjectRoot
@@ -201,6 +230,7 @@ if ([int]$manifest.schemaVersion -ne 1) {
 }
 $resolvedPackageRoot = Resolve-ExistingPath -Path $PackageRoot -Label "Package root"
 Test-ReleaseTree -Root $resolvedPackageRoot -Label "win-unpacked" -Manifest $manifest
+Test-PackagedPythonRuntime -Root $resolvedPackageRoot -Label "win-unpacked"
 
 if (-not [string]::IsNullOrWhiteSpace($InstallerPath)) {
     $resolvedInstaller = Resolve-ExistingPath -Path $InstallerPath -Label "Installer"
@@ -229,6 +259,7 @@ if (-not [string]::IsNullOrWhiteSpace($InstallerPath)) {
         }
 
         Test-ReleaseTree -Root $appRoot -Label "installer payload" -Manifest $manifest
+        Test-PackagedPythonRuntime -Root $appRoot -Label "installer payload"
     } finally {
         if (Test-Path -LiteralPath $tempRoot) {
             Remove-Item -LiteralPath $tempRoot -Recurse -Force -ErrorAction SilentlyContinue

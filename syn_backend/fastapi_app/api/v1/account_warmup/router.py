@@ -15,10 +15,11 @@ import sys
 import threading
 import time
 import uuid
+from collections import deque
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
 from fastapi import APIRouter, HTTPException, Query
@@ -42,18 +43,24 @@ ERROR_SCREENSHOT_DIR = Path(settings.DATA_DIR) / "logs" / "account_warmup_errors
 _LOCK = threading.RLock()
 _RUNNING_LOCK = threading.RLock()
 _RUNNING_RECORDS: Dict[str, asyncio.Task] = {}
-_WARMUP_RUN_SEMAPHORE: Optional[asyncio.Semaphore] = None
+_WARMUP_QUEUE: deque[str] = deque()
+_WARMUP_QUEUED_IDS: set[str] = set()
+_WARMUP_ACTIVE_IDS: set[str] = set()
+_WARMUP_QUEUE_EVENT: Optional[asyncio.Event] = None
+_WARMUP_QUEUE_LOOP: Optional[asyncio.AbstractEventLoop] = None
+_WARMUP_DISPATCHER_TASK: Optional[asyncio.Task] = None
+_WARMUP_QUEUE_SEQUENCE = 0
 _WARMUP_BROWSER_START_LOCK: Optional[asyncio.Lock] = None
 _LAST_WARMUP_BROWSER_START_AT = 0.0
 DOUYIN_COMMENT_PUBLISH_TIMEOUT_MS = 30000
 
 
 def _get_warmup_max_concurrency() -> int:
-    raw_value = os.getenv("ACCOUNT_WARMUP_MAX_CONCURRENCY", "10")
+    raw_value = os.getenv("ACCOUNT_WARMUP_MAX_CONCURRENCY", "5")
     try:
         return max(1, int(raw_value))
     except (TypeError, ValueError):
-        return 10
+        return 5
 
 
 def _get_warmup_start_stagger_range_seconds() -> tuple[int, int]:
@@ -346,7 +353,9 @@ async def _create_warmup_browser_context(
         ),
     )
 
-    disable_proxy = _warmup_disable_proxy()
+    # Only accounts with a bound proxy may use a proxy. Unbound accounts must
+    # explicitly disable environment/system proxies and use local direct access.
+    disable_proxy = network.get("mode") != "bound_proxy"
     ignore_policy_proxy = True
     policy_account_id: Optional[str] = account_id
     if network.get("mode") == "bound_proxy":
@@ -377,11 +386,88 @@ async def _create_warmup_browser_context(
     return browser, context, fingerprint, network, browser_name
 
 
-def _get_warmup_run_semaphore() -> asyncio.Semaphore:
-    global _WARMUP_RUN_SEMAPHORE
-    if _WARMUP_RUN_SEMAPHORE is None:
-        _WARMUP_RUN_SEMAPHORE = asyncio.Semaphore(_get_warmup_max_concurrency())
-    return _WARMUP_RUN_SEMAPHORE
+def _ensure_warmup_queue_event() -> asyncio.Event:
+    global _WARMUP_QUEUE_EVENT, _WARMUP_QUEUE_LOOP
+    loop = asyncio.get_running_loop()
+    if _WARMUP_QUEUE_EVENT is None or _WARMUP_QUEUE_LOOP is not loop:
+        _WARMUP_QUEUE_EVENT = asyncio.Event()
+        _WARMUP_QUEUE_LOOP = loop
+    return _WARMUP_QUEUE_EVENT
+
+
+def _notify_warmup_dispatcher() -> None:
+    event = _WARMUP_QUEUE_EVENT
+    if event is not None:
+        event.set()
+
+
+def _queue_record_sort_key(record: Dict[str, Any]) -> tuple[int, str, str]:
+    queue_order = _safe_int(record.get("queue_order"), 0)
+    return (queue_order if queue_order > 0 else 2**31, str(record.get("created_at") or ""), str(record.get("id") or ""))
+
+
+def _refresh_warmup_queue_metadata(store: Optional[Dict[str, Any]] = None) -> None:
+    """Persist only queue presentation fields; execution remains warmup-local."""
+    if store is None:
+        store = _load_store()
+    with _RUNNING_LOCK:
+        queued_ids = set(_WARMUP_QUEUED_IDS)
+        queue_ids = [record_id for record_id in _WARMUP_QUEUE if record_id in queued_ids]
+        active_ids = set(_WARMUP_ACTIVE_IDS)
+    changed = False
+    positions = {record_id: index for index, record_id in enumerate(queue_ids, start=1)}
+    for record in store.get("records", []):
+        record_id = str(record.get("id") or "")
+        next_position = positions.get(record_id) if record_id in queued_ids else None
+        if record.get("queue_position") != next_position:
+            record["queue_position"] = next_position
+            changed = True
+        if record_id in active_ids and record.get("status") == "queued":
+            record["status"] = "running"
+            record["queue_position"] = None
+            changed = True
+    if changed:
+        _save_store(store)
+
+
+def _restore_warmup_queue_from_store(store: Dict[str, Any]) -> None:
+    """Rehydrate persisted queued warmup records after a backend restart."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return
+
+    candidates = sorted(
+        (
+            record
+            for record in store.get("records", [])
+            if record.get("status") == "queued"
+        ),
+        key=_queue_record_sort_key,
+    )
+    restored = False
+    with _RUNNING_LOCK:
+        for record in candidates:
+            record_id = str(record.get("id") or "")
+            if not record_id or record_id in _WARMUP_QUEUED_IDS or record_id in _WARMUP_ACTIVE_IDS:
+                continue
+            _WARMUP_QUEUE.append(record_id)
+            _WARMUP_QUEUED_IDS.add(record_id)
+            restored = True
+    if restored:
+        _refresh_warmup_queue_metadata(store)
+        _ensure_warmup_dispatcher()
+        _notify_warmup_dispatcher()
+
+
+def _ensure_warmup_dispatcher() -> None:
+    global _WARMUP_DISPATCHER_TASK
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    if _WARMUP_DISPATCHER_TASK is None or _WARMUP_DISPATCHER_TASK.done():
+        _WARMUP_DISPATCHER_TASK = asyncio.create_task(_warmup_dispatcher())
 
 
 def _get_warmup_browser_start_lock() -> asyncio.Lock:
@@ -694,6 +780,7 @@ def _stage_label(active_stage: str, warmup_day: int) -> str:
 
 def _reconcile_warmup_records(store: Dict[str, Any]) -> bool:
     """Close stale running records so the UI and account locks do not get stuck."""
+    _restore_warmup_queue_from_store(store)
     now_dt = datetime.now(BEIJING_TZ)
     changed = False
     tasks_to_cancel: List[asyncio.Task] = []
@@ -713,7 +800,14 @@ def _reconcile_warmup_records(store: Dict[str, Any]) -> bool:
         planned_minutes = max(1, min(_safe_int(record.get("planned_minutes"), 20), 240))
         deadline = started_at + timedelta(minutes=planned_minutes) if started_at else None
         overdue = record.get("status") == "running" and bool(deadline and now_dt >= deadline + timedelta(seconds=15))
-        orphaned = not task_active and bool(updated_at and now_dt >= updated_at + timedelta(minutes=3))
+        # Queued records are persisted FIFO work, not orphaned tasks. They may
+        # legitimately wait longer than three minutes when the five browser
+        # slots are occupied, and are rehydrated into the warmup queue above.
+        orphaned = (
+            record.get("status") == "running"
+            and not task_active
+            and bool(updated_at and now_dt >= updated_at + timedelta(minutes=3))
+        )
 
         if overdue:
             if task_active and task:
@@ -750,6 +844,8 @@ def _reconcile_warmup_records(store: Dict[str, Any]) -> bool:
             for record_id, task in list(_RUNNING_RECORDS.items()):
                 if task in tasks_to_cancel:
                     _RUNNING_RECORDS.pop(record_id, None)
+
+    _refresh_warmup_queue_metadata(store)
 
     return changed
 
@@ -1454,16 +1550,35 @@ async def _comment_panel_open(page: Any) -> bool:
     try:
         return bool(await page.evaluate(
             """() => {
-                const text = document.body.innerText || "";
-                return text.includes("全部评论") ||
-                    text.includes("留下你的精彩评论吧") ||
-                    text.includes("发一条友好的评论") ||
-                    !!document.querySelector([
-                        'input[placeholder*="评论"]',
-                        'textarea[placeholder*="评论"]',
-                        '[contenteditable="true"][data-placeholder*="评论"]',
-                        '[contenteditable="true"][aria-label*="评论"]'
-                    ].join(','));
+                const width = window.innerWidth || document.documentElement.clientWidth || 1280;
+                const height = window.innerHeight || document.documentElement.clientHeight || 720;
+                const visible = (element) => {
+                    const style = window.getComputedStyle(element);
+                    const rect = element.getBoundingClientRect();
+                    return style.display !== "none" && style.visibility !== "hidden" &&
+                        Number(style.opacity || 1) > 0 && rect.width > 12 && rect.height > 12 &&
+                        rect.bottom > 0 && rect.right > 0 && rect.top < height && rect.left < width;
+                };
+                const editor = Array.from(document.querySelectorAll([
+                    '[data-e2e="comment-input"] textarea',
+                    '[data-e2e="comment-input"] input',
+                    '[data-e2e="comment-input"] [contenteditable="true"]',
+                    '[data-e2e="comment-input"][contenteditable="true"]',
+                    '[data-e2e="comment-input"][role="textbox"]',
+                    'input[placeholder*="评论"]',
+                    'textarea[placeholder*="评论"]',
+                    '[contenteditable="true"][data-placeholder*="评论"]',
+                    '[contenteditable="true"][aria-label*="评论"]'
+                ].join(","))).some(visible);
+                if (editor) return true;
+                return Array.from(document.querySelectorAll("aside, section, div")).some((element) => {
+                    if (!visible(element)) return false;
+                    const rect = element.getBoundingClientRect();
+                    if (rect.width < 240 || rect.height < 180 || rect.left < width * 0.45) return false;
+                    const text = (element.innerText || element.textContent || "").trim();
+                    return text.includes("全部评论") || text.includes("留下你的精彩评论吧") ||
+                        text.includes("发一条友好的评论");
+                });
             }"""
         ))
     except Exception:
@@ -1477,9 +1592,14 @@ async def _find_douyin_comment_trigger(page: Any) -> Optional[Any]:
         '[title*="评论"]',
         '[data-e2e*="comment"]',
         '[data-testid*="comment"]',
+        '[class*="YwBJNLMd"]',
+        '[class*="PUzNBYEi"]',
+        '[class*="dbT9NXlC"]',
+        'svg',
         'button',
         '[role="button"]',
     )
+    comment_markers = ACTION_MARKERS.get("comment") or []
     for selector in selectors:
         try:
             candidates = page.locator(selector)
@@ -1499,7 +1619,9 @@ async def _find_douyin_comment_trigger(page: Any) -> Optional[Any]:
                 except Exception:
                     visible_text = ""
                 description = f"{attributes} {visible_text}"
-                if re.search(r"comment|评论", description, re.IGNORECASE):
+                if re.search(r"comment|评论", description, re.IGNORECASE) or any(
+                    marker in description for marker in comment_markers
+                ):
                     return candidate
         except Exception:
             continue
@@ -1668,9 +1790,105 @@ async def _find_douyin_action_rail_point(page: Any, action: str) -> Optional[Dic
     return None
 
 
+async def _find_douyin_bottom_interaction_point(page: Any, action: str) -> Optional[Dict[str, float]]:
+    """Find the video interaction row used by the current Douyin web layout.
+
+    On the current page the like/comment/favorite/share controls are below the
+    video and to the left of the recommendation column. They are not part of
+    the right-side action rail used by some older layouts.
+    """
+    if action != "comment":
+        return None
+    try:
+        point = await page.evaluate(
+            """(action) => {
+                const width = window.innerWidth || document.documentElement.clientWidth || 1280;
+                const height = window.innerHeight || document.documentElement.clientHeight || 720;
+                const visible = (element) => {
+                    const style = window.getComputedStyle(element);
+                    const rect = element.getBoundingClientRect();
+                    return style.display !== 'none' && style.visibility !== 'hidden' &&
+                        Number(style.opacity || 1) > 0 && rect.width >= 8 && rect.height >= 8 &&
+                        rect.right > 0 && rect.left < width && rect.bottom > height * 0.72 &&
+                        rect.top < height;
+                };
+                const candidates = [];
+                const seen = new Set();
+                for (const icon of document.querySelectorAll('svg')) {
+                    if (!visible(icon)) continue;
+                    const iconRect = icon.getBoundingClientRect();
+                    if (iconRect.width > 48 || iconRect.height > 48) continue;
+                    const iconX = iconRect.left + iconRect.width / 2;
+                    const iconY = iconRect.top + iconRect.height / 2;
+                    if (iconX < width * 0.06 || iconX > width * 0.78) continue;
+
+                    let owner = icon.closest('button, [role="button"], a') || icon.parentElement;
+                    let picked = null;
+                    for (let depth = 0; owner && depth < 7; depth += 1, owner = owner.parentElement) {
+                        if (!visible(owner)) continue;
+                        const rect = owner.getBoundingClientRect();
+                        const text = (owner.innerText || owner.textContent || '').replace(/\\s+/g, ' ').trim();
+                        const centerY = rect.top + rect.height / 2;
+                        if (rect.width < 28 || rect.width > 190 || rect.height < 20 || rect.height > 90 ||
+                            Math.abs(centerY - iconY) > 42 || !/\\d/.test(text)) {
+                            continue;
+                        }
+                        picked = { rect, text };
+                    }
+                    if (!picked) continue;
+                    const key = `${Math.round(picked.rect.left)}:${Math.round(picked.rect.top)}:${Math.round(picked.rect.width)}`;
+                    if (seen.has(key)) continue;
+                    seen.add(key);
+                    candidates.push({
+                        x: iconX,
+                        y: iconY,
+                        left: picked.rect.left,
+                        top: picked.rect.top,
+                        text: picked.text
+                    });
+                }
+
+                if (candidates.length < 2) return null;
+                const rows = [];
+                for (const candidate of candidates) {
+                    let row = rows.find((item) => Math.abs(item.y - candidate.y) <= 30);
+                    if (!row) {
+                        row = { y: candidate.y, items: [] };
+                        rows.push(row);
+                    }
+                    row.items.push(candidate);
+                    row.y = row.items.reduce((sum, item) => sum + item.y, 0) / row.items.length;
+                }
+                rows.sort((a, b) =>
+                    b.items.length - a.items.length ||
+                    Math.abs(a.y - height * 0.90) - Math.abs(b.y - height * 0.90)
+                );
+                const row = rows[0];
+                if (!row || row.items.length < 2) return null;
+                row.items.sort((a, b) => a.x - b.x);
+                const item = row.items[1];
+                if (!item) return null;
+                return {
+                    xRatio: Math.max(0.02, Math.min(0.98, item.x / width)),
+                    yRatio: Math.max(0.05, Math.min(0.98, item.y / height)),
+                    rowCount: row.items.length
+                };
+            }""",
+            action,
+        )
+        if isinstance(point, dict) and point.get("xRatio") is not None and point.get("yRatio") is not None:
+            return {"x": float(point["xRatio"]), "y": float(point["yRatio"])}
+    except Exception:
+        pass
+    return None
+
+
 async def _find_action_point(page: Any, action: str) -> Optional[Dict[str, float]]:
     if action == "follow":
         return await _find_follow_plus_point(page)
+    bottom_point = await _find_douyin_bottom_interaction_point(page, action)
+    if bottom_point:
+        return bottom_point
     rail_point = await _find_douyin_action_rail_point(page, action)
     if rail_point:
         return rail_point
@@ -1684,13 +1902,14 @@ async def _find_action_point(page: Any, action: str) -> Optional[Dict[str, float
             """([action, markers]) => {
                 const width = window.innerWidth || document.documentElement.clientWidth || 1280;
                 const height = window.innerHeight || document.documentElement.clientHeight || 720;
-                const minX = width * 0.45;
+                const minX = action === "comment" ? width * 0.05 : width * 0.45;
                 const actionMaxX = width * 0.995;
+                const maxY = action === "comment" ? height * 0.99 : height * 0.92;
 
                 const isVisibleRect = (rect) => rect &&
                     rect.width >= 4 && rect.height >= 4 &&
                     rect.right >= minX && rect.left <= actionMaxX &&
-                    rect.bottom >= height * 0.18 && rect.top <= height * 0.92;
+                        rect.bottom >= height * 0.18 && rect.top <= maxY;
 
                 const describeChain = (element) => {
                     const parts = [];
@@ -1856,6 +2075,20 @@ async def _open_comment_panel(page: Any, record_id: str = "") -> bool:
     if await _comment_panel_open(page):
         return True
 
+    # Current Douyin places the comment icon in the bottom interaction row,
+    # while older layouts expose a right-side action rail. Try the detected
+    # point first so a generic SVG cannot be mistaken for the comment trigger.
+    point = await _find_action_point(page, "comment")
+    _log_douyin_comment_stage(record_id, "comment_point_found", found=bool(point), point=point or {})
+    if point:
+        clicked = await _click_viewport_ratio(page, point["x"], point["y"])
+        _log_douyin_comment_stage(record_id, "comment_click_sent", clicked=clicked)
+        if clicked:
+            for _ in range(10):
+                if await _comment_panel_open(page):
+                    return True
+                await page.wait_for_timeout(500)
+
     trigger = await _find_douyin_comment_trigger(page)
     _log_douyin_comment_stage(record_id, "comment_trigger_found", found=bool(trigger))
     if trigger is not None:
@@ -1872,10 +2105,10 @@ async def _open_comment_panel(page: Any, record_id: str = "") -> bool:
     if await _click_action_and_confirm(page, "comment", 0.585):
         await _human_delay(page, 700, 1800)
     else:
-        point = await _find_action_point(page, "comment")
-        if not point:
-            point = await _fallback_action_point(page, "comment")
-        await _click_viewport_ratio(page, point["x"], point["y"])
+        fallback_point = await _fallback_action_point(page, "comment")
+        _log_douyin_comment_stage(record_id, "comment_fallback_point", point=fallback_point)
+        clicked = await _click_viewport_ratio(page, fallback_point["x"], fallback_point["y"])
+        _log_douyin_comment_stage(record_id, "comment_fallback_click_sent", clicked=clicked)
         await _human_delay(page, 700, 1800)
     return await _comment_panel_open(page)
 
@@ -1981,9 +2214,61 @@ def _matches_douyin_comment_publish_response(
         if request_data.get("text") != expected_text:
             return False
         request_aweme_id = request_data.get("aweme_id") or ""
-        return not expected_aweme_id or not request_aweme_id or request_aweme_id == expected_aweme_id
+        # A task with a known target video must never accept a publish response
+        # that omits the video ID. That would allow another visible video to be
+        # associated with this comment after the UI changes.
+        if expected_aweme_id:
+            return request_aweme_id == expected_aweme_id
+        return bool(request_aweme_id)
     except Exception:
         return False
+
+
+async def _douyin_comment_publish_ui_confirmed(page: Any) -> bool:
+    """Detect the short-lived success feedback shown after a comment publish."""
+    try:
+        return bool(await page.evaluate(
+            """() => {
+                const visible = (element) => {
+                    if (!element) return false;
+                    const style = window.getComputedStyle(element);
+                    const rect = element.getBoundingClientRect();
+                    return style.display !== 'none' && style.visibility !== 'hidden' &&
+                        Number(style.opacity || 1) > 0 && rect.width > 0 && rect.height > 0;
+                };
+                return Array.from(document.querySelectorAll(
+                    '[role="alert"], [role="status"], [class*="toast"], [class*="Toast"], [class*="message"], [class*="Message"], body *'
+                ))
+                    .filter(visible)
+                    .map((element) => (element.innerText || element.textContent || '').trim())
+                    .filter(Boolean)
+                    .some((value) => /^(评论)?已发布$|评论发布成功|评论成功/.test(value));
+            }"""
+        ))
+    except Exception:
+        return False
+
+
+async def _wait_for_douyin_comment_publish_response(
+    responses: List[Any],
+    response_event: asyncio.Event,
+    start_index: int,
+    timeout_ms: int,
+) -> List[Any]:
+    """Wait for at least one publish response captured after ``start_index``."""
+    deadline = time.monotonic() + max(1, int(timeout_ms)) / 1000
+    while len(responses) <= start_index:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise asyncio.TimeoutError("等待抖音评论最终发布响应超时")
+        response_event.clear()
+        if len(responses) > start_index:
+            break
+        try:
+            await asyncio.wait_for(response_event.wait(), timeout=remaining)
+        except asyncio.TimeoutError:
+            raise asyncio.TimeoutError("等待抖音评论最终发布响应超时")
+    return responses[start_index:]
 
 
 def _log_douyin_comment_stage(record_id: str, stage: str, **details: Any) -> None:
@@ -1996,6 +2281,19 @@ def _log_douyin_comment_stage(record_id: str, stage: str, **details: Any) -> Non
 
 async def _find_douyin_comment_editor(page: Any) -> Optional[Any]:
     selectors = (
+        '[data-e2e="comment-input"] textarea',
+        '[data-e2e="comment-input"] input',
+        '[data-e2e="comment-input"] [contenteditable="true"]',
+        '[data-e2e="comment-input"][contenteditable="true"]',
+        '[data-e2e="comment-input"][role="textbox"]',
+        '[data-testid*="comment-input"] textarea',
+        '[data-testid*="comment-input"] input',
+        '[data-testid*="comment-input"] [contenteditable="true"]',
+        '[data-testid*="comment-input"][contenteditable="true"]',
+        '[data-testid*="comment-input"][role="textbox"]',
+        '.comment-input textarea',
+        '.comment-input input',
+        '.comment-input [contenteditable="true"]',
         'textarea[placeholder*="评论"]',
         'input[placeholder*="评论"]',
         '[contenteditable="true"][data-placeholder*="评论"]',
@@ -2046,6 +2344,33 @@ async def _activate_douyin_comment_editor(page: Any) -> bool:
     comment_region_min_ratio = float(
         _warmup_layout_profile(viewport.get("width"), viewport.get("height"))["comment_region_min_ratio"]
     )
+    for selector in (
+        '[data-e2e="comment-input"] textarea',
+        '[data-e2e="comment-input"] input',
+        '[data-e2e="comment-input"] [contenteditable="true"]',
+        '[data-e2e="comment-input"][contenteditable="true"]',
+        '[data-e2e="comment-input"][role="textbox"]',
+        '[data-testid*="comment-input"] textarea',
+        '[data-testid*="comment-input"] input',
+        '[data-testid*="comment-input"] [contenteditable="true"]',
+        '[data-testid*="comment-input"][contenteditable="true"]',
+        '[data-testid*="comment-input"][role="textbox"]',
+    ):
+        try:
+            candidates = page.locator(selector)
+            for index in range(min(await candidates.count(), 10)):
+                candidate = candidates.nth(index)
+                if not await candidate.is_visible():
+                    continue
+                box = await candidate.bounding_box()
+                if not box or box.get("x", 0) < float(viewport.get("width", 1280)) * comment_region_min_ratio:
+                    continue
+                await candidate.click()
+                await _human_delay(page, 250, 700)
+                return True
+        except Exception:
+            continue
+
     for text in ("留下你的精彩评论吧", "发一条友好的评论吧", "写下你的评论"):
         try:
             candidates = page.get_by_text(text, exact=True)
@@ -2089,6 +2414,301 @@ async def _fill_douyin_comment_editor(page: Any, editor: Any, text: str) -> bool
     return await _douyin_comment_editor_text(editor) == text.strip()
 
 
+async def _douyin_comment_image_attached(
+    page: Any,
+    editor_box: Optional[Dict[str, Any]],
+    expected_count: int,
+) -> bool:
+    """Check the composer preview as well as file inputs.
+
+    Douyin can clear the input's FileList after it has copied the image into
+    its composer state. In that case ``input.files.length`` becomes zero even
+    though the thumbnail is already visible and ready to publish.
+    """
+    try:
+        state = await page.evaluate(
+            """([editorBox, expectedCount]) => {
+                const viewportWidth = window.innerWidth || document.documentElement.clientWidth || 1280;
+                const viewportHeight = window.innerHeight || document.documentElement.clientHeight || 720;
+                const editorRect = editorBox && Number.isFinite(editorBox.x)
+                    ? {
+                        left: editorBox.x,
+                        top: editorBox.y,
+                        right: editorBox.x + editorBox.width,
+                        bottom: editorBox.y + editorBox.height
+                    }
+                    : null;
+                const visible = (node) => {
+                    if (!node) return false;
+                    const style = window.getComputedStyle(node);
+                    const rect = node.getBoundingClientRect();
+                    return style.display !== 'none' && style.visibility !== 'hidden' &&
+                        Number(style.opacity || 1) > 0 && rect.width >= 12 && rect.height >= 12 &&
+                        rect.right > 0 && rect.bottom > 0 && rect.left < viewportWidth && rect.top < viewportHeight;
+                };
+                const nearEditor = (node) => {
+                    if (!editorRect) return true;
+                    const rect = node.getBoundingClientRect();
+                    const dx = Math.max(editorRect.left - rect.right, rect.left - editorRect.right, 0);
+                    const dy = Math.max(editorRect.top - rect.bottom, rect.top - editorRect.bottom, 0);
+                    return dx <= 280 && dy <= 180;
+                };
+                const fileCount = [...document.querySelectorAll('input[type="file"]')]
+                    .reduce((total, input) => total + (input.files ? input.files.length : 0), 0);
+                const previewCount = [...document.querySelectorAll(
+                    'img, [role="img"], [class*="image-preview"], [class*="upload-preview"], [data-e2e*="image"]'
+                )].filter((node) => {
+                    if (!visible(node) || !nearEditor(node)) return false;
+                    const marker = `${node.getAttribute?.('class') || ''} ${node.getAttribute?.('aria-label') || ''} ${node.getAttribute?.('alt') || ''}`;
+                    if (/(头像|avatar|用户|评论列表|comment-item)/i.test(marker)) return false;
+                    const src = node.getAttribute?.('src') || '';
+                    const background = window.getComputedStyle(node).backgroundImage || '';
+                    return Boolean(src || background);
+                }).length;
+                return {
+                    fileCount,
+                    previewCount,
+                    attached: fileCount >= expectedCount || previewCount >= expectedCount
+                };
+            }""",
+            [editor_box, expected_count],
+        )
+        return bool(isinstance(state, dict) and state.get("attached"))
+    except Exception:
+        return False
+
+
+async def _upload_douyin_comment_images(
+    page: Any,
+    editor: Any,
+    image_paths: Iterable[str | Path],
+    *,
+    record_id: str = "",
+) -> bool:
+    """Upload image files through the current Douyin comment composer."""
+    paths = [str(path).strip() for path in image_paths if str(path or "").strip()]
+    if not paths:
+        return True
+
+    image_files = [Path(path).expanduser().resolve() for path in paths]
+    missing = [str(path) for path in image_files if not path.is_file()]
+    if missing:
+        _log_douyin_comment_stage(record_id, "comment_images_missing", paths="|".join(missing))
+        return False
+
+    editor_box = None
+    try:
+        editor_box = await editor.bounding_box()
+    except Exception:
+        pass
+    token = f"synapse-{uuid.uuid4().hex}"
+    try:
+        found = bool(await page.evaluate(
+            """([token, editorBox]) => {
+                const width = window.innerWidth || document.documentElement.clientWidth || 1280;
+                const height = window.innerHeight || document.documentElement.clientHeight || 720;
+                const editorRect = editorBox && Number.isFinite(editorBox.x)
+                    ? {
+                        left: editorBox.x,
+                        top: editorBox.y,
+                        right: editorBox.x + editorBox.width,
+                        bottom: editorBox.y + editorBox.height
+                    }
+                    : null;
+                const distanceScore = (rect) => {
+                    if (!editorRect || !rect || !Number.isFinite(rect.x)) return 0;
+                    const dx = Math.max(editorRect.left - rect.right, rect.left - editorRect.right, 0);
+                    const dy = Math.max(editorRect.top - rect.bottom, rect.top - editorRect.bottom, 0);
+                    return Math.max(0, 12 - (dx + dy) / 120);
+                };
+                const textOf = (node) => {
+                    const pieces = [];
+                    let current = node;
+                    for (let depth = 0; current && depth < 4; depth += 1, current = current.parentElement) {
+                        pieces.push(current.getAttribute?.('aria-label') || '');
+                        pieces.push(current.getAttribute?.('title') || '');
+                        pieces.push(current.innerText || current.textContent || '');
+                        pieces.push(current.getAttribute?.('class') || '');
+                    }
+                    return pieces.join(' ').trim();
+                };
+                const candidates = [];
+                for (const node of document.querySelectorAll('button, [role=\"button\"], [tabindex=\"0\"], label')) {
+                    const rect = node.getBoundingClientRect();
+                    if (rect.width < 8 || rect.height < 8 || rect.bottom <= 0 || rect.right <= 0 ||
+                        rect.top >= height || rect.left >= width) continue;
+                    const text = textOf(node);
+                    if (!/(图片|照片|相册|上传图片|添加图片)/i.test(text) ||
+                        /(发布作品|封面|视频上传|选择视频)/i.test(text)) continue;
+                    candidates.push({ node, score: distanceScore(rect) + (/(评论|comment)/i.test(text) ? 8 : 0) });
+                }
+                candidates.sort((a, b) => b.score - a.score);
+                const button = candidates[0]?.node;
+                if (button) {
+                    button.setAttribute('data-synapse-comment-image-target', token);
+                    return true;
+                }
+                return false;
+            }""",
+            [token, editor_box],
+        ))
+    except Exception:
+        found = False
+    image_button = None
+    if found:
+        try:
+            image_button = page.locator(
+                f'[data-synapse-comment-image-target="{token}"]'
+            ).first
+        except Exception:
+            image_button = None
+
+    # Prefer the native chooser because Douyin can create several hidden file
+    # inputs and the comment input may only exist after the toolbar is clicked.
+    if image_button is not None and callable(getattr(page, "expect_file_chooser", None)):
+        try:
+            async with page.expect_file_chooser(timeout=5000) as chooser_info:
+                await image_button.click()
+            file_chooser = await chooser_info.value
+            await file_chooser.set_files([str(path) for path in image_files])
+            attached = False
+            deadline = time.monotonic() + 6.0
+            while time.monotonic() < deadline:
+                if await _douyin_comment_image_attached(page, editor_box, len(image_files)):
+                    attached = True
+                    break
+                await page.wait_for_timeout(300)
+            _log_douyin_comment_stage(
+                record_id,
+                "comment_images_uploaded",
+                method="file_chooser",
+                requested=len(image_files),
+                selected=len(image_files) if attached else 0,
+                success=attached,
+            )
+            if attached:
+                return True
+        except Exception as exc:
+            _log_douyin_comment_stage(
+                record_id,
+                "comment_file_chooser_failed",
+                error=str(exc)[:500],
+            )
+
+    if image_button is not None:
+        try:
+            await image_button.click()
+        except Exception:
+            pass
+
+    input_token = f"synapse-{uuid.uuid4().hex}"
+    input_found = False
+    input_locator = None
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline and not input_found:
+        try:
+            input_found = bool(await page.evaluate(
+                """([token, editorBox]) => {
+                const editorRect = editorBox && Number.isFinite(editorBox.x)
+                    ? {
+                        left: editorBox.x,
+                        top: editorBox.y,
+                        right: editorBox.x + editorBox.width,
+                        bottom: editorBox.y + editorBox.height
+                    }
+                    : null;
+                const score = (node) => {
+                    const accept = String(node.getAttribute('accept') || '').toLowerCase();
+                    const text = (() => {
+                        let current = node;
+                        const parts = [];
+                        for (let depth = 0; current && depth < 5; depth += 1, current = current.parentElement) {
+                            parts.push(current.getAttribute?.('aria-label') || '');
+                            parts.push(current.getAttribute?.('title') || '');
+                            parts.push(current.innerText || current.textContent || '');
+                            parts.push(current.getAttribute?.('class') || '');
+                        }
+                        return parts.join(' ');
+                    })();
+                    let value = 0;
+                    if (accept.includes('image')) value += 12;
+                    if (/(图片|照片|相册|上传)/i.test(text)) value += 10;
+                    if (/(发布作品|视频上传|选择视频)/i.test(text)) value -= 20;
+                    if (editorRect) {
+                        const owner = node.parentElement?.getBoundingClientRect?.();
+                        if (owner) {
+                            const dx = Math.max(editorRect.left - owner.right, owner.left - editorRect.right, 0);
+                            const dy = Math.max(editorRect.top - owner.bottom, owner.top - editorRect.bottom, 0);
+                            value += Math.max(0, 10 - (dx + dy) / 120);
+                        }
+                    }
+                    return value;
+                };
+                const inputs = [...document.querySelectorAll('input[type=\"file\"]')];
+                inputs.sort((a, b) => score(b) - score(a));
+                const input = inputs[0];
+                if (!input || score(input) < 1) return false;
+                input.setAttribute('data-synapse-comment-image-input', token);
+                return true;
+            }""",
+                [input_token, editor_box],
+            ))
+            if input_found:
+                candidate = page.locator(
+                    f'[data-synapse-comment-image-input="{input_token}"]'
+                ).first
+                if await candidate.count() <= 0:
+                    input_found = False
+                else:
+                    input_locator = candidate
+        except Exception:
+            input_found = False
+        if not input_found:
+            try:
+                await page.wait_for_timeout(250)
+            except Exception:
+                await asyncio.sleep(0.25)
+    if not input_found:
+        _log_douyin_comment_stage(record_id, "comment_image_input_not_found")
+        return False
+
+    try:
+        upload_input = input_locator or page.locator(
+            f'[data-synapse-comment-image-input="{input_token}"]'
+        ).first
+        await upload_input.set_input_files([str(path) for path in image_files])
+        await page.wait_for_timeout(1200)
+        selected_count = await upload_input.evaluate(
+            "element => element.files ? element.files.length : 0"
+        )
+        preview_attached = False
+        if int(selected_count or 0) < len(image_files):
+            deadline = time.monotonic() + 6.0
+            while time.monotonic() < deadline:
+                if await _douyin_comment_image_attached(page, editor_box, len(image_files)):
+                    preview_attached = True
+                    break
+                await page.wait_for_timeout(300)
+        success = int(selected_count or 0) >= len(image_files) or preview_attached
+        _log_douyin_comment_stage(
+            record_id,
+            "comment_images_uploaded",
+            method="input",
+            requested=len(image_files),
+            selected=selected_count,
+            preview_attached=preview_attached,
+            success=success,
+        )
+        return success
+    except Exception as exc:
+        _log_douyin_comment_stage(record_id, "comment_image_upload_failed", error=str(exc)[:500])
+        return False
+
+
+class _DouyinCommentVerificationTimeout(RuntimeError):
+    """The user did not finish the platform verification within the wait window."""
+
+
 async def _find_douyin_comment_send_button(page: Any, editor: Any = None) -> Optional[Any]:
     token = f"synapse-{uuid.uuid4().hex}"
     editor_box = None
@@ -2121,15 +2741,22 @@ async def _find_douyin_comment_send_button(page: Any, editor: Any = None) -> Opt
                     if (!editorRect) {
                         return centerX >= width * 0.88 && centerY >= height * 0.78;
                     }
-                    return centerX >= Math.max(editorRect.left, editorRect.right - 90) &&
-                        centerX <= Math.min(width - 4, editorRect.right + 180) &&
-                        centerY >= Math.max(0, editorRect.top - 12) &&
-                        centerY <= Math.min(height, editorRect.bottom + 12);
+                    // The image preview can make the composer taller and move
+                    // the submit control below the textbox. Keep the search
+                    // anchored to the editor, but allow the full right side
+                    // of that composer rather than only one textbox row.
+                    const dx = Math.max(editorRect.left - rect.right, rect.left - editorRect.right, 0);
+                    const dy = Math.max(editorRect.top - rect.bottom, rect.top - editorRect.bottom, 0);
+                    return dx <= 280 && dy <= 120 &&
+                        centerX >= Math.max(0, editorRect.left - 24) &&
+                        centerX <= Math.min(width - 4, editorRect.right + 280) &&
+                        centerY >= Math.max(0, editorRect.top - 36) &&
+                        centerY <= Math.min(height, editorRect.bottom + 120);
                 };
                 const looksSendColored = (owner) => {
                     const fragments = [];
                     let node = owner;
-                    for (let depth = 0; node && depth < 4; depth += 1, node = node.parentElement) {
+                    for (let depth = 0; node && depth < 8; depth += 1, node = node.parentElement) {
                         const style = window.getComputedStyle(node);
                         fragments.push([
                             style.backgroundColor || '',
@@ -2149,14 +2776,25 @@ async def _find_douyin_comment_send_button(page: Any, editor: Any = None) -> Opt
                             path.getAttribute('class') || ''
                         ].join(' '));
                     }
-                    return /254,\s*44,\s*85|255,\s*44,\s*85|#fe2c55|#ff2c55|rgb\(254,\s*44,\s*85\)|rgb\(255,\s*44,\s*85\)/i
-                        .test(fragments.join(' '));
+                    const colorText = fragments.join(' ');
+                    const colors = colorText.match(/rgba?\(\s*([\d.]+)[, ]+\s*([\d.]+)[, ]+\s*([\d.]+)/gi) || [];
+                    if (colors.some((value) => {
+                        const parts = value.match(/[\d.]+/g)?.map(Number) || [];
+                        return parts[0] >= 180 && parts[0] - parts[1] >= 70 && parts[0] - parts[2] >= 50 && parts[1] <= 130;
+                    })) {
+                        return true;
+                    }
+                    return /#fe2c55|#ff2c55|#ff2d55|#ff4d6d|comment-send|send-comment|submit-comment/i
+                        .test(colorText);
                 };
                 const nodes = Array.from(document.querySelectorAll(
-                    'button, [role="button"], [tabindex="0"], svg'
+                    'button, [role="button"], [tabindex="0"], input[type="button"], input[type="submit"], svg, div, span, [class*="send"], [class*="Send"], [class*="submit"], [class*="Submit"]'
                 ));
                 for (const node of nodes) {
-                    const owner = node.closest('button, [role="button"], [tabindex="0"]') || node;
+                    const semanticOwner = node.matches('button, [role="button"], [tabindex="0"], input[type="button"], input[type="submit"]')
+                        ? node
+                        : node.closest('button, [role="button"], input[type="button"], input[type="submit"]');
+                    const owner = semanticOwner || node;
                     const rect = owner.getBoundingClientRect();
                     const style = window.getComputedStyle(owner);
                     if (style.display === 'none' || style.visibility === 'hidden' ||
@@ -2180,23 +2818,73 @@ async def _find_douyin_comment_send_button(page: Any, editor: Any = None) -> Opt
                     const centerY = rect.top + rect.height / 2;
                     const textLooksWrong = text === '...' || text.includes('回复') || text.includes('分享');
                     const classLooksWrong = /comment-item|reply|share/i.test(String(owner.className || ''));
-                    if (nearEditor(rect) && !textLooksWrong && !classLooksWrong &&
-                        rect.width <= 84 && rect.height <= 84) {
+                    const className = String(owner.className || '');
+                    const hasSendClass = /send|submit|publish/i.test(className);
+                    const colored = looksSendColored(owner);
+                    // Douyin's comment submit control is currently a red SVG
+                    // icon without button semantics. Its click handler lives
+                    // on the bubbling chain, so the SVG itself is a valid
+                    // target when the geometry and color checks are strict.
+                    const clickable = style.cursor === 'pointer' || hasSendClass ||
+                        owner.hasAttribute('onclick') || owner.getAttribute('role') === 'button' || colored;
+                    if (nearEditor(rect) && clickable && !textLooksWrong && !classLooksWrong &&
+                        rect.width <= 96 && rect.height <= 96 && (colored || hasSendClass || rect.width <= 48)) {
                         geometric.push({
                             owner,
                             centerX,
                             centerY,
-                            colored: looksSendColored(owner),
+                            colored,
+                            hasSendClass,
+                            distance: editorRect
+                                ? Math.abs(centerX - editorRect.right) + Math.abs(centerY - editorRect.bottom)
+                                : 0,
                             area: rect.width * rect.height
                         });
                     }
                 }
                 geometric.sort((a, b) =>
                     Number(b.colored) - Number(a.colored) ||
+                    Number(b.hasSendClass) - Number(a.hasSendClass) ||
+                    a.distance - b.distance ||
                     b.centerX - a.centerX ||
                     b.area - a.area
                 );
                 const picked = geometric[0]?.owner;
+                if (!picked) {
+                    // Last-resort bounded fallback for layouts where the
+                    // composer and textbox are separate DOM subtrees. It only
+                    // accepts a small red clickable control in the lower-right
+                    // comment area and still excludes reply/share controls.
+                    const fallback = [];
+                    for (const node of nodes) {
+                        const semanticOwner = node.matches('button, [role="button"], [tabindex="0"], input[type="button"], input[type="submit"]')
+                            ? node
+                            : node.closest('button, [role="button"], input[type="button"], input[type="submit"]');
+                        const owner = semanticOwner || node;
+                        const rect = owner.getBoundingClientRect();
+                        const style = window.getComputedStyle(owner);
+                        const text = (owner.innerText || owner.textContent || '').trim();
+                        const className = String(owner.className || '');
+                        if (style.display === 'none' || style.visibility === 'hidden' ||
+                            rect.width < 8 || rect.height < 8 || rect.width > 120 || rect.height > 120 ||
+                            rect.right <= 0 || rect.bottom <= 0 || rect.top >= height || rect.left >= width ||
+                            rect.left < width * 0.72 || rect.top < height * 0.55 ||
+                            /comment-item|reply|share/i.test(`${className} ${text}`) ||
+                            !looksSendColored(owner)) {
+                            continue;
+                        }
+                        fallback.push({owner, distance: editorRect
+                            ? Math.abs((rect.left + rect.width / 2) - editorRect.right) +
+                                Math.abs((rect.top + rect.height / 2) - editorRect.bottom)
+                            : 0});
+                    }
+                    fallback.sort((a, b) => a.distance - b.distance);
+                    const fallbackOwner = fallback[0]?.owner;
+                    if (fallbackOwner) {
+                        fallbackOwner.setAttribute('data-synapse-comment-send-target', token);
+                        return true;
+                    }
+                }
                 if (!picked) {
                     return false;
                 }
@@ -2208,6 +2896,41 @@ async def _find_douyin_comment_send_button(page: Any, editor: Any = None) -> Opt
     except Exception:
         return None
     if not found:
+        try:
+            diagnostics = await page.evaluate(
+                """(editorBox) => {
+                    const width = window.innerWidth || document.documentElement.clientWidth || 1280;
+                    const height = window.innerHeight || document.documentElement.clientHeight || 720;
+                    const items = [];
+                    for (const node of document.querySelectorAll('button, [role=\"button\"], svg, div, span')) {
+                        const rect = node.getBoundingClientRect();
+                        const style = window.getComputedStyle(node);
+                        if (rect.width < 8 || rect.height < 8 || rect.right <= 0 || rect.bottom <= 0 ||
+                            rect.left >= width || rect.top >= height || style.display === 'none' || style.visibility === 'hidden') continue;
+                        const text = (node.innerText || node.textContent || '').trim();
+                        const className = String(node.className || '');
+                        const color = [style.backgroundColor, style.color, style.fill].join(' ');
+                        if (rect.left >= width * 0.65 && rect.top >= height * 0.5) {
+                            items.push({tag: node.tagName, rect: {
+                                x: Math.round(rect.x), y: Math.round(rect.y),
+                                width: Math.round(rect.width), height: Math.round(rect.height)},
+                                text: text.slice(0, 60), className: className.slice(0, 160),
+                                aria: node.getAttribute('aria-label') || '', title: node.getAttribute('title') || '',
+                                cursor: style.cursor, color: color.slice(0, 180)});
+                        }
+                    }
+                    return items.slice(-40);
+                }""",
+                editor_box,
+            )
+            _log_douyin_comment_stage(
+                "",
+                "send_button_diagnostics",
+                editor_box=editor_box,
+                candidates=diagnostics,
+            )
+        except Exception:
+            pass
         return None
     target = page.locator(f'[data-synapse-comment-send-target="{token}"]')
     try:
@@ -2224,10 +2947,30 @@ async def _send_comment_in_panel(
     *,
     account_id: str = "",
     record_id: str = "",
+    wait_for_verification: bool = False,
+    verification_state_callback: Optional[Callable[[str], None]] = None,
+    expected_aweme_id: str = "",
+    image_paths: Iterable[str | Path] = (),
 ) -> Optional[Dict[str, Any]]:
+    verification_waited = False
     try:
         original_page_url = str(getattr(page, "url", "") or "")
-        expected_aweme_id = await _current_douyin_aweme_id(page)
+        requested_aweme_id = str(expected_aweme_id or "").strip()
+        current_aweme_id = await _current_douyin_aweme_id(page)
+        if requested_aweme_id and current_aweme_id != requested_aweme_id:
+            error = (
+                "当前评论页面与任务选中视频不一致，已停止发送："
+                f"期望 {requested_aweme_id}，实际 {current_aweme_id or '未识别'}"
+            )
+            _log_douyin_comment_stage(
+                record_id,
+                "target_video_mismatch",
+                expected_aweme_id=requested_aweme_id,
+                actual_aweme_id=current_aweme_id or "missing",
+            )
+            logger.warning(f"[AccountWarmup] {error} record={record_id}")
+            return {"target_mismatch": True, "error": error}
+        expected_aweme_id = requested_aweme_id or current_aweme_id
         editor = await _find_douyin_comment_editor(page)
         if editor is None:
             activated = await _activate_douyin_comment_editor(page)
@@ -2247,6 +2990,19 @@ async def _send_comment_in_panel(
                 f"[AccountWarmup] Douyin comment editor fill verification failed record={record_id}"
             )
             return None
+        if not await _upload_douyin_comment_images(
+            page,
+            editor,
+            image_paths,
+            record_id=record_id,
+        ):
+            logger.warning(
+                f"[AccountWarmup] Douyin comment image upload failed record={record_id}"
+            )
+            return {
+                "image_upload_failed": True,
+                "error": "抖音评论图片上传失败，未点击发送",
+            }
         await _human_delay(page, 450, 1400)
 
         send_button = await _find_douyin_comment_send_button(page, editor)
@@ -2257,18 +3013,27 @@ async def _send_comment_in_panel(
             )
             return None
 
-        # Bind this listener to the current video and text before clicking send.
-        # A warmup worker can have more than one active page, so accepting the
-        # first generic publish response here could associate another task's
-        # CID with this comment or incorrectly mark this attempt as failed.
-        async with page.expect_response(
-            lambda response: _matches_douyin_comment_publish_response(
+        # Keep collecting responses for this exact video and text. The first
+        # request can be a verification/challenge response; after manual
+        # verification Douyin may issue a second request that contains the CID.
+        publish_responses: List[Any] = []
+        publish_response_event = asyncio.Event()
+
+        def _on_publish_response(response: Any) -> None:
+            if _matches_douyin_comment_publish_response(
                 response,
                 expected_aweme_id=expected_aweme_id,
                 expected_text=text,
-            ),
-            timeout=DOUYIN_COMMENT_PUBLISH_TIMEOUT_MS,
-        ) as response_info:
+            ):
+                publish_responses.append(response)
+                publish_response_event.set()
+
+        page.on("response", _on_publish_response)
+        # Do not accept a stale matching response that was emitted before the
+        # send click. The listener is attached before clicking only so no
+        # response window is lost during the click itself.
+        response_start_index = len(publish_responses)
+        try:
             await send_button.click()
             _log_douyin_comment_stage(record_id, "publish_click_sent")
             await _human_delay(page, 600, 1200)
@@ -2276,10 +3041,97 @@ async def _send_comment_in_panel(
                 logger.warning(
                     f"[AccountWarmup] Douyin comment verification required record={record_id}"
                 )
-                return None
+                if not wait_for_verification:
+                    return None
+                verification_waited = True
+                # Requests already seen before the verification prompt are
+                # challenge traffic. Keep the boundary before waiting so a
+                # final publish response emitted while the prompt disappears
+                # is still included.
+                response_start_index = len(publish_responses)
+                if verification_state_callback:
+                    verification_state_callback("waiting_verification")
+                completed = await _wait_for_douyin_comment_verification(page, timeout_seconds=180)
+                if not completed:
+                    raise _DouyinCommentVerificationTimeout(
+                        "抖音评论需要人工完成短信验证，等待3分钟后仍未完成"
+                    )
+                if verification_state_callback:
+                    verification_state_callback("running")
+                _log_douyin_comment_stage(record_id, "verification_completed")
 
-        publish_response = await response_info.value
-        _log_douyin_comment_stage(record_id, "publish_request_seen")
+            response_candidates = await _wait_for_douyin_comment_publish_response(
+                publish_responses,
+                publish_response_event,
+                response_start_index,
+                DOUYIN_COMMENT_PUBLISH_TIMEOUT_MS,
+            )
+        finally:
+            try:
+                page.remove_listener("response", _on_publish_response)
+            except Exception:
+                try:
+                    page.off("response", _on_publish_response)
+                except Exception:
+                    pass
+
+        _log_douyin_comment_stage(
+            record_id,
+            "publish_request_seen",
+            response_count=len(response_candidates),
+            after_verification=verification_waited,
+        )
+
+        # Prefer a response with a valid CID. This handles a challenge response
+        # followed by the actual publish response without retrying the comment.
+        selected_response: Optional[Any] = None
+        selected_response_data: Optional[Dict[str, Any]] = None
+        selected_response_error: Optional[Exception] = None
+        last_response: Optional[Any] = None
+        last_response_data: Optional[Dict[str, Any]] = None
+        last_response_error: Optional[Exception] = None
+        for candidate in response_candidates:
+            candidate_data: Optional[Dict[str, Any]] = None
+            candidate_error: Optional[Exception] = None
+            try:
+                raw_data = await candidate.json()
+                if isinstance(raw_data, dict):
+                    candidate_data = raw_data
+                else:
+                    candidate_error = ValueError("抖音评论发布响应不是JSON对象")
+            except Exception as exc:
+                candidate_error = exc
+
+            last_response = candidate
+            last_response_data = candidate_data
+            last_response_error = candidate_error
+            candidate_comment = (
+                candidate_data.get("comment")
+                if isinstance(candidate_data, dict)
+                else None
+            )
+            candidate_status_code = (
+                candidate_data.get("status_code")
+                if isinstance(candidate_data, dict)
+                else None
+            )
+            candidate_cid = (
+                str((candidate_comment or {}).get("cid") or "")
+                if isinstance(candidate_comment, dict)
+                else ""
+            )
+            if candidate_status_code == 0 and candidate_cid:
+                selected_response = candidate
+                selected_response_data = candidate_data
+                selected_response_error = candidate_error
+                break
+
+        publish_response = selected_response or last_response
+        if publish_response is None:
+            raise asyncio.TimeoutError("未收到抖音评论最终发布响应")
+        response_data = selected_response_data if selected_response is not None else last_response_data
+        response_error = selected_response_error if selected_response is not None else last_response_error
+
         request_data = _parse_douyin_comment_publish_request(publish_response.request)
         request_aweme_id = str(request_data.get("aweme_id") or "")
         request_text = str(request_data.get("text") or "")
@@ -2295,21 +3147,28 @@ async def _send_comment_in_panel(
             )
             return None
         http_status = int(getattr(publish_response, "status", 0) or 0)
-        try:
-            response_data = await publish_response.json()
-        except Exception as exc:
+        if response_error is not None or not isinstance(response_data, dict):
+            response_error = response_error or ValueError("抖音评论发布响应不是JSON对象")
+            ui_confirmed = await _douyin_comment_publish_ui_confirmed(page)
             _log_douyin_comment_stage(
                 record_id,
                 "publish_response",
                 http_status=http_status,
-                json_error=type(exc).__name__,
+                json_error=type(response_error).__name__,
                 cid_present=False,
+                ui_confirmed=ui_confirmed,
             )
             logger.warning(
                 "[AccountWarmup] Douyin comment publish response unreadable "
                 f"record={record_id} aweme_id={request_aweme_id or expected_aweme_id} "
-                f"http_status={http_status} error={exc}"
+                f"http_status={http_status} error={response_error}"
             )
+            if verification_waited and ui_confirmed:
+                return {
+                    "publish_unconfirmed": True,
+                    "verification_completed": True,
+                    "error": "人工验证已完成，页面显示评论已发布，但抖音未返回可解析的 CID；已停止后续发送，等待人工确认",
+                }
             return None
         comment = response_data.get("comment") if isinstance(response_data, dict) else None
         status_code = response_data.get("status_code") if isinstance(response_data, dict) else None
@@ -2322,11 +3181,18 @@ async def _send_comment_in_panel(
             cid_present=bool(cid),
         )
         if status_code != 0 or not cid:
+            ui_confirmed = await _douyin_comment_publish_ui_confirmed(page)
             logger.warning(
                 "[AccountWarmup] Douyin comment publish rejected "
                 f"record={record_id} aweme_id={request_data.get('aweme_id', '')} "
                 f"http_status={http_status} status_code={status_code} cid_present={bool(cid)}"
             )
+            if verification_waited and ui_confirmed:
+                return {
+                    "publish_unconfirmed": True,
+                    "verification_completed": True,
+                    "error": "人工验证已完成，页面显示评论已发布，但抖音未返回有效 CID；已停止后续发送，等待人工确认",
+                }
             return None
 
         aweme_id = str(request_data.get("aweme_id") or expected_aweme_id or "")
@@ -2359,7 +3225,20 @@ async def _send_comment_in_panel(
             f"cid={cid} storage={persisted.get('storage')}"
         )
         return persisted
+    except _DouyinCommentVerificationTimeout as exc:
+        return {
+            "verification_required": True,
+            "verification_completed": False,
+            "error": str(exc),
+        }
     except Exception as exc:
+        if verification_waited:
+            return {
+                "verification_required": True,
+                "verification_completed": True,
+                "publish_unconfirmed": True,
+                "error": "人工验证已完成，但未能确认评论是否发布，未自动重复发送",
+            }
         logger.warning(
             f"[AccountWarmup] Douyin comment publish capture failed record={record_id}: {exc}"
         )
@@ -2643,7 +3522,9 @@ async def _enter_douyin_from_creator(context: Any, page: Any, keyword: str, reco
 
 
 async def _search_douyin_keyword(page: Any, keyword: str, record_id: str = "") -> bool:
-    if "/search/" in page.url and quote(keyword) in page.url:
+    # A video opened from search keeps the /search/ path and adds modal_id.
+    # Treat that as a video modal, not as an already-ready search results page.
+    if "/search/" in page.url and quote(keyword) in page.url and "modal_id=" not in page.url:
         return True
 
     search_url = f"https://www.douyin.com/search/{quote(keyword)}?type=video"
@@ -2675,6 +3556,90 @@ async def _search_douyin_keyword(page: Any, keyword: str, record_id: str = "") -
     await _goto_with_retry(page, search_url, record_id=record_id, wait_until="domcontentloaded", timeout=45000, attempts=2)
     await _human_delay(page, 3800, 7200)
     return "/search/" in page.url
+
+
+async def _close_douyin_search_video_modal(page: Any) -> bool:
+    """Close a video opened from Douyin search results without re-running the search."""
+    current_url = str(getattr(page, "url", "") or "")
+    if "/search/" not in current_url or "modal_id=" not in current_url:
+        return False
+
+    try:
+        viewport = page.viewport_size or {"width": 1280, "height": 720}
+        width = float(viewport.get("width") or 1280)
+        height = float(viewport.get("height") or 720)
+        close_point = await page.evaluate(
+            """() => {
+                const width = window.innerWidth || document.documentElement.clientWidth || 1280;
+                const height = window.innerHeight || document.documentElement.clientHeight || 720;
+                const candidates = [];
+                const seen = new Set();
+                const nodes = document.querySelectorAll(
+                    'button, [role="button"], [aria-label], [title], svg, div, span'
+                );
+                for (const node of nodes) {
+                    const owner = node.closest('button, [role="button"]') || node;
+                    if (seen.has(owner)) continue;
+                    seen.add(owner);
+                    const rect = owner.getBoundingClientRect();
+                    const style = window.getComputedStyle(owner);
+                    if (style.display === 'none' || style.visibility === 'hidden' ||
+                        Number(style.opacity || 1) <= 0 || rect.width < 16 || rect.height < 16 ||
+                        rect.width > 160 || rect.height > 160 || rect.left < 0 || rect.top < 0 ||
+                        rect.left > 180 || rect.top > 180) {
+                        continue;
+                    }
+                    const text = [
+                        owner.innerText || '',
+                        owner.getAttribute('aria-label') || '',
+                        owner.getAttribute('title') || '',
+                        owner.getAttribute('class') || ''
+                    ].join(' ').trim();
+                    const centerX = rect.left + rect.width / 2;
+                    const centerY = rect.top + rect.height / 2;
+                    const distance = Math.abs(centerX - width * 0.043) +
+                        Math.abs(centerY - height * 0.073);
+                    let score = 1000 - distance;
+                    if (/关闭|返回|退出|close|back|cancel|dismiss|(?:^|[\s_-])[x×✕✖](?:$|[\s_-])/i.test(text)) score += 500;
+                    if (centerX <= width * 0.12 && centerY <= height * 0.16) score += 180;
+                    candidates.push({ x: centerX, y: centerY, score });
+                }
+                candidates.sort((a, b) => b.score - a.score);
+                return candidates[0] || {
+                    x: width * 0.043,
+                    y: height * 0.073
+                };
+            }"""
+        )
+        points = [close_point, {"x": width * 0.043, "y": height * 0.073}]
+        attempted = set()
+        for point in points:
+            if not isinstance(point, dict) or point.get("x") is None or point.get("y") is None:
+                continue
+            key = (round(float(point["x"]), 1), round(float(point["y"]), 1))
+            if key in attempted:
+                continue
+            attempted.add(key)
+            await _human_delay(page, 250, 700)
+            await page.mouse.click(float(point["x"]), float(point["y"]))
+            for _ in range(10):
+                await page.wait_for_timeout(400)
+                updated_url = str(getattr(page, "url", "") or "")
+                if "/search/" in updated_url and "modal_id=" not in updated_url:
+                    return True
+    except Exception as exc:
+        logger.warning(f"[AccountWarmup] failed to close Douyin search video modal: {exc}")
+
+    try:
+        await page.keyboard.press("Escape")
+        for _ in range(8):
+            await page.wait_for_timeout(400)
+            updated_url = str(getattr(page, "url", "") or "")
+            if "/search/" in updated_url and "modal_id=" not in updated_url:
+                return True
+    except Exception:
+        pass
+    return False
 
 
 async def _search_xiaohongshu_keyword(page: Any, keyword: str, record_id: str = "") -> bool:
@@ -5827,7 +6792,6 @@ async def _execute_warmup_record(record_id: str) -> None:
     context = None
     page = None
     playwright = None
-    keep_browser_for_debug = False
     counts: Dict[str, int] = {}
     try:
         store = _load_store()
@@ -6020,7 +6984,6 @@ async def _execute_warmup_record(record_id: str) -> None:
         _update_record_fields(record_id, content_note=f"已进入抖音，正在搜索：{keyword}")
         search_done = await _search_douyin_keyword(page, keyword, record_id=record_id)
         if not search_done:
-            keep_browser_for_debug = True
             raise RuntimeError("未找到抖音搜索框，请检查页面是否正常加载")
         _update_record_fields(record_id, content_note=f"已搜索关键词「{keyword}」，正在等待视频列表加载")
         if not await _wait_for_douyin_search_videos_loaded(page, timeout_ms=45000):
@@ -6029,7 +6992,6 @@ async def _execute_warmup_record(record_id: str) -> None:
 
         opened_first = await _open_douyin_video_with_retries(page, start_offset=0, attempts=5)
         if not opened_first:
-            keep_browser_for_debug = True
             raise RuntimeError("已打开搜索结果页，但未能进入具体视频播放页")
 
         while time.monotonic() < deadline:
@@ -6039,7 +7001,6 @@ async def _execute_warmup_record(record_id: str) -> None:
             if not await _is_douyin_video_page(page):
                 reopened = await _open_douyin_video_with_retries(page, start_offset=videos_in_keyword, attempts=4)
                 if not reopened:
-                    keep_browser_for_debug = True
                     raise RuntimeError("当前停留在搜索结果页，未进入视频播放页，已停止防止假刷")
             blocked_keyword = await _page_contains_blocked_keyword(page, rules)
             if blocked_keyword:
@@ -6079,7 +7040,6 @@ async def _execute_warmup_record(record_id: str) -> None:
                         await _wait_for_douyin_search_videos_loaded(page, timeout_ms=30000)
                     opened = await _open_douyin_video_with_retries(page, start_offset=0, attempts=5)
                     if not opened:
-                        keep_browser_for_debug = True
                         raise RuntimeError(f"关键词「{keyword}」未能打开具体视频页")
                 continue
 
@@ -6172,7 +7132,6 @@ async def _execute_warmup_record(record_id: str) -> None:
         )
     except Exception as exc:
         logger.exception(f"[AccountWarmup] auto assist failed record={record_id}: {exc}")
-        keep_browser_for_debug = bool(browser)
         screenshot_path = await _save_error_screenshot(page, record_id)
         screenshot_note = f"；错误截图：{screenshot_path}" if screenshot_path else "；错误截图保存失败"
         _update_record_fields(
@@ -6180,17 +7139,10 @@ async def _execute_warmup_record(record_id: str) -> None:
             status="failed",
             summary="自动辅助执行失败",
             action_counts=counts,
-            content_note=f"{exc}{screenshot_note}；浏览器将保留 3 分钟方便查看卡住位置",
+            content_note=f"{exc}{screenshot_note}",
             finished_at=_now(),
         )
     finally:
-        with _RUNNING_LOCK:
-            _RUNNING_RECORDS.pop(record_id, None)
-        if keep_browser_for_debug:
-            try:
-                await asyncio.sleep(180)
-            except Exception:
-                pass
         try:
             if context:
                 await context.close()
@@ -6265,6 +7217,10 @@ async def summary() -> Dict[str, Any]:
     if _reconcile_warmup_records(store):
         _save_store(store)
     running = [row for row in store["records"] if row.get("status") == "running"]
+    queued = [row for row in store["records"] if row.get("status") == "queued"]
+    with _RUNNING_LOCK:
+        active_count = len(_WARMUP_ACTIVE_IDS)
+        queued_count = len(_WARMUP_QUEUED_IDS)
     finished = [row for row in store["records"] if row.get("status") == "finished"]
     return {
         "success": True,
@@ -6274,6 +7230,9 @@ async def summary() -> Dict[str, Any]:
             "records": len(store["records"]),
             "running": len(running),
             "finished": len(finished),
+            "warmup_concurrency": _get_warmup_max_concurrency(),
+            "warmup_active": active_count,
+            "warmup_queued": max(queued_count, len(queued)),
             "mode": "accessibility_auto_assist",
         },
     }
@@ -6476,6 +7435,11 @@ def _create_warmup_record(
         "stage_label": _stage_label(active_stage, warmup_day),
         "status": "queued" if auto_run else "pending",
         "run_mode": "auto_assist" if auto_run else "manual_assist",
+        "attempt_count": 0,
+        "failure_count": 0,
+        "max_attempts": 2,
+        "queue_position": None,
+        "queue_order": None,
         "content_note": "",
         "summary": f"{_stage_label(active_stage, warmup_day)}，自动辅助执行已排队。" if auto_run else f"已生成{platform_name}搜索辅助任务。",
         "action_counts": {
@@ -6514,22 +7478,192 @@ def _resolve_record_start_values(
     return keyword, planned_minutes
 
 
-def _schedule_warmup_record(record_id: str) -> None:
+def _schedule_warmup_record(record_id: str, *, at_tail: bool = True) -> None:
+    """Add one record to the warmup-only FIFO queue."""
+    store = _load_store()
+    record = _find_by_id(store.get("records", []), record_id)
+    if not record:
+        return
+
+    global _WARMUP_QUEUE_SEQUENCE
     with _RUNNING_LOCK:
-        previous = _RUNNING_RECORDS.pop(record_id, None)
-        if previous and not previous.done():
-            previous.cancel()
-    task = asyncio.create_task(_execute_warmup_record_queued(record_id))
-    with _RUNNING_LOCK:
-        _RUNNING_RECORDS[record_id] = task
+        if record_id in _WARMUP_ACTIVE_IDS or record_id in _WARMUP_QUEUED_IDS:
+            return
+        _WARMUP_QUEUE_SEQUENCE += 1
+        record["queue_order"] = _WARMUP_QUEUE_SEQUENCE
+        if at_tail:
+            _WARMUP_QUEUE.append(record_id)
+        else:
+            _WARMUP_QUEUE.appendleft(record_id)
+        _WARMUP_QUEUED_IDS.add(record_id)
+
+    record["status"] = "queued"
+    record["queue_position"] = None
+    record["updated_at"] = _now()
+    _save_store(store)
+    _refresh_warmup_queue_metadata(store)
+    _ensure_warmup_dispatcher()
+    _notify_warmup_dispatcher()
 
 
-async def _execute_warmup_record_queued(record_id: str) -> None:
-    max_concurrency = _get_warmup_max_concurrency()
-    logger.info(f"[AccountWarmup] queued record={record_id} max_concurrency={max_concurrency}")
-    async with _get_warmup_run_semaphore():
-        logger.info(f"[AccountWarmup] start queued record={record_id}")
+def _increment_warmup_attempt(record_id: str) -> int:
+    store = _load_store()
+    record = _find_by_id(store.get("records", []), record_id)
+    if not record:
+        return 0
+    attempt_count = max(0, _safe_int(record.get("attempt_count"), 0)) + 1
+    record["attempt_count"] = attempt_count
+    record["updated_at"] = _now()
+    _save_store(store)
+    return attempt_count
+
+
+def _increment_warmup_failure(record_id: str) -> int:
+    store = _load_store()
+    record = _find_by_id(store.get("records", []), record_id)
+    if not record:
+        return 0
+    failure_count = max(0, _safe_int(record.get("failure_count"), 0)) + 1
+    record["failure_count"] = failure_count
+    record["updated_at"] = _now()
+    _save_store(store)
+    return failure_count
+
+
+def _enqueue_warmup_retry(record_id: str, failure_count: int) -> None:
+    store = _load_store()
+    record = _find_by_id(store.get("records", []), record_id)
+    if not record:
+        return
+
+    global _WARMUP_QUEUE_SEQUENCE
+    with _RUNNING_LOCK:
+        if record_id not in _WARMUP_QUEUED_IDS and record_id not in _WARMUP_ACTIVE_IDS:
+            _WARMUP_QUEUE_SEQUENCE += 1
+            record["queue_order"] = _WARMUP_QUEUE_SEQUENCE
+            _WARMUP_QUEUE.append(record_id)
+            _WARMUP_QUEUED_IDS.add(record_id)
+
+    record["status"] = "queued"
+    record["queue_position"] = None
+    record["started_at"] = ""
+    record["finished_at"] = ""
+    record["summary"] = f"第 {failure_count} 次执行失败，已排到队尾等待重试"
+    record["updated_at"] = _now()
+    _save_store(store)
+    _refresh_warmup_queue_metadata(store)
+
+
+async def _warmup_dispatcher() -> None:
+    logger.info(f"[AccountWarmup] FIFO dispatcher started max_concurrency={_get_warmup_max_concurrency()}")
+    event = _ensure_warmup_queue_event()
+    while True:
+        while True:
+            with _RUNNING_LOCK:
+                if not _WARMUP_QUEUE or len(_WARMUP_ACTIVE_IDS) >= _get_warmup_max_concurrency():
+                    break
+                record_id = _WARMUP_QUEUE.popleft()
+                _WARMUP_QUEUED_IDS.discard(record_id)
+                _WARMUP_ACTIVE_IDS.add(record_id)
+
+            try:
+                store = _load_store()
+                record = _find_by_id(store.get("records", []), record_id)
+            except Exception as exc:
+                logger.exception(f"[AccountWarmup] failed to load queued record={record_id}: {exc}")
+                with _RUNNING_LOCK:
+                    _WARMUP_ACTIVE_IDS.discard(record_id)
+                continue
+            if not record or record.get("status") != "queued":
+                with _RUNNING_LOCK:
+                    _WARMUP_ACTIVE_IDS.discard(record_id)
+                continue
+            record["status"] = "running"
+            record["queue_position"] = None
+            record["summary"] = record.get("summary") or "养号任务已分配浏览器，准备启动"
+            record["updated_at"] = _now()
+            try:
+                _save_store(store)
+                task = asyncio.create_task(_run_warmup_queue_item(record_id))
+            except Exception as exc:
+                logger.exception(f"[AccountWarmup] failed to dispatch record={record_id}: {exc}")
+                with _RUNNING_LOCK:
+                    _WARMUP_ACTIVE_IDS.discard(record_id)
+                _update_record_fields(
+                    record_id,
+                    status="failed",
+                    summary="养号任务调度失败",
+                    content_note=str(exc),
+                    finished_at=_now(),
+                )
+                continue
+            with _RUNNING_LOCK:
+                _RUNNING_RECORDS[record_id] = task
+            logger.info(
+                f"[AccountWarmup] start record={record_id} active={len(_WARMUP_ACTIVE_IDS)} "
+                f"queued={len(_WARMUP_QUEUED_IDS)}"
+            )
+
+        _refresh_warmup_queue_metadata()
+        event.clear()
+        with _RUNNING_LOCK:
+            has_capacity = len(_WARMUP_ACTIVE_IDS) < _get_warmup_max_concurrency()
+            has_queued = bool(_WARMUP_QUEUE)
+        if has_capacity and has_queued:
+            continue
+        await event.wait()
+
+
+async def _run_warmup_queue_item(record_id: str) -> None:
+    retry_failure_count: Optional[int] = None
+    try:
+        _increment_warmup_attempt(record_id)
         await _execute_warmup_record(record_id)
+        status = _record_status(record_id)
+        if status == "failed":
+            failure_count = _increment_warmup_failure(record_id)
+            if failure_count < 2 and _record_status(record_id) != "cancelled":
+                retry_failure_count = failure_count
+            elif _record_status(record_id) != "cancelled":
+                _update_record_fields(
+                    record_id,
+                    summary="任务连续失败两次，已从养号运行队列移除",
+                    content_note="已达到最大重试次数，请检查账号、网络或验证状态后重新执行",
+                    finished_at=_now(),
+                )
+    except asyncio.CancelledError:
+        if _record_status(record_id) != "cancelled":
+            _update_record_fields(
+                record_id,
+                status="cancelled",
+                summary="养号任务已取消",
+                finished_at=_now(),
+            )
+        raise
+    except Exception as exc:
+        logger.exception(f"[AccountWarmup] queue item failed record={record_id}: {exc}")
+        status = _record_status(record_id)
+        if status != "cancelled":
+            _update_record_fields(
+                record_id,
+                status="failed",
+                summary="自动辅助执行失败",
+                content_note=str(exc),
+                finished_at=_now(),
+            )
+            failure_count = _increment_warmup_failure(record_id)
+            if failure_count < 2:
+                retry_failure_count = failure_count
+    finally:
+        with _RUNNING_LOCK:
+            _WARMUP_ACTIVE_IDS.discard(record_id)
+            current = asyncio.current_task()
+            if _RUNNING_RECORDS.get(record_id) is current:
+                _RUNNING_RECORDS.pop(record_id, None)
+        if retry_failure_count is not None and _record_status(record_id) != "cancelled":
+            _enqueue_warmup_retry(record_id, retry_failure_count)
+        _refresh_warmup_queue_metadata()
+        _notify_warmup_dispatcher()
 
 
 @router.post("/records/start")
@@ -6685,7 +7819,9 @@ async def run_record(record_id: str) -> Dict[str, Any]:
     if record.get("status") in {"queued", "running"}:
         with _RUNNING_LOCK:
             task = _RUNNING_RECORDS.get(record_id)
-            if task and not task.done():
+            queued = record_id in _WARMUP_QUEUED_IDS
+            active = record_id in _WARMUP_ACTIVE_IDS
+            if queued or active or (task and not task.done()):
                 return {"success": True, "message": "任务已在队列或自动执行中", "data": record}
     account_id = record.get("account_id")
     if account_id and any(
@@ -6719,6 +7855,11 @@ async def run_record(record_id: str) -> Dict[str, Any]:
     search_template = PLATFORM_SEARCH_URLS.get(platform, PLATFORM_SEARCH_URLS["douyin"])
     record["status"] = "queued"
     record["run_mode"] = "auto_assist"
+    record["attempt_count"] = 0
+    record["failure_count"] = 0
+    record["max_attempts"] = 2
+    record["queue_position"] = None
+    record["queue_order"] = None
     record["keyword"] = keyword
     record["search_url"] = search_template.format(keyword=quote(keyword))
     record["planned_minutes"] = planned_minutes
@@ -6743,12 +7884,19 @@ async def cancel_record(record_id: str) -> Dict[str, Any]:
     record["status"] = "cancelled"
     record["summary"] = "用户已停止自动辅助执行"
     record["finished_at"] = record.get("finished_at") or _now()
+    record["queue_position"] = None
     record["updated_at"] = _now()
     _save_store(store)
     with _RUNNING_LOCK:
+        _WARMUP_QUEUED_IDS.discard(record_id)
+        remaining = [queued_id for queued_id in _WARMUP_QUEUE if queued_id != record_id]
+        _WARMUP_QUEUE.clear()
+        _WARMUP_QUEUE.extend(remaining)
         task = _RUNNING_RECORDS.get(record_id)
         if task and not task.done():
             task.cancel()
+    _refresh_warmup_queue_metadata()
+    _notify_warmup_dispatcher()
     return {"success": True, "message": "已发送停止指令", "data": record}
 
 
@@ -6764,9 +7912,16 @@ async def delete_record(record_id: str) -> Dict[str, Any]:
         if task and not task.done():
             raise HTTPException(status_code=400, detail="任务正在自动执行，请先停止后再删除")
         _RUNNING_RECORDS.pop(record_id, None)
+        _WARMUP_QUEUED_IDS.discard(record_id)
+        _WARMUP_ACTIVE_IDS.discard(record_id)
+        remaining = [queued_id for queued_id in _WARMUP_QUEUE if queued_id != record_id]
+        _WARMUP_QUEUE.clear()
+        _WARMUP_QUEUE.extend(remaining)
 
     store["records"] = [item for item in store["records"] if item.get("id") != record_id]
     _save_store(store)
+    _refresh_warmup_queue_metadata(store)
+    _notify_warmup_dispatcher()
     return {"success": True, "message": "养号记录已删除"}
 
 

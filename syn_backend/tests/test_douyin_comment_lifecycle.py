@@ -73,6 +73,11 @@ class DouyinCommentPublishMatchingTests(unittest.TestCase):
                 _response(text="另一条评论"), **expected
             )
         )
+        self.assertFalse(
+            warmup._matches_douyin_comment_publish_response(
+                _response(aweme_id=""), **expected
+            )
+        )
 
     def test_parallel_pages_are_correlated_by_aweme_and_text(self):
         first = _response(aweme_id="111", text="评论A")
@@ -174,9 +179,26 @@ class _FakePage:
         self.keyboard = _FakeKeyboard()
         self.mouse = SimpleNamespace(click=AsyncMock())
         self.response = _FakeResponse()
+        self._listeners = {}
 
     async def evaluate(self, script, arg=None):
         return True
+
+    def on(self, event, listener):
+        self._listeners.setdefault(event, []).append(listener)
+
+    def remove_listener(self, event, listener):
+        listeners = self._listeners.get(event, [])
+        if listener in listeners:
+            listeners.remove(listener)
+
+    def emit_response(self, response=None):
+        response = response or self.response
+        for listener in list(self._listeners.get("response", [])):
+            listener(response)
+
+    def response_listener_count(self):
+        return len(self._listeners.get("response", []))
 
     def expect_response(self, predicate, timeout):
         self.expect_timeout = timeout
@@ -184,11 +206,86 @@ class _FakePage:
         return _FakeExpectResponse(self.response, predicate)
 
 
+def _send_button_for(page):
+    return SimpleNamespace(click=AsyncMock(side_effect=page.emit_response))
+
+
 class DouyinCommentPublishCaptureTests(unittest.IsolatedAsyncioTestCase):
+    async def test_comment_image_upload_accepts_file_chooser_preview(self):
+        image_path = Path(tempfile.gettempdir()) / "douyin-comment-test.png"
+        image_path.write_bytes(b"test-image")
+        button = SimpleNamespace(first=None, click=AsyncMock())
+        button.first = button
+        file_chooser = SimpleNamespace(set_files=AsyncMock())
+
+        class FileChooserContext:
+            async def __aenter__(self):
+                return SimpleNamespace(value=self._value())
+
+            async def __aexit__(self, exc_type, exc, traceback):
+                return False
+
+            async def _value(self):
+                return file_chooser
+
+        page = SimpleNamespace(
+            evaluate=AsyncMock(side_effect=[True, {"attached": True}]),
+            locator=MagicMock(return_value=button),
+            expect_file_chooser=MagicMock(return_value=FileChooserContext()),
+            wait_for_timeout=AsyncMock(),
+        )
+        editor = SimpleNamespace(bounding_box=AsyncMock(return_value={"x": 900, "y": 600, "width": 200, "height": 40}))
+
+        try:
+            with patch.object(warmup, "_log_douyin_comment_stage") as log_stage:
+                result = await warmup._upload_douyin_comment_images(
+                    page,
+                    editor,
+                    [image_path],
+                    record_id="image-file-chooser",
+                )
+        finally:
+            image_path.unlink(missing_ok=True)
+
+        self.assertTrue(result)
+        button.click.assert_awaited_once()
+        file_chooser.set_files.assert_awaited_once_with([str(image_path.resolve())])
+        self.assertEqual(log_stage.call_args.args[:2], ("image-file-chooser", "comment_images_uploaded"))
+        self.assertEqual(log_stage.call_args.kwargs["method"], "file_chooser")
+
+    async def test_send_comment_reports_image_upload_failure_without_clicking_send(self):
+        page = _FakePage()
+        editor = SimpleNamespace()
+        send_button = _send_button_for(page)
+
+        with (
+            patch.object(warmup, "_human_delay", new=AsyncMock()),
+            patch.object(warmup, "_current_douyin_aweme_id", new=AsyncMock(return_value=page.url.rsplit("/", 1)[-1])),
+            patch.object(warmup, "_find_douyin_comment_editor", new=AsyncMock(return_value=editor)),
+            patch.object(warmup, "_fill_douyin_comment_editor", new=AsyncMock(return_value=True)),
+            patch.object(warmup, "_upload_douyin_comment_images", new=AsyncMock(return_value=False)),
+            patch.object(warmup, "_find_douyin_comment_send_button", new=AsyncMock(return_value=send_button)),
+        ):
+            result = await warmup._send_comment_in_panel(
+                page,
+                "图文评论",
+                record_id="image-upload-failed",
+                image_paths=["C:/missing/comment.png"],
+            )
+
+        self.assertEqual(
+            result,
+            {
+                "image_upload_failed": True,
+                "error": "抖音评论图片上传失败，未点击发送",
+            },
+        )
+        send_button.click.assert_not_awaited()
+
     async def test_send_comment_captures_cid_and_persists_lifecycle_record(self):
         page = _FakePage()
         editor = SimpleNamespace()
-        send_button = SimpleNamespace(click=AsyncMock())
+        send_button = _send_button_for(page)
         persisted = {
             "storage": "database",
             "record": {"cid": "7674841627068449562"},
@@ -230,20 +327,206 @@ class DouyinCommentPublishCaptureTests(unittest.IsolatedAsyncioTestCase):
             )
 
         self.assertEqual(result, persisted)
-        self.assertEqual(page.expect_timeout, 30000)
         send_button.click.assert_awaited_once()
-        self.assertFalse(
-            page.publish_response_predicate(_response(aweme_id="other", text="好看"))
-        )
-        self.assertFalse(
-            page.publish_response_predicate(_response(aweme_id="7674583351902301641", text="另一条"))
-        )
+        self.assertEqual(page.response_listener_count(), 0)
         lifecycle_record = persist.call_args.args[0]
         self.assertEqual(lifecycle_record["cid"], "7674841627068449562")
         self.assertEqual(lifecycle_record["aweme_id"], "7674583351902301641")
         self.assertEqual(lifecycle_record["account_id"], "account-1")
         self.assertEqual(lifecycle_record["account_uid"], "5815528166")
         self.assertEqual(lifecycle_record["status"], "active")
+
+    async def test_send_comment_waits_for_verification_before_returning(self):
+        page = _FakePage()
+        editor = SimpleNamespace()
+        send_button = _send_button_for(page)
+        persisted = {
+            "storage": "database",
+            "record": {"cid": "7674841627068449562"},
+        }
+        states = []
+
+        with (
+            patch.object(warmup, "_human_delay", new=AsyncMock()),
+            patch.object(
+                warmup,
+                "_douyin_comment_verification_required",
+                new=AsyncMock(return_value=True),
+            ),
+            patch.object(
+                warmup,
+                "_wait_for_douyin_comment_verification",
+                new=AsyncMock(side_effect=lambda *_args, **_kwargs: (page.emit_response(), True)[1]),
+            ) as wait_for_verification,
+            patch.object(
+                warmup,
+                "_find_douyin_comment_editor",
+                new=AsyncMock(return_value=editor),
+            ),
+            patch.object(
+                warmup,
+                "_fill_douyin_comment_editor",
+                new=AsyncMock(return_value=True),
+            ),
+            patch.object(
+                warmup,
+                "_find_douyin_comment_send_button",
+                new=AsyncMock(return_value=send_button),
+            ),
+            patch.object(
+                warmup.douyin_comment_lifecycle_service,
+                "persist_published_comment",
+                return_value=persisted,
+            ),
+        ):
+            result = await warmup._send_comment_in_panel(
+                page,
+                "好看",
+                account_id="account-1",
+                record_id="search_outreach-1",
+                wait_for_verification=True,
+                verification_state_callback=states.append,
+            )
+
+        self.assertEqual(result, persisted)
+        wait_for_verification.assert_awaited_once_with(page, timeout_seconds=180)
+        self.assertEqual(states, ["waiting_verification", "running"])
+        send_button.click.assert_awaited_once()
+
+    async def test_send_comment_ignores_challenge_response_and_uses_post_verification_cid(self):
+        class ChallengeResponse(_FakeResponse):
+            async def json(self):
+                return {"status_code": 8, "message": "需要验证"}
+
+        page = _FakePage()
+        challenge_response = ChallengeResponse()
+        final_response = _FakeResponse()
+        editor = SimpleNamespace()
+
+        async def click():
+            page.emit_response(challenge_response)
+
+        async def complete_verification(*_args, **_kwargs):
+            page.emit_response(final_response)
+            return True
+
+        send_button = SimpleNamespace(click=AsyncMock(side_effect=click))
+        persisted = {
+            "storage": "database",
+            "record": {"cid": "7674841627068449562"},
+        }
+
+        with (
+            patch.object(warmup, "_human_delay", new=AsyncMock()),
+            patch.object(warmup, "_douyin_comment_verification_required", new=AsyncMock(return_value=True)),
+            patch.object(
+                warmup,
+                "_wait_for_douyin_comment_verification",
+                new=AsyncMock(side_effect=complete_verification),
+            ),
+            patch.object(warmup, "_find_douyin_comment_editor", new=AsyncMock(return_value=editor)),
+            patch.object(warmup, "_fill_douyin_comment_editor", new=AsyncMock(return_value=True)),
+            patch.object(warmup, "_find_douyin_comment_send_button", new=AsyncMock(return_value=send_button)),
+            patch.object(
+                warmup.douyin_comment_lifecycle_service,
+                "persist_published_comment",
+                return_value=persisted,
+            ),
+        ):
+            result = await warmup._send_comment_in_panel(
+                page,
+                "好看",
+                account_id="account-1",
+                record_id="verification-two-responses",
+                wait_for_verification=True,
+                expected_aweme_id="7674583351902301641",
+            )
+
+        self.assertEqual(result, persisted)
+        send_button.click.assert_awaited_once()
+        self.assertEqual(page.response_listener_count(), 0)
+
+    async def test_send_comment_reports_verification_timeout_without_retrying(self):
+        page = _FakePage()
+        editor = SimpleNamespace()
+        send_button = _send_button_for(page)
+        states = []
+
+        with (
+            patch.object(warmup, "_human_delay", new=AsyncMock()),
+            patch.object(
+                warmup,
+                "_douyin_comment_verification_required",
+                new=AsyncMock(return_value=True),
+            ),
+            patch.object(
+                warmup,
+                "_wait_for_douyin_comment_verification",
+                new=AsyncMock(return_value=False),
+            ),
+            patch.object(
+                warmup,
+                "_find_douyin_comment_editor",
+                new=AsyncMock(return_value=editor),
+            ),
+            patch.object(
+                warmup,
+                "_fill_douyin_comment_editor",
+                new=AsyncMock(return_value=True),
+            ),
+            patch.object(
+                warmup,
+                "_find_douyin_comment_send_button",
+                new=AsyncMock(return_value=send_button),
+            ),
+        ):
+            result = await warmup._send_comment_in_panel(
+                page,
+                "好看",
+                record_id="search_outreach-timeout",
+                wait_for_verification=True,
+                verification_state_callback=states.append,
+            )
+
+        self.assertTrue(result["verification_required"])
+        self.assertFalse(result["verification_completed"])
+        self.assertEqual(states, ["waiting_verification"])
+        send_button.click.assert_awaited_once()
+
+    async def test_send_comment_marks_visible_publish_feedback_as_unconfirmed_after_verification(self):
+        class UnreadableResponse(_FakeResponse):
+            async def json(self):
+                raise ValueError("not json")
+
+        page = _FakePage()
+        page.response = UnreadableResponse()
+        editor = SimpleNamespace()
+        send_button = _send_button_for(page)
+
+        with (
+            patch.object(warmup, "_human_delay", new=AsyncMock()),
+            patch.object(warmup, "_douyin_comment_verification_required", new=AsyncMock(return_value=True)),
+            patch.object(
+                warmup,
+                "_wait_for_douyin_comment_verification",
+                new=AsyncMock(side_effect=lambda *_args, **_kwargs: (page.emit_response(), True)[1]),
+            ),
+            patch.object(warmup, "_douyin_comment_publish_ui_confirmed", new=AsyncMock(return_value=True)),
+            patch.object(warmup, "_find_douyin_comment_editor", new=AsyncMock(return_value=editor)),
+            patch.object(warmup, "_fill_douyin_comment_editor", new=AsyncMock(return_value=True)),
+            patch.object(warmup, "_find_douyin_comment_send_button", new=AsyncMock(return_value=send_button)),
+        ):
+            result = await warmup._send_comment_in_panel(
+                page,
+                "好看",
+                record_id="verification-unconfirmed",
+                wait_for_verification=True,
+                expected_aweme_id="7674583351902301641",
+            )
+
+        self.assertTrue(result["publish_unconfirmed"])
+        self.assertTrue(result["verification_completed"])
+        send_button.click.assert_awaited_once()
 
     async def test_send_comment_stops_immediately_when_editor_is_missing(self):
         page = _FakePage()

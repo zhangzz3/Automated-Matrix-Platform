@@ -860,10 +860,22 @@ async def _classify_account_video_state(
     return "error", "平台视频页面加载不完整，未确认账号登录态"
 
 
+def _runtime_log_dir(*parts: str) -> Path:
+    try:
+        from utils.runtime_paths import runtime_logs_dir
+
+        return runtime_logs_dir(*parts)
+    except Exception:
+        data_dir = os.getenv("SYNAPSE_DATA_DIR")
+        root = Path(data_dir) / "logs" if data_dir else Path(__file__).resolve().parents[1] / "logs"
+        path = root.joinpath(*parts)
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+
 def _append_sec_uid_log(message: str) -> None:
     try:
-        log_root = Path(__file__).resolve().parents[1] / "logs"
-        log_root.mkdir(parents=True, exist_ok=True)
+        log_root = _runtime_log_dir()
         stamp = datetime.now(timezone.utc).isoformat()
         with (log_root / "sec_uid_worker.log").open("a", encoding="utf-8") as fh:
             fh.write(f"[{stamp}] {message}\n")
@@ -1118,12 +1130,7 @@ async def open_creator_center(req: OpenCreatorCenterRequest):
             if login_state == "error":
                 with contextlib.suppress(Exception):
                     safe_platform = _normalize_account_video_platform(platform_code) or "unknown"
-                    screenshot_path = (
-                        Path(__file__).resolve().parents[1]
-                        / "logs"
-                        / "account_video_open_errors"
-                        / f"{safe_platform}_login_check_failed.png"
-                    )
+                    screenshot_path = _runtime_log_dir("account_video_open_errors") / f"{safe_platform}_login_check_failed.png"
                     screenshot_path.parent.mkdir(parents=True, exist_ok=True)
                     await page.screenshot(path=str(screenshot_path), full_page=False)
                     logger.warning(f"[Worker] Account video login-check screenshot saved: {screenshot_path}")
@@ -1146,8 +1153,7 @@ async def open_creator_center(req: OpenCreatorCenterRequest):
             if channels_state != "logged_in":
                 logger.error(f"[Worker] WeChat Channels login check failed: {channels_reason}")
                 try:
-                    screenshot_path = Path("logs") / f"channels_login_redirect_{req.account_id}.png"
-                    screenshot_path.parent.mkdir(exist_ok=True)
+                    screenshot_path = _runtime_log_dir() / f"channels_login_redirect_{req.account_id}.png"
                     await page.screenshot(path=str(screenshot_path), full_page=False)
                     logger.info(f"[Worker] Screenshot saved: {screenshot_path}")
                 except Exception:
@@ -1173,8 +1179,7 @@ async def open_creator_center(req: OpenCreatorCenterRequest):
                 logger.error(f"[Worker] WeChat Channels redirected to login page, cookies may be invalid")
                 # 截图保存（用于调试）
                 try:
-                    screenshot_path = Path("logs") / f"channels_login_redirect_{req.account_id}.png"
-                    screenshot_path.parent.mkdir(exist_ok=True)
+                    screenshot_path = _runtime_log_dir() / f"channels_login_redirect_{req.account_id}.png"
                     await page.screenshot(path=str(screenshot_path), full_page=False)
                     logger.info(f"[Worker] Screenshot saved: {screenshot_path}")
                 except Exception:

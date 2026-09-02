@@ -147,6 +147,11 @@ type WarmupRecord = {
   started_at: string
   finished_at?: string
   updated_at?: string
+  attempt_count?: number
+  failure_count?: number
+  max_attempts?: number
+  queue_position?: number | null
+  queue_order?: number | null
 }
 
 type Summary = {
@@ -156,6 +161,9 @@ type Summary = {
   running: number
   finished: number
   mode: string
+  warmup_concurrency?: number
+  warmup_active?: number
+  warmup_queued?: number
 }
 
 type WarmupSection = "overview" | "personas" | "bindings" | "operate" | "records"
@@ -561,13 +569,16 @@ function getRecordStatusClass(record: WarmupRecord) {
 
 function getRecordDisplayNote(record: WarmupRecord) {
   if (isQueuedRecord(record)) {
-    return record.summary || "任务已排队，等待浏览器执行槽"
+    const position = record.queue_position ? `当前第 ${record.queue_position} 位` : "等待分配浏览器"
+    return `${record.summary || "任务已排队，等待浏览器执行槽"}（${position}）`
   }
   if (record.status === "running") {
     return record.content_note || record.summary || "-"
   }
   if (record.status === "failed") {
-    return record.content_note || record.summary || "-"
+    const attempts = record.failure_count ? `失败 ${record.failure_count}/${record.max_attempts || 2} 次` : ""
+    const note = record.content_note || record.summary || "-"
+    return attempts ? `${note}（${attempts}）` : note
   }
   if (record.content_note && !isRunningProgressNote(record.content_note)) {
     return record.content_note
@@ -1290,6 +1301,10 @@ function AccountWarmupPageContent() {
                 <MetricBlock label="运行中" value={dashboard.running} tone="blue" />
                 <MetricBlock label="已完成" value={dashboard.finished} tone="green" />
                 <MetricBlock label="失败" value={dashboard.failed} tone="red" />
+              </CardContent>
+              <CardContent className="border-t border-white/10 pt-3 text-sm text-white/55">
+                养号浏览器队列：{summary?.warmup_active ?? dashboard.running}/{summary?.warmup_concurrency ?? 5} 个运行中，
+                等待 {summary?.warmup_queued ?? records.filter((record) => isQueuedRecord(record)).length} 个
               </CardContent>
             </Card>
 

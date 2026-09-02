@@ -1422,7 +1422,7 @@ async def test_model_connection(request: TestConnectionRequest):
     测试 AI 模型配置是否可以正常连接
 
     支持的 service_type:
-    - chat: 对话模型测试
+    - chat / comment_reply_text / comment_reply_vision: 对话模型测试
     - function_calling: Function Calling 模型测试
     - cover_generation: 图像生成模型测试
     - tikhub: TikHub API 鉴权测试
@@ -1431,7 +1431,7 @@ async def test_model_connection(request: TestConnectionRequest):
 
     try:
         # 根据不同的服务类型进行测试
-        if request.service_type in ["chat", "function_calling"]:
+        if request.service_type in ["chat", "function_calling", "comment_reply_text", "comment_reply_vision"]:
             # 对话模型和 Function Calling 模型都使用聊天完成接口测试
             if not request.base_url:
                 raise HTTPException(

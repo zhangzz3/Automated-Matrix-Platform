@@ -6,6 +6,7 @@ import contextlib
 from pathlib import Path
 from utils.playwright_provider import async_playwright
 from loguru import logger
+from utils.runtime_paths import runtime_logs_dir
 from myUtils.playwright_context_factory import create_context_with_policy
 from myUtils.cookie_manager import cookie_manager
 
@@ -162,7 +163,7 @@ async def cookie_auth_douyin(file_path):
 
             if not valid_cookie_found:
                 logger.error(f"[Douyin Check] ❌ No valid auth cookies found - cookie expired")
-                await page.screenshot(path=str(BASE_DIR / "logs" / f"douyin_fail_{int(time.time())}.png"))
+                await page.screenshot(path=str(runtime_logs_dir() / f"douyin_fail_{int(time.time())}.png"))
                 return {"status": "expired"}
 
             # Cookie有效，提取用户信息
@@ -369,7 +370,7 @@ async def cookie_auth_ks(file_path):
             # 验证逻辑
             if not new_auth_cookies:
                 logger.error(f"[Kuaishou Check] ❌ Failed to re-capture auth cookies - cookie expired")
-                await page.screenshot(path=str(BASE_DIR / "logs" / f"ks_fail_{int(time.time())}.png"))
+                await page.screenshot(path=str(runtime_logs_dir() / f"ks_fail_{int(time.time())}.png"))
                 return {"status": "expired"}
 
             valid_cookie_found = False
@@ -381,7 +382,7 @@ async def cookie_auth_ks(file_path):
 
             if not valid_cookie_found:
                 logger.error(f"[Kuaishou Check] ❌ No valid auth cookies found - cookie expired")
-                await page.screenshot(path=str(BASE_DIR / "logs" / f"ks_fail_{int(time.time())}.png"))
+                await page.screenshot(path=str(runtime_logs_dir() / f"ks_fail_{int(time.time())}.png"))
                 return {"status": "expired"}
 
             # 提取用户信息
@@ -479,7 +480,7 @@ async def cookie_auth_xhs(file_path):
             # 验证逻辑
             if not new_auth_cookies:
                 logger.error(f"[XHS Check] ❌ Failed to re-capture auth cookies - cookie expired")
-                await page.screenshot(path=str(BASE_DIR / "logs" / f"xhs_fail_{int(time.time())}.png"))
+                await page.screenshot(path=str(runtime_logs_dir() / f"xhs_fail_{int(time.time())}.png"))
                 return {"status": "expired"}
 
             valid_cookie_found = False
@@ -491,7 +492,7 @@ async def cookie_auth_xhs(file_path):
 
             if not valid_cookie_found:
                 logger.error(f"[XHS Check] ❌ No valid auth cookies found - cookie expired")
-                await page.screenshot(path=str(BASE_DIR / "logs" / f"xhs_fail_{int(time.time())}.png"))
+                await page.screenshot(path=str(runtime_logs_dir() / f"xhs_fail_{int(time.time())}.png"))
                 return {"status": "expired"}
 
             # 提取用户信息
@@ -589,7 +590,7 @@ async def cookie_auth_bilibili(file_path):
             # 验证逻辑
             if not new_auth_cookies:
                 logger.error(f"[Bilibili Check] ❌ Failed to re-capture auth cookies - cookie expired")
-                await page.screenshot(path=str(BASE_DIR / "logs" / f"bili_fail_{int(time.time())}.png"))
+                await page.screenshot(path=str(runtime_logs_dir() / f"bili_fail_{int(time.time())}.png"))
                 return {"status": "expired"}
 
             valid_cookie_found = False
@@ -601,7 +602,7 @@ async def cookie_auth_bilibili(file_path):
 
             if not valid_cookie_found:
                 logger.error(f"[Bilibili Check] ❌ No valid auth cookies found - cookie expired")
-                await page.screenshot(path=str(BASE_DIR / "logs" / f"bili_fail_{int(time.time())}.png"))
+                await page.screenshot(path=str(runtime_logs_dir() / f"bili_fail_{int(time.time())}.png"))
                 return {"status": "expired"}
 
             # 提取用户信息

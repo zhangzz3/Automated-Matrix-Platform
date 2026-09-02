@@ -20,7 +20,12 @@ import { useToast } from "@/components/ui/use-toast"
 import { API_ENDPOINTS } from "@/lib/env"
 import { cn } from "@/lib/utils"
 
-type ServiceType = "cover_generation" | "video_generation" | "speech_recognition"
+type ServiceType =
+  | "cover_generation"
+  | "video_generation"
+  | "speech_recognition"
+  | "comment_reply_text"
+  | "comment_reply_vision"
 
 type ProviderOption = {
   value: string
@@ -67,6 +72,18 @@ const DEFAULT_BASE_URLS: Record<ServiceType, Partial<Record<string, string>>> = 
     openai_compatible: "https://api.openai.com/v1",
   },
   speech_recognition: {
+    siliconflow: "https://api.siliconflow.cn/v1",
+    volcengine: "https://ark.cn-beijing.volces.com/api/v3",
+    openai: "https://api.openai.com/v1",
+    openai_compatible: "https://api.openai.com/v1",
+  },
+  comment_reply_text: {
+    siliconflow: "https://api.siliconflow.cn/v1",
+    volcengine: "https://ark.cn-beijing.volces.com/api/v3",
+    openai: "https://api.openai.com/v1",
+    openai_compatible: "https://api.openai.com/v1",
+  },
+  comment_reply_vision: {
     siliconflow: "https://api.siliconflow.cn/v1",
     volcengine: "https://ark.cn-beijing.volces.com/api/v3",
     openai: "https://api.openai.com/v1",

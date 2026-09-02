@@ -10,10 +10,11 @@ import re
 from pathlib import Path
 from datetime import datetime
 from typing import List, Set
+from utils.runtime_paths import runtime_logs_dir
 
 BASE_DIR = Path(__file__).parent.parent
 CONFIG_FILE = BASE_DIR / "config" / "guide_config.json"
-LEARNING_LOG = BASE_DIR / "logs" / "guide_learning.json"
+LEARNING_LOG = runtime_logs_dir() / "guide_learning.json"
 
 # 可疑按钮的特征
 SUSPICIOUS_PATTERNS = [

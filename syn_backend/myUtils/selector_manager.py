@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Any
 from loguru import logger
 from datetime import datetime
+from utils.runtime_paths import runtime_logs_dir
 
 Page = Any
 Locator = Any
@@ -178,10 +179,8 @@ class SelectorManager:
 
             # 截图保存
             if config.get("dynamic_detection", {}).get("snapshot_on_failure", True):
-                from config.conf import BASE_DIR
                 timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-                screenshot_path = Path(BASE_DIR) / "syn_backend" / "logs" / f"{platform}_{element_name}_fail_{timestamp}.png"
-                screenshot_path.parent.mkdir(parents=True, exist_ok=True)
+                screenshot_path = runtime_logs_dir() / f"{platform}_{element_name}_fail_{timestamp}.png"
 
                 try:
                     await page.screenshot(path=str(screenshot_path), full_page=True)

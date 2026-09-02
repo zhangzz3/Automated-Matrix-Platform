@@ -6,9 +6,9 @@ from pathlib import Path
 import os
 
 # 数据库路径配置
-# 假设此文件位于 syn_backend/myUtils/
-BASE_DIR = Path(__file__).parent.parent
-DB_PATH = BASE_DIR / "db" / "database.db"
+from fastapi_app.core.config import settings
+
+DB_PATH = Path(settings.DATABASE_PATH)
 
 class DistributionManager:
     def __init__(self, db_path=None):

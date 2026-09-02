@@ -19,7 +19,9 @@ import {
   Link2,
   ListChecks,
   Play,
+  Search,
   Settings,
+  Send,
   SlidersHorizontal,
   TrendingUp,
   UsersRound,
@@ -131,12 +133,14 @@ const navSections: NavSection[] = [
       { label: "数据趋势", href: "/analytics/trends", icon: TrendingUp },
     ],
   },
-  {
-    label: "智能",
-    items: [
-      { label: "评论回复", href: "/comment-replies", icon: MessageCircleReply },
-    ],
-  },
+    {
+      label: "智能",
+      items: [
+        { label: "评论回复", href: "/comment-replies", icon: MessageCircleReply },
+        { label: "引流评论", href: "/douyin-traffic", icon: Send },
+        { label: "搜索引流", href: "/douyin-search-outreach", icon: Search },
+      ],
+    },
   {
     label: "系统",
     items: [{ label: "系统设置", href: "/settings", icon: Settings }],

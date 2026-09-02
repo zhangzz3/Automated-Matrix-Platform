@@ -30,7 +30,9 @@
         "resources/synenv/Lib/site-packages/celery/__init__.py",
         "resources/synenv/Lib/site-packages/playwright/__init__.py",
         "resources/synenv/Lib/site-packages/patchright/__init__.py",
-        "resources/synenv/Lib/site-packages/socksio/__init__.py"
+        "resources/synenv/Lib/site-packages/socksio/__init__.py",
+        "resources/synenv/Lib/site-packages/socks.py",
+        "resources/synenv/Lib/site-packages/openai/__init__.py"
       ]
     },
     {
@@ -51,7 +53,23 @@
         "resources/syn_backend/fastapi_app/api/v1/account_warmup/router.py",
         "resources/syn_backend/fastapi_app/api/v1/analytics/router.py",
         "resources/syn_backend/fastapi_app/api/v1/ip_pool/router.py",
+        "resources/syn_backend/fastapi_app/api/v1/comment_replies/router.py",
+        "resources/syn_backend/fastapi_app/services/comment_ai_service.py",
+        "resources/syn_backend/fastapi_app/services/comment_reply_service.py",
         "resources/syn_backend/fastapi_app/cache/redis_client.py"
+      ]
+    },
+    {
+      "name": "抖音引流模块",
+      "files": [
+        "resources/syn_backend/fastapi_app/api/v1/douyin_traffic/router.py",
+        "resources/syn_backend/fastapi_app/api/v1/douyin_search_outreach/router.py",
+        "resources/syn_backend/fastapi_app/services/douyin_traffic_reply_service.py",
+        "resources/syn_backend/fastapi_app/services/douyin_search_outreach_service.py"
+      ],
+      "patterns": [
+        "^resources/frontend/standalone/\\.next/server/app/douyin-traffic/page\\.js$",
+        "^resources/frontend/standalone/\\.next/server/app/douyin-search-outreach/page\\.js$"
       ]
     },
     {
@@ -180,6 +198,36 @@
       "file": "resources/syn_backend/fastapi_app/services/vmess_adapter_service.py",
       "markers": [
         "xray"
+      ]
+    },
+    {
+      "file": "resources/syn_backend/fastapi_app/services/comment_ai_service.py",
+      "markers": [
+        "comment_reply_text",
+        "comment_reply_vision",
+        "secondary_comment"
+      ]
+    },
+    {
+      "file": "resources/syn_backend/fastapi_app/services/comment_reply_service.py",
+      "markers": [
+        "comment_ai_reply_jobs",
+        "process_ai_reply_jobs",
+        "仅一级评论可以进入 AI 回复队列"
+      ]
+    },
+    {
+      "file": "resources/syn_backend/fastapi_app/core/config.py",
+      "markers": [
+        "SYN_BACKEND_PORT",
+        "BACKEND_PORT"
+      ]
+    },
+    {
+      "file": "resources/syn_backend/fastapi_app/main.py",
+      "markers": [
+        "Path(settings.DATA_DIR) / \"db\" / \"task_queue.db\"",
+        "_is_canonical_app_data_dir"
       ]
     }
   ],

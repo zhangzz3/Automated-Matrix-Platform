@@ -1,6 +1,7 @@
 import json
 import os
 import asyncio
+import hashlib
 import random
 import re
 import secrets
@@ -15,6 +16,7 @@ from urllib.parse import parse_qs, urlencode, urlparse
 from fastapi_app.core.config import settings
 from fastapi_app.core.logger import logger
 from fastapi_app.core.timezone_utils import now_beijing_iso
+from fastapi_app.services.comment_ai_service import CommentAIService
 from myUtils.cookie_manager import cookie_manager
 
 
@@ -28,6 +30,13 @@ DOUYIN_OPENAPI_DEFAULT_SCOPE = "item.comment"
 DOUYIN_OPENAPI_REFRESH_LEEWAY_SECONDS = 3600
 DOUYIN_CREATOR_HOME_URL = "https://creator.douyin.com/creator-micro/home"
 DOUYIN_CREATOR_COMMENT_URL = "https://creator.douyin.com/creator-micro/interactive/comment"
+AI_REPLY_JOB_MAX_ATTEMPTS = 3
+AI_REPLY_JOB_STALE_SECONDS = 15 * 60
+AI_REPLY_JOB_RETRY_DELAYS = (60, 300)
+
+
+class AIReplySendBlockedError(ValueError):
+    """Raised when a queued AI reply no longer passes the send gate."""
 
 
 class CommentReplyService:
@@ -40,6 +49,8 @@ class CommentReplyService:
         self._auto_last_error: Optional[str] = None
         self._operation_locks: Dict[str, asyncio.Lock] = {}
         self.ensure_schema()
+        self._comment_ai_service = CommentAIService(self.db_path)
+        self._load_persisted_auto_config()
 
     def ensure_schema(self) -> None:
         with self._connect() as conn:
@@ -120,6 +131,17 @@ class CommentReplyService:
             self._ensure_column(conn, "comment_items", "reply_to_reply_id", "TEXT")
             self._ensure_column(conn, "comment_items", "comment_level", "INTEGER NOT NULL DEFAULT 1")
             self._ensure_column(conn, "comment_items", "is_author_comment", "INTEGER NOT NULL DEFAULT 0")
+            self._ensure_column(conn, "comment_items", "ai_status", "TEXT NOT NULL DEFAULT 'not_analyzed'")
+            self._ensure_column(conn, "comment_items", "ai_decision", "TEXT")
+            self._ensure_column(conn, "comment_items", "ai_intent", "TEXT")
+            self._ensure_column(conn, "comment_items", "ai_confidence", "REAL")
+            self._ensure_column(conn, "comment_items", "ai_reply", "TEXT")
+            self._ensure_column(conn, "comment_items", "ai_risk_flags", "TEXT")
+            self._ensure_column(conn, "comment_items", "ai_facts_used", "TEXT")
+            self._ensure_column(conn, "comment_items", "ai_reason", "TEXT")
+            self._ensure_column(conn, "comment_items", "ai_model_name", "TEXT")
+            self._ensure_column(conn, "comment_items", "ai_analyzed_at", "TEXT")
+            self._ensure_column(conn, "comment_items", "ai_error", "TEXT")
             self._backfill_comment_account_identity(conn)
             self._ensure_column(conn, "auto_reply_rules", "reply_strategy", "TEXT NOT NULL DEFAULT 'random'")
             self._ensure_column(conn, "auto_reply_rules", "next_reply_index", "INTEGER NOT NULL DEFAULT 0")
@@ -166,6 +188,74 @@ class CommentReplyService:
             )
             conn.execute(
                 """
+                CREATE TABLE IF NOT EXISTS comment_ai_reply_jobs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    comment_db_id INTEGER NOT NULL UNIQUE,
+                    reply_text TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    last_error TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    sent_at TEXT
+                )
+                """
+            )
+            self._ensure_column(conn, "comment_ai_reply_jobs", "next_attempt_at", "TEXT")
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_comment_ai_reply_jobs_status
+                ON comment_ai_reply_jobs(status, updated_at)
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS comment_ai_auto_reply_config (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    config_json TEXT NOT NULL DEFAULT '{}',
+                    enabled INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS comment_ai_audit_logs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    event_type TEXT NOT NULL,
+                    platform TEXT NOT NULL,
+                    account_id TEXT,
+                    video_id TEXT,
+                    comment_db_id INTEGER,
+                    comment_id TEXT,
+                    profile_hash TEXT,
+                    model_name TEXT,
+                    ai_status TEXT,
+                    ai_decision TEXT,
+                    risk_flags TEXT NOT NULL DEFAULT '[]',
+                    facts_used TEXT NOT NULL DEFAULT '[]',
+                    reply_text TEXT,
+                    send_status TEXT,
+                    error_reason TEXT,
+                    metadata_json TEXT NOT NULL DEFAULT '{}',
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_comment_ai_audit_comment
+                ON comment_ai_audit_logs(comment_db_id, created_at)
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_comment_ai_audit_scope
+                ON comment_ai_audit_logs(platform, account_id, video_id, created_at)
+                """
+            )
+            conn.execute(
+                """
                 CREATE TABLE IF NOT EXISTS douyin_openapi_tokens (
                     account_id TEXT PRIMARY KEY,
                     open_id TEXT NOT NULL,
@@ -200,6 +290,195 @@ class CommentReplyService:
         columns = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
         if column not in columns:
             conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+
+    def _load_persisted_auto_config(self) -> None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT config_json, enabled FROM comment_ai_auto_reply_config WHERE id = 1"
+            ).fetchone()
+        if not row:
+            return
+        try:
+            config = json.loads(row["config_json"] or "{}")
+        except (TypeError, json.JSONDecodeError):
+            config = {}
+        if not isinstance(config, dict):
+            config = {}
+        config["enabled"] = bool(row["enabled"])
+        self._auto_config = config
+
+    def _persist_auto_config(self, config: Dict[str, Any], *, enabled: bool) -> None:
+        persisted_config = dict(config)
+        persisted_config["enabled"] = bool(enabled)
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO comment_ai_auto_reply_config (id, config_json, enabled, updated_at)
+                VALUES (1, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    config_json = excluded.config_json,
+                    enabled = excluded.enabled,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    json.dumps(persisted_config, ensure_ascii=False),
+                    1 if enabled else 0,
+                    now_beijing_iso(),
+                ),
+            )
+            conn.commit()
+
+    @staticmethod
+    def _audit_list(value: Any) -> List[str]:
+        if isinstance(value, str):
+            try:
+                value = json.loads(value)
+            except json.JSONDecodeError:
+                value = [value]
+        if not isinstance(value, (list, tuple)):
+            return []
+        return [str(item).strip() for item in value if str(item).strip()]
+
+    @staticmethod
+    def _profile_hash(profile: Optional[Dict[str, Any]]) -> Optional[str]:
+        if not profile:
+            return None
+        source_hash = str(profile.get("source_hash") or "").strip()
+        if source_hash:
+            return source_hash
+        snapshot = {
+            key: profile.get(key)
+            for key in (
+                "summary",
+                "facts",
+                "faq",
+                "forbidden_claims",
+                "missing_facts",
+                "confidence",
+                "source_text",
+                "analysis_scope",
+                "video_duration",
+                "frame_count",
+                "transcript_status",
+                "transcript",
+            )
+        }
+        return hashlib.sha256(
+            json.dumps(snapshot, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
+        ).hexdigest()
+
+    def _audit_profile_for_comment(self, comment: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        try:
+            return self._ready_profile_for_comment(comment)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[CommentReply] AI审计画像读取失败: {exc}")
+            return None
+
+    def _record_ai_audit(
+        self,
+        *,
+        event_type: str,
+        comment: Optional[Dict[str, Any]] = None,
+        profile: Optional[Dict[str, Any]] = None,
+        payload: Optional[Dict[str, Any]] = None,
+        reply_text: Optional[str] = None,
+        send_status: Optional[str] = None,
+        error_reason: Optional[str] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+        account_id: Optional[str] = None,
+        video_id: Optional[str] = None,
+    ) -> None:
+        """Persist a redacted AI workflow event without affecting the main action."""
+        comment = comment or {}
+        payload = payload or {}
+        safe_metadata = metadata if isinstance(metadata, dict) else {}
+        try:
+            with self._connect() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO comment_ai_audit_logs (
+                        event_type, platform, account_id, video_id, comment_db_id,
+                        comment_id, profile_hash, model_name, ai_status, ai_decision,
+                        risk_flags, facts_used, reply_text, send_status, error_reason,
+                        metadata_json, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        str(event_type or "unknown").strip() or "unknown",
+                        str(comment.get("platform") or "douyin").strip().lower(),
+                        str(account_id or comment.get("account_id") or "").strip() or None,
+                        str(video_id or comment.get("video_id") or "").strip() or None,
+                        comment.get("id"),
+                        str(comment.get("comment_id") or "").strip() or None,
+                        self._profile_hash(profile),
+                        str(payload.get("model_name") or comment.get("ai_model_name") or "").strip() or None,
+                        str(payload.get("ai_status") or comment.get("ai_status") or "").strip() or None,
+                        str(payload.get("decision") or comment.get("ai_decision") or "").strip() or None,
+                        json.dumps(self._audit_list(payload.get("risk_flags") or comment.get("ai_risk_flags")), ensure_ascii=False),
+                        json.dumps(self._audit_list(payload.get("facts_used") or comment.get("ai_facts_used")), ensure_ascii=False),
+                        str(reply_text if reply_text is not None else payload.get("reply") or comment.get("ai_reply") or "").strip() or None,
+                        str(send_status or "").strip() or None,
+                        str(error_reason or "").strip() or None,
+                        json.dumps(safe_metadata, ensure_ascii=False, default=str),
+                        now_beijing_iso(),
+                    ),
+                )
+                conn.commit()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[CommentReply] AI审计记录写入失败: {exc}")
+
+    def list_ai_audit_logs(
+        self,
+        *,
+        comment_db_id: Optional[int] = None,
+        account_id: Optional[str] = None,
+        video_id: Optional[str] = None,
+        event_type: Optional[str] = None,
+        limit: int = 100,
+    ) -> Dict[str, Any]:
+        conditions = ["1 = 1"]
+        values: List[Any] = []
+        if comment_db_id is not None:
+            conditions.append("comment_db_id = ?")
+            values.append(int(comment_db_id))
+        if account_id:
+            conditions.append("account_id = ?")
+            values.append(str(account_id).strip())
+        if video_id:
+            conditions.append("video_id = ?")
+            values.append(str(video_id).strip())
+        if event_type:
+            conditions.append("event_type = ?")
+            values.append(str(event_type).strip())
+        bounded_limit = max(1, min(int(limit), 500))
+        with self._connect() as conn:
+            total = int(
+                conn.execute(
+                    f"SELECT COUNT(*) FROM comment_ai_audit_logs WHERE {' AND '.join(conditions)}",
+                    values,
+                ).fetchone()[0]
+                or 0
+            )
+            rows = conn.execute(
+                f"""
+                SELECT * FROM comment_ai_audit_logs
+                WHERE {' AND '.join(conditions)}
+                ORDER BY created_at DESC, id DESC
+                LIMIT ?
+                """,
+                [*values, bounded_limit],
+            ).fetchall()
+        items: List[Dict[str, Any]] = []
+        for row in rows:
+            item = dict(row)
+            item["risk_flags"] = self._audit_list(item.get("risk_flags"))
+            item["facts_used"] = self._audit_list(item.get("facts_used"))
+            try:
+                item["metadata"] = json.loads(item.pop("metadata_json") or "{}")
+            except (TypeError, json.JSONDecodeError):
+                item["metadata"] = {}
+            items.append(item)
+        return {"total": total, "items": items}
 
     def _backfill_comment_account_identity(self, conn: sqlite3.Connection) -> None:
         tables = {
@@ -725,7 +1004,953 @@ class CommentReplyService:
                 values,
             ).fetchall()
         items = [self._format_comment(dict(row)) for row in rows]
+        self._repair_stale_profile_gates(items)
         return {"total": total, "items": items}
+
+    def get_ai_profile(self, *, account_id: str, video_id: str) -> Optional[Dict[str, Any]]:
+        account_id = str(account_id or "").strip()
+        video_id = str(video_id or "").strip()
+        identity_account = self._find_account_by_comment_identity(account_id, video_id)
+        identity_account_id = str((identity_account or {}).get("account_id") or "").strip()
+        if identity_account_id and identity_account_id != account_id:
+            profile = self._comment_ai_service.get_profile(
+                platform="douyin",
+                account_id=identity_account_id,
+                video_id=video_id,
+            )
+            if profile is not None:
+                return profile
+
+        profile = self._comment_ai_service.get_profile(
+            platform="douyin",
+            account_id=account_id,
+            video_id=video_id,
+        )
+        if profile is not None:
+            return profile
+
+        if identity_account_id and identity_account_id != account_id:
+            return self._comment_ai_service.get_profile(
+                platform="douyin",
+                account_id=identity_account_id,
+                video_id=video_id,
+            )
+        return None
+
+    def _find_account_by_comment_identity(
+        self,
+        account_id: str,
+        video_id: str,
+    ) -> Optional[Dict[str, Any]]:
+        try:
+            with self._connect() as conn:
+                rows = conn.execute(
+                    """
+                    SELECT account_unique_id, account_uid, account_sec_uid
+                    FROM comment_items
+                    WHERE platform = ? AND account_id = ? AND video_id = ?
+                    ORDER BY id DESC
+                    """,
+                    ("douyin", account_id, video_id),
+                ).fetchall()
+        except sqlite3.OperationalError:
+            return None
+
+        for row in rows:
+            for key in ("account_unique_id", "account_uid", "account_sec_uid"):
+                identity = str(row[key] or "").strip()
+                if not identity:
+                    continue
+                current_account = cookie_manager.get_account_by_user_id(identity, platform="douyin")
+                if current_account:
+                    return current_account
+        return None
+
+    def _ready_profile_for_comment(self, comment: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """Resolve a ready profile through current or historical account identity."""
+        platform = self._normalize_platform(str(comment.get("platform") or "douyin"))
+        video_id = str(comment.get("video_id") or "").strip()
+        if not video_id:
+            return None
+
+        candidate_account_ids: List[str] = []
+
+        def add_account_id(value: Any) -> None:
+            normalized = str(value or "").strip()
+            if normalized and normalized not in candidate_account_ids:
+                candidate_account_ids.append(normalized)
+
+        def add_identity(value: Any) -> None:
+            identity = str(value or "").strip()
+            if not identity:
+                return
+            try:
+                account = cookie_manager.get_account_by_user_id(identity, platform=platform)
+            except Exception:
+                account = None
+            if account:
+                add_account_id(account.get("account_id"))
+
+        # Current platform identities must win over a stale account_id after rebind.
+        for key in ("account_unique_id", "account_uid", "account_sec_uid"):
+            add_identity(comment.get(key))
+        add_account_id(comment.get("account_id"))
+
+        # Older rows may not contain an identity themselves, while another copy of
+        # the same work still does. Use that work-level evidence as a fallback.
+        try:
+            with self._connect() as conn:
+                related_rows = conn.execute(
+                    """
+                    SELECT account_id, account_unique_id, account_uid, account_sec_uid
+                    FROM comment_items
+                    WHERE platform = ? AND video_id = ?
+                    ORDER BY id DESC
+                    LIMIT 200
+                    """,
+                    (platform, video_id),
+                ).fetchall()
+        except sqlite3.OperationalError:
+            related_rows = []
+
+        for row in related_rows:
+            for key in ("account_unique_id", "account_uid", "account_sec_uid"):
+                add_identity(row[key])
+            add_account_id(row["account_id"])
+
+        for candidate_account_id in candidate_account_ids:
+            profile = self._comment_ai_service.get_profile(
+                platform=platform,
+                account_id=candidate_account_id,
+                video_id=video_id,
+            )
+            if profile and str(profile.get("approval_status") or "").strip().lower() == "ready":
+                return profile
+        return None
+
+    def _repair_stale_profile_gates(self, items: List[Dict[str, Any]]) -> None:
+        stale_ids: List[int] = []
+        for item in items:
+            if str(item.get("ai_status") or "").strip().lower() != "profile_required":
+                continue
+            if self._ready_profile_for_comment(item) is None:
+                continue
+            try:
+                stale_ids.append(int(item["id"]))
+            except (KeyError, TypeError, ValueError):
+                continue
+
+        if not stale_ids:
+            return
+
+        self._clear_profile_required_comment_ids(stale_ids)
+        for item in items:
+            try:
+                item_id = int(item["id"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if item_id not in stale_ids:
+                continue
+            item.update(
+                {
+                    "ai_status": "not_analyzed",
+                    "ai_decision": None,
+                    "ai_intent": None,
+                    "ai_confidence": None,
+                    "ai_reply": None,
+                    "ai_risk_flags": [],
+                    "ai_facts_used": [],
+                    "ai_reason": None,
+                    "ai_model_name": None,
+                    "ai_analyzed_at": None,
+                    "ai_error": None,
+                }
+            )
+
+    def save_ai_profile(
+        self,
+        *,
+        account_id: str,
+        video_id: str,
+        profile: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        account_id = str(account_id or "").strip()
+        video_id = str(video_id or "").strip()
+        if not account_id or not video_id:
+            raise ValueError("account_id and video_id are required")
+        account = self._find_account(account_id, "douyin")
+        saved = self._comment_ai_service.save_profile(
+            platform="douyin",
+            account_id=account_id,
+            video_id=video_id,
+            profile=profile,
+        )
+        self._record_ai_audit(
+            event_type="profile_confirmed" if saved.get("approval_status") == "ready" else "profile_saved",
+            profile=saved,
+            account_id=account_id,
+            video_id=video_id,
+            metadata={"approval_status": saved.get("approval_status")},
+        )
+        if saved.get("approval_status") == "ready":
+            self._reset_profile_required_comments(
+                account_id=account_id,
+                video_id=video_id,
+                account_unique_id=str(account.get("user_id") or "").strip(),
+                account_uid=str(account.get("uid") or account.get("douyin_uid") or "").strip(),
+                account_sec_uid=str(
+                    account.get("sec_uid") or account.get("douyin_sec_uid") or ""
+                ).strip(),
+            )
+        return saved
+
+    def _reset_profile_required_comments(
+        self,
+        *,
+        account_id: str,
+        video_id: str,
+        account_unique_id: str = "",
+        account_uid: str = "",
+        account_sec_uid: str = "",
+    ) -> None:
+        conditions = ["platform = ?", "video_id = ?", "ai_status = 'profile_required'"]
+        values: List[Any] = ["douyin", video_id]
+        account_conditions = ["account_id = ?"]
+        values.append(account_id)
+        identity_conditions = [
+            ("account_unique_id", account_unique_id),
+            ("account_uid", account_uid),
+            ("account_sec_uid", account_sec_uid),
+        ]
+        for column, identity in identity_conditions:
+            if identity:
+                account_conditions.append(f"{column} = ?")
+                values.append(identity)
+        conditions.append(f"({' OR '.join(account_conditions)})")
+        self._clear_profile_required_comments(conditions, values)
+
+    def _clear_profile_required_comments(self, conditions: List[str], values: List[Any]) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                f"""
+                UPDATE comment_items
+                SET ai_status = 'not_analyzed',
+                    ai_decision = NULL,
+                    ai_intent = NULL,
+                    ai_confidence = NULL,
+                    ai_reply = NULL,
+                    ai_risk_flags = NULL,
+                    ai_facts_used = NULL,
+                    ai_reason = NULL,
+                    ai_model_name = NULL,
+                    ai_analyzed_at = NULL,
+                    ai_error = NULL
+                WHERE {' AND '.join(conditions)}
+                """,
+                values,
+            )
+            conn.commit()
+
+    def _clear_profile_required_comment_ids(self, comment_ids: List[int]) -> None:
+        normalized_ids = [int(item) for item in comment_ids if int(item) > 0]
+        if not normalized_ids:
+            return
+        placeholders = ", ".join("?" for _ in normalized_ids)
+        self._clear_profile_required_comments(
+            [f"id IN ({placeholders})", "ai_status = 'profile_required'"],
+            normalized_ids,
+        )
+
+    async def analyze_ai_profile(self, *, account_id: str, video_id: str) -> Dict[str, Any]:
+        account_id = str(account_id or "").strip()
+        video_id = str(video_id or "").strip()
+        if not account_id or not video_id:
+            raise ValueError("account_id and video_id are required")
+        account = self._resolve_ai_profile_account(account_id, video_id)
+        account_id = str(account.get("account_id") or "").strip()
+        video: Dict[str, Any] = {
+            "platform": "douyin",
+            "account_id": account_id,
+            "video_id": video_id,
+            "title": "",
+        }
+        try:
+            with self._connect() as conn:
+                row = conn.execute(
+                    """
+                    SELECT * FROM video_analytics
+                    WHERE platform = ? AND account_id = ? AND video_id = ?
+                    ORDER BY COALESCE(last_updated, collected_at) DESC
+                    LIMIT 1
+                    """,
+                    ("douyin", account_id, video_id),
+                ).fetchone()
+                if row:
+                    video.update(dict(row))
+        except sqlite3.OperationalError:
+            pass
+        video["account_id"] = account_id
+        video["platform"] = "douyin"
+        video["video_id"] = video_id
+        # Video CDN playback may require the same logged-in browser context as
+        # the account. Keep this internal and do not include it in the AI profile.
+        video["account_context"] = account
+        if not video.get("title"):
+            video["title"] = str(account.get("name") or account.get("original_name") or "")
+        # An explicit regenerate action must require confirmation again, even
+        # when the current video evidence matches the cached profile.
+        try:
+            profile = await self._comment_ai_service.analyze_product_profile(video, force=True)
+        except Exception as exc:  # noqa: BLE001
+            self._record_ai_audit(
+                event_type="profile_generation_failed",
+                account_id=account_id,
+                video_id=video_id,
+                error_reason=str(exc),
+            )
+            raise
+        self._record_ai_audit(
+            event_type="profile_generated",
+            profile=profile,
+            account_id=account_id,
+            video_id=video_id,
+            metadata={
+                "analysis_scope": profile.get("analysis_scope"),
+                "frame_count": profile.get("frame_count"),
+                "transcript_status": profile.get("transcript_status"),
+            },
+        )
+        return profile
+
+    def _resolve_ai_profile_account(self, account_id: str, video_id: str) -> Dict[str, Any]:
+        identity_account = self._find_account_by_comment_identity(account_id, video_id)
+        if identity_account:
+            return identity_account
+        try:
+            return self._find_account(account_id, "douyin")
+        except ValueError as exc:
+            if str(exc) != "account not found":
+                raise
+
+        # Historical comments can retain the ID from before an account was rebound.
+        # Resolve that old ID through the platform identity stored with the video.
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT account_unique_id, account_uid, account_sec_uid
+                FROM comment_items
+                WHERE platform = ? AND account_id = ? AND video_id = ?
+                ORDER BY id DESC
+                """,
+                ("douyin", account_id, video_id),
+            ).fetchall()
+
+        for row in rows:
+            for key in ("account_unique_id", "account_uid", "account_sec_uid"):
+                identity = str(row[key] or "").strip()
+                if not identity:
+                    continue
+                account = cookie_manager.get_account_by_user_id(identity, platform="douyin")
+                if account:
+                    return account
+        raise ValueError("account not found")
+
+    def _update_ai_result(
+        self,
+        comment_db_id: int,
+        *,
+        ai_status: str,
+        payload: Dict[str, Any],
+        error: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE comment_items
+                SET ai_status = ?,
+                    ai_decision = ?,
+                    ai_intent = ?,
+                    ai_confidence = ?,
+                    ai_reply = ?,
+                    ai_risk_flags = ?,
+                    ai_facts_used = ?,
+                    ai_reason = ?,
+                    ai_model_name = ?,
+                    ai_analyzed_at = ?,
+                    ai_error = ?
+                WHERE id = ?
+                """,
+                (
+                    ai_status,
+                    payload.get("decision"),
+                    payload.get("intent"),
+                    payload.get("confidence"),
+                    payload.get("reply"),
+                    json.dumps(payload.get("risk_flags") or [], ensure_ascii=False),
+                    json.dumps(payload.get("facts_used") or [], ensure_ascii=False),
+                    payload.get("reason"),
+                    payload.get("model_name"),
+                    now_beijing_iso(),
+                    error,
+                    comment_db_id,
+                ),
+            )
+            conn.commit()
+        return self.get_comment(comment_db_id)
+
+    async def analyze_comment_with_ai(
+        self,
+        comment_db_id: int,
+        *,
+        queue_for_send: bool = False,
+        force: bool = False,
+    ) -> Dict[str, Any]:
+        comment = self.get_comment(comment_db_id)
+        if comment["platform"] != "douyin":
+            raise ValueError("only douyin comments are supported in this version")
+        if int(comment.get("comment_level") or 1) != 1:
+            updated = self._update_ai_result(
+                comment_db_id,
+                ai_status="ignored",
+                payload={
+                    "decision": "ignore",
+                    "intent": "secondary_comment",
+                    "confidence": 1.0,
+                    "reply": "",
+                    "risk_flags": ["secondary_comment"],
+                    "facts_used": [],
+                    "reason": "仅处理一级评论",
+                    "model_name": None,
+                },
+            )
+            self._record_ai_audit(event_type="comment_ignored", comment=updated, payload={
+                "decision": "ignore", "intent": "secondary_comment", "reason": "仅处理一级评论"
+            }, send_status="ignored")
+            return {"comment": updated, "queued": False}
+        if comment.get("is_author_comment"):
+            updated = self._update_ai_result(
+                comment_db_id,
+                ai_status="ignored",
+                payload={
+                    "decision": "ignore",
+                    "intent": "author_comment",
+                    "confidence": 1.0,
+                    "reply": "",
+                    "risk_flags": ["author_comment"],
+                    "facts_used": [],
+                    "reason": "作者评论不自动回复",
+                    "model_name": None,
+                },
+            )
+            self._record_ai_audit(event_type="comment_ignored", comment=updated, payload={
+                "decision": "ignore", "intent": "author_comment", "reason": "作者评论不自动回复"
+            }, send_status="ignored")
+            return {"comment": updated, "queued": False}
+        if comment.get("status") in {"replied", "deleted"}:
+            return {"comment": comment, "queued": False}
+        if not force and comment.get("ai_status") in {
+            "manual_review",
+            "ignored",
+            "queued",
+            "sent",
+            "failed",
+        }:
+            return {"comment": comment, "queued": False}
+
+        profile = self.get_ai_profile(
+            account_id=str(comment.get("account_id") or ""),
+            video_id=str(comment.get("video_id") or ""),
+        )
+        if not profile or profile.get("approval_status") != "ready":
+            # A comment can retain an old account_id after the cookie is
+            # rebound. Reuse the current account's confirmed profile when the
+            # immutable platform identity resolves to that account.
+            try:
+                current_account = self._find_account_for_comment(comment, "douyin")
+            except ValueError:
+                current_account = None
+            current_account_id = str((current_account or {}).get("account_id") or "").strip()
+            if current_account_id and current_account_id != str(comment.get("account_id") or "").strip():
+                current_profile = self.get_ai_profile(
+                    account_id=current_account_id,
+                    video_id=str(comment.get("video_id") or ""),
+                )
+                if current_profile:
+                    profile = current_profile
+        if not profile or profile.get("approval_status") != "ready":
+            updated = self._update_ai_result(
+                comment_db_id,
+                ai_status="profile_required",
+                payload={
+                    "decision": "manual_review",
+                    "intent": "profile_required",
+                    "confidence": 0.0,
+                    "reply": "",
+                    "risk_flags": ["profile_not_ready"],
+                    "facts_used": [],
+                    "reason": "作品商品画像尚未确认，不能自动回复",
+                    "model_name": None,
+                },
+            )
+            self._record_ai_audit(
+                event_type="comment_blocked_profile",
+                comment=updated,
+                payload={"decision": "manual_review", "intent": "profile_required", "reason": "作品商品画像尚未确认"},
+                send_status="blocked",
+            )
+            return {"comment": updated, "queued": False}
+
+        try:
+            payload = await self._comment_ai_service.analyze_comment(comment, profile)
+            status_map = {
+                "auto_reply": "approved",
+                "manual_review": "manual_review",
+                "ignore": "ignored",
+            }
+            ai_status = status_map.get(payload.get("decision"), "manual_review")
+            updated = self._update_ai_result(comment_db_id, ai_status=ai_status, payload=payload)
+            self._record_ai_audit(
+                event_type="comment_analyzed",
+                comment=updated,
+                profile=profile,
+                payload={**payload, "ai_status": ai_status},
+                send_status="approved" if ai_status == "approved" else "manual_review" if ai_status == "manual_review" else "ignored",
+                metadata={"queue_for_send": bool(queue_for_send), "force": bool(force)},
+            )
+            queued = False
+            if queue_for_send and ai_status == "approved":
+                self.enqueue_ai_reply(comment_db_id, str(payload.get("reply") or ""))
+                updated = self._update_ai_result(comment_db_id, ai_status="queued", payload=payload)
+                queued = True
+            return {"comment": updated, "queued": queued}
+        except Exception as exc:  # noqa: BLE001
+            updated = self._update_ai_result(
+                comment_db_id,
+                ai_status="failed",
+                payload={
+                    "decision": "manual_review",
+                    "intent": "analysis_failed",
+                    "confidence": 0.0,
+                    "reply": "",
+                    "risk_flags": ["analysis_failed"],
+                    "facts_used": [],
+                    "reason": "AI 分析失败，已转人工处理",
+                    "model_name": None,
+                },
+                error=str(exc),
+            )
+            self._record_ai_audit(
+                event_type="comment_analysis_failed",
+                comment=updated,
+                payload={"decision": "manual_review", "intent": "analysis_failed"},
+                send_status="failed",
+                error_reason=str(exc),
+            )
+            return {"comment": updated, "queued": False}
+
+    def _validate_ai_send_gate(self, comment: Dict[str, Any]) -> None:
+        """Enforce the AI workflow state again immediately before queueing a send."""
+        if int(comment.get("comment_level") or 1) != 1:
+            raise ValueError("仅一级评论可以进入 AI 回复队列")
+        if comment.get("is_author_comment") or comment.get("status") in {"replied", "deleted"}:
+            raise ValueError("该评论当前不能进入 AI 回复队列")
+        ai_status = str(comment.get("ai_status") or "").strip().lower()
+        if ai_status not in {"approved", "manual_review"}:
+            raise ValueError("AI 分析尚未完成或当前不允许发送")
+        profile = self._ready_profile_for_comment(comment)
+        if not profile:
+            raise ValueError("作品商品画像尚未确认，不能发送 AI 回复")
+
+    def _validate_ai_send_execution_gate(self, comment: Dict[str, Any]) -> None:
+        """Re-check mutable AI state immediately before a queued reply is sent."""
+        if int(comment.get("comment_level") or 1) != 1:
+            raise AIReplySendBlockedError("评论已不是一级评论")
+        if comment.get("is_author_comment"):
+            raise AIReplySendBlockedError("作者评论不允许自动回复")
+        if comment.get("status") == "deleted":
+            raise AIReplySendBlockedError("评论已删除")
+        ai_status = str(comment.get("ai_status") or "").strip().lower()
+        if ai_status != "queued":
+            raise AIReplySendBlockedError("AI回复任务状态已变化，请重新分析或批准")
+        if not self._ready_profile_for_comment(comment):
+            raise AIReplySendBlockedError("作品商品画像尚未确认")
+
+    @staticmethod
+    def _is_retryable_ai_send_error(error: BaseException) -> bool:
+        text = str(error or "").strip().lower()
+        if not text:
+            return False
+        non_retryable_markers = (
+            "401",
+            "403",
+            "登录",
+            "未登录",
+            "cookie",
+            "验证码",
+            "风控",
+            "权限",
+            "账号",
+        )
+        if any(marker in text for marker in non_retryable_markers):
+            return False
+        retryable_markers = (
+            "timeout",
+            "timed out",
+            "connection",
+            "network",
+            "reset",
+            "502",
+            "503",
+            "504",
+            "name_not_resolved",
+            "暂时",
+            "连接",
+            "网络",
+        )
+        return any(marker in text for marker in retryable_markers)
+
+    def _recover_stale_ai_reply_jobs(self) -> int:
+        now = datetime.now(timezone.utc)
+        beijing = timezone(timedelta(hours=8))
+        cutoff = (now - timedelta(seconds=AI_REPLY_JOB_STALE_SECONDS)).astimezone(beijing)
+        cutoff_text = cutoff.isoformat(timespec="seconds")
+        now_text = now_beijing_iso()
+        error_text = "发送任务中断且状态超时，请先确认平台是否已回复，再重新分析或发送"
+        with self._connect() as conn:
+            stale_ids = [
+                int(row["comment_db_id"])
+                for row in conn.execute(
+                    """
+                    SELECT comment_db_id
+                    FROM comment_ai_reply_jobs
+                    WHERE status = 'sending' AND updated_at < ?
+                    """,
+                    (cutoff_text,),
+                ).fetchall()
+            ]
+            if not stale_ids:
+                return 0
+            placeholders = ", ".join("?" for _ in stale_ids)
+            conn.execute(
+                f"""
+                UPDATE comment_ai_reply_jobs
+                SET status = 'failed', last_error = ?, next_attempt_at = NULL, updated_at = ?
+                WHERE comment_db_id IN ({placeholders}) AND status = 'sending'
+                """,
+                [error_text, now_text, *stale_ids],
+            )
+            conn.execute(
+                f"""
+                UPDATE comment_items
+                SET ai_status = 'manual_review', ai_error = ?
+                WHERE id IN ({placeholders})
+                """,
+                [error_text, *stale_ids],
+            )
+            conn.commit()
+        for comment_db_id in stale_ids:
+            try:
+                self._record_ai_audit(
+                    event_type="reply_stale_timeout",
+                    comment=self.get_comment(comment_db_id),
+                    send_status="manual_review",
+                    error_reason=error_text,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"[CommentReply] AI超时审计记录失败: {exc}")
+        return len(stale_ids)
+
+    def enqueue_ai_reply(self, comment_db_id: int, reply_text: str) -> Dict[str, Any]:
+        reply_text = str(reply_text or "").strip()
+        if not reply_text:
+            raise ValueError("AI reply text cannot be empty")
+        comment = self.get_comment(comment_db_id)
+        self._validate_ai_send_gate(comment)
+        now = now_beijing_iso()
+        with self._connect() as conn:
+            existing = conn.execute(
+                "SELECT status, reply_text FROM comment_ai_reply_jobs WHERE comment_db_id = ?",
+                (comment_db_id,),
+            ).fetchone()
+            conn.execute(
+                """
+                INSERT INTO comment_ai_reply_jobs (
+                    comment_db_id, reply_text, status, attempts, last_error, created_at, updated_at
+                ) VALUES (?, ?, 'pending', 0, NULL, ?, ?)
+                ON CONFLICT(comment_db_id) DO UPDATE SET
+                    reply_text = CASE
+                        WHEN comment_ai_reply_jobs.status IN ('sent', 'sending')
+                            THEN comment_ai_reply_jobs.reply_text
+                        ELSE excluded.reply_text
+                    END,
+                    status = CASE
+                        WHEN comment_ai_reply_jobs.status IN ('sent', 'sending') THEN comment_ai_reply_jobs.status
+                        ELSE 'pending'
+                    END,
+                    last_error = NULL,
+                    next_attempt_at = NULL,
+                    updated_at = excluded.updated_at
+                """,
+                (comment_db_id, reply_text, now, now),
+            )
+            job_row = conn.execute(
+                "SELECT status, reply_text FROM comment_ai_reply_jobs WHERE comment_db_id = ?",
+                (comment_db_id,),
+            ).fetchone()
+            job_status = str(job_row["status"] or "pending")
+            job_reply_text = str(job_row["reply_text"] or reply_text)
+            if job_status not in {"sent", "sending"}:
+                conn.execute(
+                    "UPDATE comment_items SET ai_status = 'queued', ai_error = NULL WHERE id = ?",
+                    (comment_db_id,),
+                )
+            conn.commit()
+        deduplicated = bool(existing and str(existing["status"] or "") in {"sent", "sending"})
+        if not deduplicated:
+            self._record_ai_audit(
+                event_type="reply_queued",
+                comment=self.get_comment(comment_db_id),
+                profile=self._audit_profile_for_comment(comment),
+                payload={
+                    "decision": comment.get("ai_decision"),
+                    "intent": comment.get("ai_intent"),
+                    "confidence": comment.get("ai_confidence"),
+                    "risk_flags": comment.get("ai_risk_flags"),
+                    "facts_used": comment.get("ai_facts_used"),
+                    "model_name": comment.get("ai_model_name"),
+                },
+                reply_text=job_reply_text,
+                send_status="queued",
+            )
+        return {
+            "comment_db_id": comment_db_id,
+            "status": job_status,
+            "reply_text": job_reply_text,
+            "deduplicated": deduplicated,
+        }
+
+    async def process_ai_reply_jobs(
+        self,
+        *,
+        account_id: Optional[str] = None,
+        limit: int = 20,
+    ) -> Dict[str, int]:
+        processed = 0
+        sent = 0
+        failed = 0
+        retry_scheduled = 0
+        bounded_limit = max(1, min(int(limit), 100))
+        self._recover_stale_ai_reply_jobs()
+        while processed < bounded_limit:
+            now_text = now_beijing_iso()
+            conditions = [
+                "jobs.status = 'pending'",
+                "(jobs.next_attempt_at IS NULL OR jobs.next_attempt_at <= ?)",
+                "items.comment_level = 1",
+                "items.is_author_comment = 0",
+            ]
+            values: List[Any] = [now_text]
+            if account_id and not self._is_all_accounts_target(account_id):
+                conditions.append("items.account_id = ?")
+                values.append(str(account_id).strip())
+            with self._connect() as conn:
+                row = conn.execute(
+                    f"""
+                    SELECT jobs.id AS job_id, jobs.comment_db_id, jobs.reply_text, jobs.attempts
+                    FROM comment_ai_reply_jobs AS jobs
+                    JOIN comment_items AS items ON items.id = jobs.comment_db_id
+                    WHERE {' AND '.join(conditions)}
+                    ORDER BY jobs.created_at ASC, jobs.id ASC
+                    LIMIT 1
+                    """,
+                    values,
+                ).fetchone()
+                if not row:
+                    break
+                updated = conn.execute(
+                    """
+                    UPDATE comment_ai_reply_jobs
+                    SET status = 'sending', attempts = attempts + 1, next_attempt_at = NULL, updated_at = ?
+                    WHERE id = ? AND status = 'pending'
+                    """,
+                    (now_beijing_iso(), row["job_id"]),
+                )
+                conn.commit()
+            if not updated.rowcount:
+                continue
+            processed += 1
+            try:
+                result = await self.reply_to_comment(
+                    int(row["comment_db_id"]),
+                    reply_text=str(row["reply_text"]),
+                    send=True,
+                    ai_job=True,
+                )
+                if not result.get("sent"):
+                    raise RuntimeError(
+                        str((result.get("comment") or {}).get("reply_error") or "平台未确认回复成功")
+                    )
+                with self._connect() as conn:
+                    conn.execute(
+                        """
+                        UPDATE comment_ai_reply_jobs
+                        SET status = 'sent', last_error = NULL, sent_at = ?, updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (now_beijing_iso(), now_beijing_iso(), row["job_id"]),
+                    )
+                    conn.execute(
+                        "UPDATE comment_items SET ai_status = 'sent', ai_error = NULL WHERE id = ?",
+                        (row["comment_db_id"],),
+                    )
+                    conn.commit()
+                sent_comment = self.get_comment(int(row["comment_db_id"]))
+                platform_response = result.get("platform_response") or {}
+                self._record_ai_audit(
+                    event_type="reply_sent",
+                    comment=sent_comment,
+                    profile=self._audit_profile_for_comment(sent_comment),
+                    payload={
+                        "decision": sent_comment.get("ai_decision"),
+                        "intent": sent_comment.get("ai_intent"),
+                        "confidence": sent_comment.get("ai_confidence"),
+                        "risk_flags": sent_comment.get("ai_risk_flags"),
+                        "facts_used": sent_comment.get("ai_facts_used"),
+                        "model_name": sent_comment.get("ai_model_name"),
+                    },
+                    reply_text=str(row["reply_text"]),
+                    send_status="sent",
+                    metadata={
+                        "attempt": int(row["attempts"] or 0) + 1,
+                        "provider": platform_response.get("provider"),
+                        "http_status": platform_response.get("http_status"),
+                        "status_code": platform_response.get("status_code"),
+                    },
+                )
+                sent += 1
+            except Exception as exc:  # noqa: BLE001
+                attempts = int(row["attempts"] or 0) + 1
+                retryable = self._is_retryable_ai_send_error(exc)
+                schedule_retry = retryable and attempts < AI_REPLY_JOB_MAX_ATTEMPTS
+                next_attempt_at = None
+                job_status = "failed"
+                ai_status = "failed"
+                error_text = str(exc)
+                current_comment = self.get_comment(int(row["comment_db_id"]))
+                blocked_before_send = isinstance(exc, AIReplySendBlockedError)
+                if blocked_before_send:
+                    ai_status = "manual_review"
+                    error_text = f"发送前校验未通过：{exc}"
+                if schedule_retry:
+                    delay_index = min(attempts - 1, len(AI_REPLY_JOB_RETRY_DELAYS) - 1)
+                    next_attempt_at = (
+                        datetime.now(timezone.utc) + timedelta(seconds=AI_REPLY_JOB_RETRY_DELAYS[delay_index])
+                    ).astimezone(timezone(timedelta(hours=8))).isoformat(timespec="seconds")
+                    job_status = "pending"
+                    ai_status = "queued"
+                    error_text = f"临时发送失败，将于 {next_attempt_at} 重试：{exc}"
+                with self._connect() as conn:
+                    conn.execute(
+                        """
+                        UPDATE comment_ai_reply_jobs
+                        SET status = ?, last_error = ?, next_attempt_at = ?, updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (job_status, error_text, next_attempt_at, now_beijing_iso(), row["job_id"]),
+                    )
+                    conn.execute(
+                        "UPDATE comment_items SET ai_status = ?, ai_error = ? WHERE id = ?",
+                        (ai_status, error_text, row["comment_db_id"]),
+                    )
+                    conn.commit()
+                failed_comment = self.get_comment(int(row["comment_db_id"]))
+                self._record_ai_audit(
+                    event_type=(
+                        "reply_blocked_before_send"
+                        if blocked_before_send
+                        else "reply_retry_scheduled"
+                        if schedule_retry
+                        else "reply_failed"
+                    ),
+                    comment=failed_comment,
+                    profile=self._audit_profile_for_comment(failed_comment),
+                    payload={
+                        "decision": failed_comment.get("ai_decision"),
+                        "intent": failed_comment.get("ai_intent"),
+                        "confidence": failed_comment.get("ai_confidence"),
+                        "risk_flags": failed_comment.get("ai_risk_flags"),
+                        "facts_used": failed_comment.get("ai_facts_used"),
+                        "model_name": failed_comment.get("ai_model_name"),
+                    },
+                    reply_text=str(row["reply_text"]),
+                    send_status="blocked" if blocked_before_send else "retry_scheduled" if schedule_retry else "failed",
+                    error_reason=str(exc),
+                    metadata={
+                        "attempt": attempts,
+                        "next_attempt_at": next_attempt_at,
+                        "retryable": retryable,
+                    },
+                )
+                if schedule_retry:
+                    retry_scheduled += 1
+                else:
+                    failed += 1
+        result = {"processed": processed, "sent": sent, "failed": failed}
+        if retry_scheduled:
+            result["retry_scheduled"] = retry_scheduled
+        return result
+
+    async def approve_ai_reply(
+        self,
+        comment_db_id: int,
+        *,
+        reply_text: Optional[str] = None,
+        send_now: bool = False,
+    ) -> Dict[str, Any]:
+        comment = self.get_comment(comment_db_id)
+        if int(comment.get("comment_level") or 1) != 1:
+            raise ValueError("仅一级评论可以批准 AI 回复")
+        self._validate_ai_send_gate(comment)
+        text = str(reply_text or comment.get("ai_reply") or "").strip()
+        job = self.enqueue_ai_reply(comment_db_id, text)
+        if not job.get("deduplicated"):
+            self._update_ai_result(
+                comment_db_id,
+                ai_status="queued",
+                payload={
+                    "decision": "auto_reply",
+                    "intent": comment.get("ai_intent") or "manual_approved",
+                    "confidence": comment.get("ai_confidence"),
+                    "reply": text,
+                    "risk_flags": comment.get("ai_risk_flags") or [],
+                    "facts_used": comment.get("ai_facts_used") or [],
+                    "reason": comment.get("ai_reason") or "人工批准发送",
+                    "model_name": comment.get("ai_model_name"),
+                },
+            )
+        approved_comment = self.get_comment(comment_db_id)
+        self._record_ai_audit(
+            event_type="manual_approved",
+            comment=approved_comment,
+            profile=self._audit_profile_for_comment(approved_comment),
+            payload={
+                "decision": "auto_reply",
+                "intent": approved_comment.get("ai_intent") or "manual_approved",
+                "confidence": approved_comment.get("ai_confidence"),
+                "risk_flags": approved_comment.get("ai_risk_flags"),
+                "facts_used": approved_comment.get("ai_facts_used"),
+                "model_name": approved_comment.get("ai_model_name"),
+            },
+            reply_text=text,
+            send_status="queued",
+            metadata={"send_now": bool(send_now)},
+        )
+        execution = (
+            await self.process_ai_reply_jobs(account_id=comment.get("account_id"), limit=1)
+            if send_now
+            else {"processed": 0, "sent": 0, "failed": 0}
+        )
+        return {"job": job, "execution": execution, "comment": self.get_comment(comment_db_id)}
 
     async def sync_douyin_comments(
         self,
@@ -734,7 +1959,12 @@ class CommentReplyService:
         video_id: Optional[str] = None,
         limit: int = 20,
         auto_reply: bool = False,
+        ai_reply: bool = False,
     ) -> Dict[str, Any]:
+        # AI mode owns the send decision. Do not let the legacy keyword path
+        # send before the AI risk gate has completed.
+        if ai_reply:
+            auto_reply = False
         if self._is_all_accounts_target(account_id):
             accounts = self._list_platform_accounts("douyin")
             if not accounts:
@@ -751,6 +1981,7 @@ class CommentReplyService:
                         video_id=video_id,
                         limit=limit,
                         auto_reply=auto_reply,
+                        ai_reply=ai_reply,
                     )
                     account_results.append(
                         {
@@ -792,6 +2023,7 @@ class CommentReplyService:
             video_id=video_id,
             limit=limit,
             auto_reply=auto_reply,
+            ai_reply=ai_reply,
         )
 
     async def _sync_single_douyin_account(
@@ -801,6 +2033,7 @@ class CommentReplyService:
         video_id: Optional[str] = None,
         limit: int = 20,
         auto_reply: bool = False,
+        ai_reply: bool = False,
     ) -> Dict[str, Any]:
         account = self._find_account(account_id, "douyin")
         cookie_header = self._cookie_header_for_account(account)
@@ -845,6 +2078,7 @@ class CommentReplyService:
                 saved, replied, deleted = await self._save_synced_douyin_comment(
                     normalized,
                     auto_reply=auto_reply,
+                    ai_reply=ai_reply,
                 )
                 synced.append(saved)
                 level1_count += 1
@@ -878,7 +2112,8 @@ class CommentReplyService:
                         continue
                     saved_reply, replied, deleted = await self._save_synced_douyin_comment(
                         normalized_reply,
-                        auto_reply=auto_reply,
+                        auto_reply=False,
+                        ai_reply=False,
                     )
                     synced.append(saved_reply)
                     level2_count += 1
@@ -903,9 +2138,11 @@ class CommentReplyService:
         normalized: Dict[str, Any],
         *,
         auto_reply: bool,
+        ai_reply: bool = False,
     ) -> tuple[Dict[str, Any], int, int]:
         delete_rule: Optional[Dict[str, Any]] = None
         rule: Optional[Dict[str, Any]] = None
+        is_first_level = self._safe_int(normalized.get("comment_level")) <= 1
         if not normalized.get("is_author_comment"):
             delete_rule = self._match_delete_rule(
                 "douyin",
@@ -937,7 +2174,13 @@ class CommentReplyService:
                 saved = self.get_comment(saved["id"])
             return saved, 0, 0
 
-        if auto_reply and rule and rule.get("auto_reply") and saved.get("status") != "replied":
+        if (
+            auto_reply
+            and is_first_level
+            and rule
+            and rule.get("auto_reply")
+            and saved.get("status") != "replied"
+        ):
             try:
                 reply_result = await self.reply_to_comment(
                     saved["id"],
@@ -950,6 +2193,9 @@ class CommentReplyService:
             except Exception as exc:  # noqa: BLE001
                 logger.warning(f"[CommentReply] auto reply failed: {exc}")
                 saved = self.get_comment(saved["id"])
+        if ai_reply and is_first_level and not delete_rule and saved.get("status") != "replied":
+            await self.analyze_comment_with_ai(saved["id"], queue_for_send=True)
+            saved = self.get_comment(saved["id"])
         return saved, 0, 0
 
     async def start_auto_reply_worker(
@@ -959,6 +2205,7 @@ class CommentReplyService:
         video_id: Optional[str] = None,
         limit: int = 20,
         interval_seconds: int = 300,
+        ai_reply: bool = False,
     ) -> Dict[str, Any]:
         all_accounts = self._is_all_accounts_target(account_id)
         account_ids: List[str] = []
@@ -981,8 +2228,11 @@ class CommentReplyService:
             "video_id": (video_id or "").strip() or None,
             "limit": limit,
             "interval_seconds": interval_seconds,
+            "ai_reply": bool(ai_reply),
             "started_at": now_beijing_iso(),
+            "enabled": True,
         }
+        self._persist_auto_config(self._auto_config, enabled=True)
         self._auto_last_result = None
         self._auto_last_error = None
         self._auto_task = asyncio.create_task(self._auto_reply_loop())
@@ -996,6 +2246,28 @@ class CommentReplyService:
             except asyncio.CancelledError:
                 pass
         self._auto_task = None
+        self._auto_config["enabled"] = False
+        self._persist_auto_config(self._auto_config, enabled=False)
+        return self.get_auto_reply_status()
+
+    async def restore_persisted_auto_reply_worker(self) -> Dict[str, Any]:
+        """Restore an enabled worker after a backend restart without changing its data scope."""
+        if not self._auto_config.get("enabled"):
+            return self.get_auto_reply_status()
+        if self._auto_task and not self._auto_task.done():
+            return self.get_auto_reply_status()
+        try:
+            if self._is_all_accounts_target(self._auto_config.get("account_id")):
+                if not self._list_platform_accounts("douyin"):
+                    raise ValueError("no douyin accounts found")
+            else:
+                self._find_account(str(self._auto_config.get("account_id") or "").strip(), "douyin")
+            self._auto_config["restored_at"] = now_beijing_iso()
+            self._auto_task = asyncio.create_task(self._auto_reply_loop())
+        except Exception as exc:  # noqa: BLE001
+            self._auto_last_error = f"自动回复任务恢复失败：{exc}"
+            self._auto_config["enabled"] = False
+            self._persist_auto_config(self._auto_config, enabled=False)
         return self.get_auto_reply_status()
 
     def get_auto_reply_status(self) -> Dict[str, Any]:
@@ -1005,6 +2277,52 @@ class CommentReplyService:
             "config": self._auto_config if running else self._auto_config,
             "last_result": self._auto_last_result,
             "last_error": self._auto_last_error,
+            "ai_job_stats": self.get_ai_reply_job_stats(
+                account_id=self._auto_config.get("account_id") if self._auto_config else None,
+            ),
+        }
+
+    def get_ai_reply_job_stats(self, *, account_id: Optional[str] = None) -> Dict[str, int]:
+        """Return the current first-level AI queue state for the selected account scope."""
+        now_text = now_beijing_iso()
+        conditions = [
+            "items.comment_level = 1",
+            "items.is_author_comment = 0",
+        ]
+        values: List[Any] = []
+        if account_id and not self._is_all_accounts_target(account_id):
+            conditions.append("items.account_id = ?")
+            values.append(str(account_id).strip())
+
+        where_sql = " AND ".join(conditions)
+        with self._connect() as conn:
+            row = conn.execute(
+                f"""
+                SELECT
+                    SUM(CASE WHEN jobs.status = 'pending'
+                              AND (jobs.next_attempt_at IS NULL OR jobs.next_attempt_at <= ?) THEN 1 ELSE 0 END) AS pending_count,
+                    SUM(CASE WHEN jobs.status = 'pending'
+                              AND jobs.next_attempt_at > ? THEN 1 ELSE 0 END) AS retry_waiting_count,
+                    SUM(CASE WHEN jobs.status = 'sending' THEN 1 ELSE 0 END) AS sending_count,
+                    SUM(CASE WHEN jobs.status = 'failed' THEN 1 ELSE 0 END) AS failed_count,
+                    SUM(CASE WHEN jobs.status = 'sent' THEN 1 ELSE 0 END) AS sent_count,
+                    SUM(CASE WHEN items.ai_status = 'manual_review' THEN 1 ELSE 0 END) AS manual_review_count,
+                    SUM(CASE WHEN items.ai_status = 'profile_required' THEN 1 ELSE 0 END) AS profile_required_count
+                FROM comment_items AS items
+                LEFT JOIN comment_ai_reply_jobs AS jobs ON jobs.comment_db_id = items.id
+                WHERE {where_sql}
+                """,
+                [now_text, now_text, *values],
+            ).fetchone()
+
+        return {
+            "pending_count": int(row["pending_count"] or 0),
+            "retry_waiting_count": int(row["retry_waiting_count"] or 0),
+            "sending_count": int(row["sending_count"] or 0),
+            "failed_count": int(row["failed_count"] or 0),
+            "sent_count": int(row["sent_count"] or 0),
+            "manual_review_count": int(row["manual_review_count"] or 0),
+            "profile_required_count": int(row["profile_required_count"] or 0),
         }
 
     async def _auto_reply_loop(self) -> None:
@@ -1015,8 +2333,17 @@ class CommentReplyService:
                     account_id=config["account_id"],
                     video_id=config.get("video_id"),
                     limit=config.get("limit", 20),
-                    auto_reply=True,
+                    auto_reply=not bool(config.get("ai_reply")),
+                    ai_reply=bool(config.get("ai_reply")),
                 )
+                if config.get("ai_reply"):
+                    self._auto_last_result["ai_job_result"] = await self.process_ai_reply_jobs(
+                        account_id=config["account_id"],
+                        limit=config.get("limit", 20),
+                    )
+                    self._auto_last_result["ai_job_stats"] = self.get_ai_reply_job_stats(
+                        account_id=config["account_id"],
+                    )
                 self._auto_last_error = None
             except asyncio.CancelledError:
                 raise
@@ -1025,7 +2352,14 @@ class CommentReplyService:
                 logger.warning(f"[CommentReply] auto worker failed: {exc}")
             await asyncio.sleep(int(self._auto_config.get("interval_seconds") or 300))
 
-    async def reply_to_comment(self, comment_db_id: int, *, reply_text: str, send: bool = True) -> Dict[str, Any]:
+    async def reply_to_comment(
+        self,
+        comment_db_id: int,
+        *,
+        reply_text: str,
+        send: bool = True,
+        ai_job: bool = False,
+    ) -> Dict[str, Any]:
         reply_text = (reply_text or "").strip()
         if not reply_text:
             raise ValueError("reply_text cannot be empty")
@@ -1034,6 +2368,7 @@ class CommentReplyService:
                 comment_db_id,
                 reply_text=reply_text,
                 send=send,
+                ai_job=ai_job,
             )
 
     async def _reply_to_comment_locked(
@@ -1042,10 +2377,13 @@ class CommentReplyService:
         *,
         reply_text: str,
         send: bool,
+        ai_job: bool = False,
     ) -> Dict[str, Any]:
         comment = self.get_comment(comment_db_id)
         if comment["platform"] != "douyin":
             raise ValueError("only douyin comments are supported in this version")
+        if int(comment.get("comment_level") or 1) != 1:
+            raise ValueError("仅支持回复作品下的一级评论")
 
         if not send:
             return self._mark_reply_pending(comment_db_id, reply_text)
@@ -1069,6 +2407,9 @@ class CommentReplyService:
                     "message": "comment already replied before",
                 },
             }
+
+        if ai_job:
+            self._validate_ai_send_execution_gate(comment)
 
         try:
             account = self._find_account_for_comment(comment, "douyin")
@@ -1190,6 +2531,20 @@ class CommentReplyService:
             row.pop("raw_data", None)
         row["comment_level"] = max(1, self._safe_int(row.get("comment_level")))
         row["is_author_comment"] = bool(row.get("is_author_comment"))
+        for key in ("ai_risk_flags", "ai_facts_used"):
+            value = row.get(key)
+            if isinstance(value, str) and value:
+                try:
+                    row[key] = json.loads(value)
+                except Exception:
+                    row[key] = []
+            elif not isinstance(value, list):
+                row[key] = []
+        row["ai_confidence"] = (
+            float(row["ai_confidence"])
+            if row.get("ai_confidence") is not None
+            else None
+        )
         return row
 
     def _find_account(self, account_id: str, platform: str) -> Dict[str, Any]:
@@ -1202,18 +2557,21 @@ class CommentReplyService:
         return account
 
     def _find_account_for_comment(self, comment: Dict[str, Any], platform: str) -> Dict[str, Any]:
-        account_id = str(comment.get("account_id") or "").strip()
-        if account_id:
-            account = cookie_manager.get_account_by_id(account_id)
-            if account and str(account.get("platform") or "").strip().lower() == platform:
-                return account
-
+        # The row's account_id can be historical after a cookie rebind. Prefer
+        # immutable platform identities so analysis and sending use the current
+        # account whenever the platform can resolve it.
         for key in ("account_unique_id", "account_uid", "account_sec_uid"):
             value = str(comment.get(key) or "").strip()
             if not value:
                 continue
             account = cookie_manager.get_account_by_user_id(value, platform=platform)
             if account:
+                return account
+
+        account_id = str(comment.get("account_id") or "").strip()
+        if account_id:
+            account = cookie_manager.get_account_by_id(account_id)
+            if account and str(account.get("platform") or "").strip().lower() == platform:
                 return account
         raise ValueError("评论所属账号不存在或已重新绑定且缺少平台身份标识")
 

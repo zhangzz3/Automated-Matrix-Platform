@@ -1,6 +1,7 @@
 from typing import Dict, Any, Optional, List
 import os
 from pathlib import Path
+from utils.runtime_paths import runtime_profiles_dir
 
 DEFAULT_CONTEXT_OPTS: Dict[str, Any] = {
     # 禁用位置权限（不在 permissions 列表中 = 拒绝）
@@ -176,7 +177,7 @@ class PersistentBrowserManager:
                     from config.conf import BASE_DIR
                     base_dir = Path(BASE_DIR) / "browser_profiles"
                 except Exception:
-                    base_dir = Path(__file__).resolve().parents[1] / "browser_profiles"
+                    base_dir = runtime_profiles_dir()
 
         self.base_dir = Path(base_dir)
         self.base_dir.mkdir(parents=True, exist_ok=True)

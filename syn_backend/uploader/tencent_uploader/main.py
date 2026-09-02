@@ -19,6 +19,7 @@ from myUtils.browser_context import build_context_options, build_browser_args, b
 from myUtils.close_guide import try_close_guide
 from utils.files_times import get_absolute_path
 from utils.log import tencent_logger
+from utils.runtime_paths import runtime_logs_dir
 
 
 CHANNELS_HEADLESS = True
@@ -154,7 +155,7 @@ async def ensure_channels_post_create(page):
             return
 
         if await _channels_login_required(page):
-            await page.screenshot(path='logs/channels_login_required.png', full_page=True)
+            await page.screenshot(path=str(runtime_logs_dir() / 'channels_login_required.png'), full_page=True)
             raise TimeoutError("视频号 Cookie 已失效或当前页面要求扫码登录，请重新绑定视频号账号")
 
         current_url = page.url
@@ -188,7 +189,7 @@ async def ensure_channels_post_create(page):
 
         await page.wait_for_timeout(500)
 
-    await page.screenshot(path='logs/channels_publish_form_timeout.png', full_page=True)
+    await page.screenshot(path=str(runtime_logs_dir() / 'channels_publish_form_timeout.png'), full_page=True)
     raise TimeoutError(f"视频号发布入口已尝试，但90秒内未加载文件上传控件，最终页面: {page.url}")
 
 
@@ -526,7 +527,7 @@ class TencentVideo(object):
              
              if is_login_url or login_text_exists:
                  tencent_logger.error("[+] 检测到需要登录，cookie可能已过期")
-                 await page.screenshot(path='logs/channels_need_login.png', full_page=True)
+                 await page.screenshot(path=str(runtime_logs_dir() / 'channels_need_login.png'), full_page=True)
                  raise Exception("Cookie已过期，需要重新登录")
 
         tencent_logger.info(f'[+]正在上传-------{self.title}.mp4')
@@ -628,7 +629,7 @@ class TencentVideo(object):
 
             if not file_input:
                 tencent_logger.error('[+]未找到文件上传元素，进行截图和HTML调试')
-                await page.screenshot(path='logs/channels_no_file_input.png', full_page=True)
+                await page.screenshot(path=str(runtime_logs_dir() / 'channels_no_file_input.png'), full_page=True)
 
                 # 额外调试：打印页面中所有input元素
                 try:
@@ -778,7 +779,7 @@ class TencentVideo(object):
                     tencent_logger.info("  [-] 视频正在发布中...")
                     await asyncio.sleep(0.5)
 
-        await page.screenshot(path='logs/channels_publish_timeout.png', full_page=True)
+        await page.screenshot(path=str(runtime_logs_dir() / 'channels_publish_timeout.png'), full_page=True)
         raise TimeoutError("视频号点击发表后90秒内未检测到发布成功")
 
     async def detect_upload_status(self, page):

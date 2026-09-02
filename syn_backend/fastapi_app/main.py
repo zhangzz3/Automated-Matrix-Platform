@@ -150,6 +150,17 @@ async def startup_event():
     logger.info(f" 数据库: {settings.DATABASE_PATH}")
 
     os.environ.setdefault("SYNAPSE_DATA_DIR", str(settings.DATA_DIR))
+    os.environ.setdefault("SYNAPSE_DATABASE_PATH", str(settings.DATABASE_PATH))
+
+    def _is_canonical_app_data_dir(path: Path) -> bool:
+        appdata_root = os.getenv("APPDATA")
+        if not appdata_root:
+            return False
+        try:
+            canonical = (Path(appdata_root) / "数智自动化平台" / "data").resolve()
+            return path.resolve() == canonical
+        except Exception:
+            return False
 
     def _migrate_dir(label: str, old_path: Path, new_path: Path) -> None:
         try:
@@ -160,6 +171,9 @@ async def startup_event():
             pass
 
         if not old_path.exists():
+            if not _is_canonical_app_data_dir(new_path.parent):
+                new_path.mkdir(parents=True, exist_ok=True)
+                return
             # If data was previously moved outside the repo, restore it when using project data dir.
             alt_paths = []
             local_root = os.getenv("LOCALAPPDATA")
@@ -255,7 +269,8 @@ async def startup_event():
     try:
         from myUtils.task_queue_manager import get_task_manager
 
-        task_db_path = Path(settings.BASE_DIR) / "db" / "task_queue.db"
+        task_db_path = Path(settings.DATA_DIR) / "db" / "task_queue.db"
+        task_db_path.parent.mkdir(parents=True, exist_ok=True)
         app.state.task_manager = get_task_manager(
             db_path=task_db_path,
             max_workers=settings.TASK_QUEUE_MAX_WORKERS,
@@ -279,7 +294,7 @@ async def startup_event():
             module = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(module)
             create_manual_tasks_table = module.create_manual_tasks_table
-        create_manual_tasks_table()
+        create_manual_tasks_table(task_db_path)
         logger.info("[TaskQueue] manual_tasks table ensured")
     except Exception as e:
         logger.warning(f"[TaskQueue] manual_tasks table init failed: {e}")
@@ -312,6 +327,16 @@ async def startup_event():
             logger.warning(f"AI服务初始化失败（可选功能）: {e}")
     else:
         logger.warning("AI服务模块未找到，跳过初始化")
+
+    # Restore the user's persisted comment AI worker after a backend restart.
+    try:
+        from fastapi_app.services.comment_reply_service import comment_reply_service
+
+        restored_status = await comment_reply_service.restore_persisted_auto_reply_worker()
+        if restored_status.get("running"):
+            logger.info("评论 AI 自动回复任务已从持久化配置恢复")
+    except Exception as e:
+        logger.warning(f"评论 AI 自动回复任务恢复失败（继续启动）: {e}")
 
 
     # 启动账号数据清理调度器（每6小时清理一次）

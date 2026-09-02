@@ -3,12 +3,13 @@ import time
 from datetime import datetime
 from pathlib import Path
 import json
+from fastapi_app.core.config import settings
 
 class TaskScheduler:
     """发布任务调度器 - 自动执行待发布任务"""
     
-    def __init__(self, db_path='db/database.db'):
-        self.db_path = db_path
+    def __init__(self, db_path=None):
+        self.db_path = Path(db_path) if db_path else Path(settings.DATABASE_PATH)
         self.running = False
     
     def start(self):

@@ -6,6 +6,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import List, Optional, Dict, Any
 import json
+from fastapi_app.core.config import settings
 
 class ChatSession:
     """聊天会话"""
@@ -32,8 +33,8 @@ class ChatMessage:
 class ChatHistoryService:
     """聊天历史服务"""
     
-    def __init__(self, db_path: str = "db/database.db"):
-        self.db_path = Path(db_path)
+    def __init__(self, db_path: Optional[str] = None):
+        self.db_path = Path(db_path) if db_path else Path(settings.DATABASE_PATH)
         self._init_tables()
     
     def _init_tables(self):

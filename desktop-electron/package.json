@@ -73,6 +73,8 @@
         "to": "browsers/chromium",
         "filter": [
           "hibbiki-*/**/*",
+          "!**/*.log",
+          "!**/*.log.*",
           "!**/nul"
         ]
       },
@@ -115,6 +117,7 @@
           "!**/fingerprints/**",
           "!**/browser_profiles/**",
           "!**/xray_adapters/**",
+          "!**/videoFile",
           "!**/videoFile/**",
           "!**/uploads/**",
           "!**/social-media-copilot-api/chrome-profile/**",
@@ -125,6 +128,7 @@
           "!**/*.log",
           "!**/*.jsonl",
           "!**/dump.rdb",
+          "!**/Redis/dump.rdb",
           "!**/appendonly.aof",
           "!**/appendonly.*",
           "!**/config/hermes_agent.toml",

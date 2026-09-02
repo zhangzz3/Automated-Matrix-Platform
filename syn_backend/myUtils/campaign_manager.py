@@ -4,15 +4,14 @@ from pathlib import Path
 from datetime import datetime, timedelta
 import random
 
-from config.conf import BASE_DIR
+from fastapi_app.core.config import settings
 
 
 class CampaignManager:
     """投放任务系统管理器"""
 
     def __init__(self, db_path=None):
-        # 默认使用 BASE_DIR 下的 database.db，避免相对路径导致找不到表
-        self.db_path = db_path or Path(BASE_DIR) / "db" / "database.db"
+        self.db_path = db_path or Path(settings.DATABASE_PATH)
     
     # ========== Plan 管理 ==========
     

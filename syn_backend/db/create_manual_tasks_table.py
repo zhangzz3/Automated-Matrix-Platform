@@ -2,14 +2,22 @@
 创建人工任务管理表
 用于存储需要人工处理的发布任务（如需要短信验证的任务）
 """
+import os
 import sqlite3
 from pathlib import Path
+from utils.runtime_paths import runtime_database_path
 
-DB_PATH = Path(__file__).parent / "task_queue.db"
+def _default_db_path() -> Path:
+    data_dir = os.getenv("SYNAPSE_DATA_DIR")
+    if data_dir:
+        return Path(data_dir) / "db" / "task_queue.db"
+    return runtime_database_path("task_queue.db")
 
-def create_manual_tasks_table():
+def create_manual_tasks_table(db_path: Path | None = None):
     """创建人工任务表"""
-    conn = sqlite3.connect(DB_PATH)
+    resolved_db_path = Path(db_path) if db_path else _default_db_path()
+    resolved_db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(resolved_db_path)
     cursor = conn.cursor()
     
     # 创建人工任务表

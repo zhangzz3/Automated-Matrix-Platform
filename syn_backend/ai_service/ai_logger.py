@@ -8,13 +8,14 @@ import sqlite3
 from pathlib import Path
 from datetime import datetime
 from typing import Dict, Any, Optional, List
+from utils.runtime_paths import runtime_database_path
 
 
 class AILogger:
     """AI 调用日志记录器"""
 
     def __init__(self, db_path: Optional[str] = None):
-        self.db_path = Path(db_path) if db_path else Path(__file__).parent.parent / "db" / "ai_logs.db"
+        self.db_path = Path(db_path) if db_path else runtime_database_path("ai_logs.db")
         self._init_db()
 
     def _init_db(self):

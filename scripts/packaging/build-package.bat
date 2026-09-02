@@ -104,7 +104,7 @@ if "%ERRORLEVEL%"=="0" (
 echo.
 
 :: Stop packaged services that may lock dist-build/dist-out files
-powershell -Command "Get-Process | Where-Object { $_.Path -and ( $_.Path -like '*\dist-build\win-unpacked\resources\services\*' -or $_.Path -like '*\dist\win-unpacked\resources\services\*' -or $_.Path -like '*\dist-out\*\win-unpacked\resources\services\*' -or $_.Path -like '*\dist-build\win-unpacked\resources\syn_backend\*' -or $_.Path -like '*\dist\win-unpacked\resources\syn_backend\*' -or $_.Path -like '*\dist-out\*\win-unpacked\resources\syn_backend\*' ) } | Stop-Process -Force" >nul 2>&1
+powershell -Command "Get-Process | Where-Object { $_.Path -and ( $_.Path -like '*\dist-build\win-unpacked\*' -or $_.Path -like '*\dist\win-unpacked\*' -or $_.Path -like '*\dist-out\*\win-unpacked\*' ) } | Stop-Process -Force" >nul 2>&1
 
 :: ============================================
 :: 2. Check Supervisor
@@ -115,29 +115,24 @@ echo.
 set "SUPERVISOR_PATH="
 set "SUPERVISOR_FOUND=0"
 
-:: Location 1: build\supervisor\supervisor.exe (standard)
-if exist "%PROJECT_ROOT%build\supervisor\supervisor.exe" (
-    set "SUPERVISOR_PATH=%PROJECT_ROOT%build\supervisor\supervisor.exe"
+:: Location 1: Electron resource copied into the installer payload
+if exist "%PROJECT_ROOT%desktop-electron\resources\supervisor\supervisor.exe" (
+    set "SUPERVISOR_PATH=%PROJECT_ROOT%desktop-electron\resources\supervisor\supervisor.exe"
     set "SUPERVISOR_FOUND=1"
 )
 
-:: Location 2: dist\supervisor.exe (PyInstaller output)
+:: Location 2: build\supervisor\supervisor.exe
 if "%SUPERVISOR_FOUND%"=="0" (
-    if exist "%PROJECT_ROOT%dist\supervisor.exe" (
-        set "SUPERVISOR_PATH=%PROJECT_ROOT%dist\supervisor.exe"
-        set "SUPERVISOR_FOUND=1"
-        echo INFO: supervisor.exe found in dist
-        echo Copying to standard location...
-        if not exist "%PROJECT_ROOT%build\supervisor" mkdir "%PROJECT_ROOT%build\supervisor"
-        copy /Y "%PROJECT_ROOT%dist\supervisor.exe" "%PROJECT_ROOT%build\supervisor\supervisor.exe" >nul
+    if exist "%PROJECT_ROOT%build\supervisor\supervisor.exe" (
         set "SUPERVISOR_PATH=%PROJECT_ROOT%build\supervisor\supervisor.exe"
+        set "SUPERVISOR_FOUND=1"
     )
 )
 
-:: Location 3: desktop resource output used by electron-builder
+:: Location 3: dist\supervisor.exe (PyInstaller output)
 if "%SUPERVISOR_FOUND%"=="0" (
-    if exist "%PROJECT_ROOT%desktop-electron\resources\supervisor\supervisor.exe" (
-        set "SUPERVISOR_PATH=%PROJECT_ROOT%desktop-electron\resources\supervisor\supervisor.exe"
+    if exist "%PROJECT_ROOT%dist\supervisor.exe" (
+        set "SUPERVISOR_PATH=%PROJECT_ROOT%dist\supervisor.exe"
         set "SUPERVISOR_FOUND=1"
     )
 )
@@ -146,6 +141,7 @@ if "%SUPERVISOR_FOUND%"=="0" (
     echo WARNING: Supervisor not found
     echo.
     echo Checked locations:
+    echo   - %PROJECT_ROOT%desktop-electron\resources\supervisor\supervisor.exe
     echo   - %PROJECT_ROOT%build\supervisor\supervisor.exe
     echo   - %PROJECT_ROOT%dist\supervisor.exe
     echo.
@@ -163,6 +159,13 @@ if "%SUPERVISOR_FOUND%"=="0" (
 ) else (
     echo OK: Supervisor ready
     echo Path: %SUPERVISOR_PATH%
+
+    powershell -NoProfile -Command "$exe=Get-Item -LiteralPath '%SUPERVISOR_PATH%'; $sources=Get-Item -LiteralPath '%PROJECT_ROOT%desktop-electron\resources\supervisor\supervisor.py','%PROJECT_ROOT%desktop-electron\resources\supervisor\api_server.py' -ErrorAction Stop; if(($sources | Measure-Object LastWriteTime -Maximum).Maximum -gt $exe.LastWriteTime){ exit 1 }"
+    if errorlevel 1 (
+        echo ERROR: Supervisor source is newer than the packaged supervisor.exe
+        echo Run: pyinstaller build\supervisor.spec --clean --noconfirm
+        exit /b 1
+    )
 
     tasklist /FI "IMAGENAME eq supervisor.exe" 2>NUL | find /I /N "supervisor.exe">NUL
     if "%ERRORLEVEL%"=="0" (
@@ -363,14 +366,22 @@ if exist "%UNPACKED_RES%" (
         echo WARNING: syn_backend source missing: %PROJECT_ROOT%syn_backend
     )
 
-) else (
-    echo WARNING: %UNPACKED_RES% not found; skip resource sync.
-)
+    ) else (
+        echo WARNING: %UNPACKED_RES% not found; skip resource sync.
+    )
 
-if exist "%UNPACKED_RES%" (
-    if not exist "%UNPACKED_RES%\synenv\_python\python.exe" (
-        echo ERROR: win-unpacked missing synenv base python home: %UNPACKED_RES%\synenv\_python\python.exe
-        pause
+    if exist "%UNPACKED_RES%" (
+        echo Sanitizing packaged copy to remove local runtime data...
+        powershell -NoProfile -ExecutionPolicy Bypass -File "%PROJECT_ROOT%scripts\packaging\sanitize-package-data.ps1" -PackageRoot "%ELECTRON_DIST%\win-unpacked"
+        if errorlevel 1 (
+            echo ERROR: packaged data sanitization failed
+            pause
+            exit /b 1
+        )
+
+        if not exist "%UNPACKED_RES%\synenv\_python\python.exe" (
+            echo ERROR: win-unpacked missing synenv base python home: %UNPACKED_RES%\synenv\_python\python.exe
+            pause
         exit /b 1
     )
 
@@ -403,6 +414,12 @@ if exist "%ELECTRON_DIST%\win-unpacked" (
         echo Removing old output...
         rd /s /q "%OUTPUT_DIR%\win-unpacked" 2>nul
         timeout /t 1 /nobreak >nul
+        if exist "%OUTPUT_DIR%\win-unpacked" (
+            echo ERROR: old output is still locked: %OUTPUT_DIR%\win-unpacked
+            echo Stop the packaged application and retry the build.
+            pause
+            exit /b 1
+        )
     )
 
     :: Try to move first (faster)
@@ -417,6 +434,12 @@ if exist "%ELECTRON_DIST%\win-unpacked" (
         )
     )
     echo OK: win-unpacked moved
+    if not exist "%OUTPUT_DIR%\win-unpacked\数智自动化平台.exe" (
+        echo ERROR: invalid output structure; packaged executable not found at:
+        echo   %OUTPUT_DIR%\win-unpacked\数智自动化平台.exe
+        pause
+        exit /b 1
+    )
 )
 
 echo.

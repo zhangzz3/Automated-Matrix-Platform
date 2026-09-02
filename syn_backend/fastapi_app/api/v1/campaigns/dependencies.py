@@ -13,14 +13,14 @@ from pathlib import Path
 
 from ....core.async_task_pool import get_task_pool, AsyncTaskPool
 from ....core.rate_limiter import get_rate_limiter, RateLimiter
-from .....config.conf import BASE_DIR
+from ....core.config import settings
 
 
 # ========== 数据库路径 ==========
 
 def get_db_path() -> Path:
     """获取数据库路径"""
-    return Path(BASE_DIR) / "db" / "database.db"
+    return Path(settings.DATABASE_PATH)
 
 
 # ========== 任务池 ==========

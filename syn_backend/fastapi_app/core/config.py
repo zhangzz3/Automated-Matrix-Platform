@@ -32,6 +32,13 @@ def _resolve_default_data_dir(base_dir: Path) -> Path:
     if localappdata and localappdata != appdata:
         candidates.append(Path(localappdata) / "SynapseAutomation" / "data")
 
+    # Packaged Electron launches set the application/resource root. If the
+    # explicit data-dir variable was lost during process handoff, keep the
+    # fallback in per-user data instead of writing below resources/syn_backend.
+    packaged_hint = os.getenv("SYNAPSE_APP_ROOT") or os.getenv("SYNAPSE_RESOURCES_PATH")
+    if packaged_hint and candidates:
+        return candidates[0]
+
     for candidate in candidates:
         if _has_data_payload(candidate):
             return candidate
@@ -41,6 +48,13 @@ def _resolve_default_data_dir(base_dir: Path) -> Path:
             return candidate
 
     return base_dir
+
+
+def _resolve_database_path(data_dir: str) -> str:
+    explicit_path = os.getenv("SYNAPSE_DATABASE_PATH")
+    if explicit_path:
+        return explicit_path
+    return str(Path(data_dir) / "db" / "database.db")
 
 
 class Settings(BaseSettings):
@@ -58,7 +72,7 @@ class Settings(BaseSettings):
 
     # 服务器配置
     HOST: str = "127.0.0.1"
-    PORT: int = 7000  # FastAPI专用端口
+    PORT: int = int(os.getenv("SYN_BACKEND_PORT") or os.getenv("BACKEND_PORT") or "7000")
     DEBUG: bool = False
 
     # CORS配置
@@ -74,7 +88,7 @@ class Settings(BaseSettings):
     # 数据库路径
     DATA_DIR: str = str(_resolve_default_data_dir(BASE_DIR))
 
-    DATABASE_PATH: str = str(Path(DATA_DIR) / "db" / "database.db")
+    DATABASE_PATH: str = _resolve_database_path(DATA_DIR)
     COOKIE_DB_PATH: str = str(Path(DATA_DIR) / "db" / "cookie_store.db")
     AI_LOGS_DB_PATH: str = str(Path(DATA_DIR) / "db" / "ai_logs.db")
 

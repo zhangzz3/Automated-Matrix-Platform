@@ -20,9 +20,11 @@ from fastapi_app.tasks.celery_app import celery_app
 from fastapi_app.tasks.task_state_manager import task_state_manager
 from fastapi_app.tasks.concurrency_controller import concurrency_controller, ConcurrencyLimitException
 from fastapi_app.core.timezone_utils import now_beijing_naive, now_beijing_iso
+from fastapi_app.core.config import settings
 from myUtils.analytics_db import upsert_video_analytics_by_key
 
 BASE_DIR = Path(__file__).resolve().parents[2]
+ANALYTICS_DB_PATH = Path(settings.DATABASE_PATH)
 
 
 def _ensure_backend_on_path() -> None:
@@ -464,7 +466,7 @@ def _sync_publish_result_to_analytics(task_data: Dict, result: Dict[str, Any]):
         publish_date = now_beijing_iso().split("T")[0]
 
         upsert_video_analytics_by_key(
-            Path(__file__).resolve().parents[2] / "db" / "database.db",
+            ANALYTICS_DB_PATH,
             platform="tiktok",
             video_id=video_id,
             data={

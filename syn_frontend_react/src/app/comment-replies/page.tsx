@@ -1,7 +1,7 @@
 "use client"
 
 import { useCallback, useEffect, useMemo, useState } from "react"
-import { ChevronDown, ChevronUp, Play, Plus, RefreshCw, Save, Send, Square, Trash2 } from "lucide-react"
+import { Bot, Check, ChevronDown, ChevronUp, History, Play, Plus, RefreshCw, Save, Send, Square, Trash2 } from "lucide-react"
 
 import { PageHeader, PageSection } from "@/components/layout/page-scaffold"
 import { Badge } from "@/components/ui/badge"
@@ -55,6 +55,58 @@ type CommentItem = {
   reply_error?: string | null
   delete_error?: string | null
   deleted_at?: string | null
+  ai_status?: string | null
+  ai_decision?: string | null
+  ai_intent?: string | null
+  ai_confidence?: number | null
+  ai_reply?: string | null
+  ai_risk_flags?: string[]
+  ai_facts_used?: string[]
+  ai_reason?: string | null
+  ai_model_name?: string | null
+  ai_analyzed_at?: string | null
+  ai_error?: string | null
+}
+
+type AIAuditItem = {
+  id: number
+  event_type: string
+  platform: string
+  account_id?: string | null
+  video_id?: string | null
+  comment_db_id?: number | null
+  comment_id?: string | null
+  profile_hash?: string | null
+  model_name?: string | null
+  ai_status?: string | null
+  ai_decision?: string | null
+  risk_flags?: string[]
+  facts_used?: string[]
+  reply_text?: string | null
+  send_status?: string | null
+  error_reason?: string | null
+  metadata?: Record<string, unknown>
+  created_at: string
+}
+
+type AIProfile = {
+  summary?: string
+  facts?: unknown[]
+  faq?: unknown[]
+  forbidden_claims?: unknown[]
+  missing_facts?: unknown[]
+  confidence?: number
+  approval_status?: "draft" | "review" | "ready"
+  source_text?: string
+  model_name?: string | null
+  analyzed_at?: string | null
+  last_error?: string | null
+  analysis_scope?: string
+  video_duration?: number | null
+  frame_count?: number
+  transcript_status?: string | null
+  transcript?: string
+  analysis_warnings?: string[]
 }
 
 type OutboundCommentItem = {
@@ -107,6 +159,7 @@ type AutoReplyStatus = {
     video_id?: string | null
     limit?: number
     interval_seconds?: number
+    ai_reply?: boolean
     started_at?: string
   }
   last_result?: {
@@ -115,8 +168,32 @@ type AutoReplyStatus = {
     level2_count?: number
     auto_reply_count?: number
     auto_delete_count?: number
+    ai_job_result?: {
+      processed?: number
+      sent?: number
+      failed?: number
+      retry_scheduled?: number
+    }
+    ai_job_stats?: {
+      pending_count?: number
+      retry_waiting_count?: number
+      sending_count?: number
+      failed_count?: number
+      sent_count?: number
+      manual_review_count?: number
+      profile_required_count?: number
+    }
     last_sync_at?: string
   } | null
+  ai_job_stats?: {
+    pending_count?: number
+    retry_waiting_count?: number
+    sending_count?: number
+    failed_count?: number
+    sent_count?: number
+    manual_review_count?: number
+    profile_required_count?: number
+  }
   last_error?: string | null
 }
 
@@ -147,6 +224,36 @@ const outboundStatusText: Record<string, string> = {
 }
 
 const AUTO_REPLY_ON_SYNC_STORAGE_KEY = "commentReplies:autoReplyOnSync"
+const AI_REPLY_ON_SYNC_STORAGE_KEY = "commentReplies:aiReplyOnSync"
+
+const aiStatusText: Record<string, string> = {
+  not_analyzed: "未分析",
+  profile_required: "待确认画像",
+  approved: "可自动发送",
+  queued: "待发送",
+  sent: "AI已发送",
+  manual_review: "待人工审核",
+  ignored: "已忽略",
+  failed: "AI分析失败",
+}
+
+const aiAuditEventText: Record<string, string> = {
+  profile_generated: "生成画像",
+  profile_confirmed: "确认画像",
+  profile_saved: "保存画像",
+  profile_generation_failed: "画像生成失败",
+  comment_analyzed: "完成评论分析",
+  comment_blocked_profile: "画像未确认，已拦截",
+  comment_ignored: "评论已忽略",
+  comment_analysis_failed: "评论分析失败",
+  reply_queued: "进入回复队列",
+  manual_approved: "人工批准回复",
+  reply_sent: "回复发送成功",
+  reply_retry_scheduled: "安排重试",
+  reply_blocked_before_send: "发送前校验拦截",
+  reply_failed: "回复发送失败",
+  reply_stale_timeout: "发送超时，转人工",
+}
 
 async function apiFetch<T>(url: string, options?: Parameters<typeof fetch>[1]): Promise<T> {
   const response = await fetch(url, {
@@ -193,14 +300,29 @@ function inboundCommentBelongsToAccount(comment: CommentItem, account: Account) 
   const accountId = accountIdOf(account)
   const accountUserId = String(account.user_id || "").trim()
   return (
-    (!!accountId && comment.account_id === accountId) ||
+    (!!accountUserId && comment.account_unique_id === accountUserId) ||
+    (!!accountUserId && comment.account_uid === accountUserId) ||
+    (!!accountId && comment.account_id === accountId)
+  )
+}
+
+function inboundCommentIdentityBelongsToAccount(comment: CommentItem, account: Account) {
+  const accountUserId = String(account.user_id || "").trim()
+  return (
     (!!accountUserId && comment.account_unique_id === accountUserId) ||
     (!!accountUserId && comment.account_uid === accountUserId)
   )
 }
 
+function findInboundCommentAccount(comment: CommentItem, accounts: Account[]) {
+  return (
+    accounts.find((account) => inboundCommentIdentityBelongsToAccount(comment, account)) ||
+    accounts.find((account) => accountIdOf(account) && comment.account_id === accountIdOf(account))
+  )
+}
+
 function inboundCommentAccountKey(comment: CommentItem, accounts: Account[]) {
-  const matchedAccount = accounts.find((account) => inboundCommentBelongsToAccount(comment, account))
+  const matchedAccount = findInboundCommentAccount(comment, accounts)
   return String(
     matchedAccount?.user_id ||
       (matchedAccount ? accountIdOf(matchedAccount) : "") ||
@@ -208,6 +330,144 @@ function inboundCommentAccountKey(comment: CommentItem, accounts: Account[]) {
       comment.account_uid ||
       comment.account_id,
   ).trim()
+}
+
+function currentAccountIdForComment(comment: CommentItem, accounts: Account[]) {
+  const matchedAccount = findInboundCommentAccount(comment, accounts)
+  return accountIdOf(matchedAccount || {}) || comment.account_id
+}
+
+function normalizeProfileList(value: unknown): unknown[] {
+  if (Array.isArray(value)) return value
+  if (value === null || value === undefined || value === "") return []
+  if (typeof value === "string") {
+    const trimmed = value.trim()
+    if (!trimmed) return []
+    try {
+      const parsed = JSON.parse(trimmed)
+      if (Array.isArray(parsed)) return parsed
+    } catch {
+      // Legacy profiles may contain a plain text value instead of a JSON array.
+    }
+    return trimmed.split(/\r?\n/).map((item) => item.trim()).filter(Boolean)
+  }
+  return [value]
+}
+
+function normalizeTextList(value: unknown): string[] {
+  return normalizeProfileList(value)
+    .map(profileValueToText)
+    .map((item) => item.trim())
+    .filter(Boolean)
+}
+
+function profileValueToText(item: unknown) {
+  if (typeof item === "string") return item
+  try {
+    return JSON.stringify(item) || String(item ?? "")
+  } catch {
+    return String(item ?? "")
+  }
+}
+
+function normalizeCommentItem(item: unknown): CommentItem | null {
+  if (!item || typeof item !== "object" || Array.isArray(item)) return null
+  const value = item as Record<string, unknown>
+  const parsedId = Number(value.id)
+  const parsedLevel = Number(value.comment_level)
+  return {
+    ...value,
+    id: Number.isFinite(parsedId) ? parsedId : 0,
+    account_id: String(value.account_id || ""),
+    video_id: String(value.video_id || ""),
+    comment_id: String(value.comment_id || ""),
+    comment_text: String(value.comment_text || ""),
+    status: String(value.status || "new"),
+    video_cover_url: typeof value.video_cover_url === "string" ? value.video_cover_url : null,
+    comment_level: Number.isFinite(parsedLevel) && parsedLevel > 0 ? parsedLevel : 1,
+    is_author_comment: value.is_author_comment === true || value.is_author_comment === 1 || value.is_author_comment === "1",
+    ai_risk_flags: normalizeTextList(value.ai_risk_flags),
+    ai_facts_used: normalizeTextList(value.ai_facts_used),
+  } as CommentItem
+}
+
+function normalizeAIAuditItem(item: unknown): AIAuditItem | null {
+  if (!item || typeof item !== "object" || Array.isArray(item)) return null
+  const value = item as Record<string, unknown>
+  const parsedId = Number(value.id)
+  return {
+    ...value,
+    id: Number.isFinite(parsedId) ? parsedId : 0,
+    event_type: String(value.event_type || "unknown"),
+    platform: String(value.platform || "douyin"),
+    risk_flags: normalizeTextList(value.risk_flags),
+    facts_used: normalizeTextList(value.facts_used),
+    metadata: value.metadata && typeof value.metadata === "object" && !Array.isArray(value.metadata)
+      ? value.metadata as Record<string, unknown>
+      : {},
+    created_at: String(value.created_at || ""),
+  } as AIAuditItem
+}
+
+function normalizeRuleItem(item: unknown): RuleItem | null {
+  if (!item || typeof item !== "object" || Array.isArray(item)) return null
+  const value = item as Record<string, unknown>
+  const parsedId = Number(value.id)
+  return {
+    ...value,
+    id: Number.isFinite(parsedId) ? parsedId : 0,
+    name: String(value.name || ""),
+    keywords: normalizeTextList(value.keywords),
+    match_mode: String(value.match_mode || "any"),
+    reply_template: String(value.reply_template || ""),
+    enabled: value.enabled === true || value.enabled === 1 || value.enabled === "1" || value.enabled === "true",
+    auto_reply: value.auto_reply === true || value.auto_reply === 1 || value.auto_reply === "1" || value.auto_reply === "true",
+    priority: Number(value.priority) || 0,
+  } as RuleItem
+}
+
+function normalizeDeleteRuleItem(item: unknown): DeleteRuleItem | null {
+  if (!item || typeof item !== "object" || Array.isArray(item)) return null
+  const value = item as Record<string, unknown>
+  const parsedId = Number(value.id)
+  return {
+    ...value,
+    id: Number.isFinite(parsedId) ? parsedId : 0,
+    name: String(value.name || ""),
+    keywords: normalizeTextList(value.keywords),
+    match_mode: String(value.match_mode || "any"),
+    enabled: value.enabled === true || value.enabled === 1 || value.enabled === "1" || value.enabled === "true",
+    auto_delete: value.auto_delete === true || value.auto_delete === 1 || value.auto_delete === "1" || value.auto_delete === "true",
+    priority: Number(value.priority) || 0,
+  } as DeleteRuleItem
+}
+
+function normalizeAIProfile(profile: unknown): AIProfile | null {
+  if (!profile || typeof profile !== "object" || Array.isArray(profile)) return null
+  const value = profile as AIProfile
+  return {
+    ...value,
+    facts: normalizeProfileList(value.facts),
+    faq: normalizeProfileList(value.faq),
+    forbidden_claims: normalizeProfileList(value.forbidden_claims),
+    missing_facts: normalizeProfileList(value.missing_facts),
+    analysis_warnings: normalizeProfileList(value.analysis_warnings).map((item) => String(item)),
+  }
+}
+
+function profileListToText(value: unknown) {
+  return normalizeProfileList(value)
+    .map(profileValueToText)
+    .filter(Boolean)
+    .join("\n")
+}
+
+function mergeCommentUpdate(current: CommentItem, updated: CommentItem) {
+  return {
+    ...current,
+    ...updated,
+    video_cover_url: updated.video_cover_url || current.video_cover_url || null,
+  }
 }
 
 export default function CommentRepliesPage() {
@@ -242,6 +502,14 @@ export default function CommentRepliesPage() {
       return false
     }
   })
+  const [aiReplyOnSync, setAIReplyOnSync] = useState(() => {
+    if (typeof window === "undefined") return false
+    try {
+      return window.localStorage.getItem(AI_REPLY_ON_SYNC_STORAGE_KEY) === "1"
+    } catch {
+      return false
+    }
+  })
   const [autoStatus, setAutoStatus] = useState<AutoReplyStatus | null>(null)
   const [autoBusy, setAutoBusy] = useState(false)
   const [replyDrafts, setReplyDrafts] = useState<Record<number, string>>({})
@@ -251,6 +519,14 @@ export default function CommentRepliesPage() {
   const [pendingOutboundDelete, setPendingOutboundDelete] = useState<OutboundCommentItem | null>(null)
   const [deletingOutboundId, setDeletingOutboundId] = useState<number | null>(null)
   const [outboundSearchText, setOutboundSearchText] = useState("")
+  const [aiProfile, setAIProfile] = useState<AIProfile | null>(null)
+  const [aiProfileBusy, setAIProfileBusy] = useState(false)
+  const [aiProfileSummary, setAIProfileSummary] = useState("")
+  const [aiProfileFacts, setAIProfileFacts] = useState("")
+  const [aiCommentBusyId, setAICommentBusyId] = useState<number | null>(null)
+  const [aiAuditLogs, setAIAuditLogs] = useState<Record<number, AIAuditItem[]>>({})
+  const [aiAuditBusyId, setAIAuditBusyId] = useState<number | null>(null)
+  const [expandedAIAuditIds, setExpandedAIAuditIds] = useState<Set<number>>(() => new Set())
 
   const douyinAccounts = useMemo(
     () => accounts.filter((account) => account.platform === "douyin"),
@@ -264,6 +540,14 @@ export default function CommentRepliesPage() {
       // Ignore storage access failures in embedded/browser privacy modes.
     }
   }, [autoReplyOnSync])
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(AI_REPLY_ON_SYNC_STORAGE_KEY, aiReplyOnSync ? "1" : "0")
+    } catch {
+      // Ignore storage access failures in embedded/browser privacy modes.
+    }
+  }, [aiReplyOnSync])
 
   const loadData = useCallback(async () => {
     setLoading(true)
@@ -282,12 +566,22 @@ export default function CommentRepliesPage() {
           ? accountsPayload.data
           : []
       setAccounts(accountItems)
-      setComments(commentsPayload.items || [])
-      setOutboundComments(outboundPayload.items || [])
-      setCommentsTotal(Number(commentsPayload.total || commentsPayload.items?.length || 0))
-      setOutboundTotal(Number(outboundPayload.total || outboundPayload.items?.length || 0))
-      setRules(rulesPayload.items || [])
-      setDeleteRules(deleteRulesPayload.items || [])
+      const commentItems = Array.isArray(commentsPayload?.items)
+        ? commentsPayload.items.map(normalizeCommentItem).filter((item): item is CommentItem => item !== null)
+        : []
+      const outboundItems = Array.isArray(outboundPayload?.items) ? outboundPayload.items : []
+      const ruleItems = Array.isArray(rulesPayload?.items)
+        ? rulesPayload.items.map(normalizeRuleItem).filter((item): item is RuleItem => item !== null)
+        : []
+      const deleteRuleItems = Array.isArray(deleteRulesPayload?.items)
+        ? deleteRulesPayload.items.map(normalizeDeleteRuleItem).filter((item): item is DeleteRuleItem => item !== null)
+        : []
+      setComments(commentItems)
+      setOutboundComments(outboundItems)
+      setCommentsTotal(Number(commentsPayload.total || commentItems.length || 0))
+      setOutboundTotal(Number(outboundPayload.total || outboundItems.length || 0))
+      setRules(ruleItems)
+      setDeleteRules(deleteRuleItems)
       setAutoStatus(autoPayload)
       setSelectedAccountId((current) => {
         if (current) return current
@@ -313,10 +607,14 @@ export default function CommentRepliesPage() {
         apiFetch<{ items: OutboundCommentItem[]; total?: number }>("/api/douyin-outbound-comments/comments?limit=500"),
         apiFetch<AutoReplyStatus>("/api/comment-replies/auto/status"),
       ])
-      setComments(commentsPayload.items || [])
-      setOutboundComments(outboundPayload.items || [])
-      setCommentsTotal(Number(commentsPayload.total || commentsPayload.items?.length || 0))
-      setOutboundTotal(Number(outboundPayload.total || outboundPayload.items?.length || 0))
+      const commentItems = Array.isArray(commentsPayload?.items)
+        ? commentsPayload.items.map(normalizeCommentItem).filter((item): item is CommentItem => item !== null)
+        : []
+      const outboundItems = Array.isArray(outboundPayload?.items) ? outboundPayload.items : []
+      setComments(commentItems)
+      setOutboundComments(outboundItems)
+      setCommentsTotal(Number(commentsPayload.total || commentItems.length || 0))
+      setOutboundTotal(Number(outboundPayload.total || outboundItems.length || 0))
       setAutoStatus(autoPayload)
     } catch {
       // Keep background refresh quiet; manual refresh still reports errors to the user.
@@ -357,12 +655,13 @@ export default function CommentRepliesPage() {
           video_id: videoId.trim() || null,
           limit,
           auto_reply: autoReplyOnSync,
+          ai_reply: aiReplyOnSync,
         }),
       },
       )
       toast({
         title: "同步完成",
-        description: `一级 ${result.level1_count || 0} 条，回复 ${result.level2_count || 0} 条，自动回复 ${result.auto_reply_count || 0} 条，自动删除 ${result.auto_delete_count || 0} 条`,
+        description: `一级 ${result.level1_count || 0} 条，回复 ${result.level2_count || 0} 条，规则自动回复 ${result.auto_reply_count || 0} 条，自动删除 ${result.auto_delete_count || 0} 条`,
       })
       await loadData()
     } catch (error) {
@@ -485,7 +784,7 @@ export default function CommentRepliesPage() {
   }
 
   const replyComment = async (comment: CommentItem, send: boolean) => {
-    const text = (replyDrafts[comment.id] || comment.suggested_reply || comment.reply_text || "").trim()
+    const text = (replyDrafts[comment.id] || comment.ai_reply || comment.suggested_reply || comment.reply_text || "").trim()
     if (!text) {
       toast({ title: "请输入回复内容", variant: "destructive" })
       return
@@ -558,10 +857,14 @@ export default function CommentRepliesPage() {
           video_id: videoId.trim() || null,
           limit,
           interval_seconds: 300,
+          ai_reply: aiReplyOnSync,
         }),
       })
       setAutoStatus(result)
-      toast({ title: "自动回复已启动", description: "系统会每 5 分钟同步并回复命中规则的新评论" })
+      toast({
+        title: "自动回复已启动",
+        description: aiReplyOnSync ? "系统会每 5 分钟分析一级评论，并只发送低风险结果" : "系统会每 5 分钟同步并回复命中规则的新评论",
+      })
     } catch (error) {
       toast({
         title: "启动失败",
@@ -614,7 +917,7 @@ export default function CommentRepliesPage() {
       } else {
         groups.set(key, {
           key,
-          accountId: comment.account_id,
+          accountId: currentAccountIdForComment(comment, douyinAccounts),
           accountName: comment.account_name || comment.account_id,
           videoId: comment.video_id,
           title: comment.video_title || `作品 ${comment.video_id}`,
@@ -654,6 +957,223 @@ export default function CommentRepliesPage() {
   const deletedComments = rootComments.filter((comment) => comment.status === "deleted")
   const level1Count = selectedVideoComments.filter((comment) => (comment.comment_level || 1) <= 1).length
   const level2Count = selectedVideoComments.filter((comment) => (comment.comment_level || 1) > 1).length
+  const selectedProfileAccountId = selectedVideoGroup?.accountId || ""
+  const selectedProfileVideoId = selectedVideoGroup?.videoId || ""
+
+  const applyAIProfile = (profile: AIProfile | null) => {
+    const normalizedProfile = normalizeAIProfile(profile)
+    setAIProfile(normalizedProfile)
+    setAIProfileSummary(normalizedProfile?.summary || "")
+    setAIProfileFacts(profileListToText(normalizedProfile?.facts))
+  }
+
+  useEffect(() => {
+    let disposed = false
+    if (!selectedProfileAccountId || !selectedProfileVideoId) {
+      applyAIProfile(null)
+      return () => {
+        disposed = true
+      }
+    }
+    void apiFetch<{ profile: AIProfile | null }>(
+      `/api/comment-replies/ai/profiles/${encodeURIComponent(selectedProfileAccountId)}/${encodeURIComponent(selectedProfileVideoId)}`,
+    )
+      .then((result) => {
+        if (!disposed) applyAIProfile(result.profile || null)
+      })
+      .catch(() => {
+        if (!disposed) applyAIProfile(null)
+      })
+    return () => {
+      disposed = true
+    }
+  }, [selectedProfileAccountId, selectedProfileVideoId])
+
+  const generateAIProfile = async () => {
+    if (!selectedProfileAccountId || !selectedProfileVideoId) return
+    setAIProfileBusy(true)
+    try {
+      const result = await apiFetch<{ profile: AIProfile }>(
+        `/api/comment-replies/ai/profiles/${encodeURIComponent(selectedProfileAccountId)}/${encodeURIComponent(selectedProfileVideoId)}/analyze`,
+        { method: "POST" },
+      )
+      applyAIProfile(result.profile)
+      toast({ title: "作品商品画像已生成", description: "请核实商品事实后确认，确认前不会自动发送。" })
+    } catch (error) {
+      toast({
+        title: "生成失败",
+        description: error instanceof Error ? error.message : String(error),
+        variant: "destructive",
+      })
+    } finally {
+      setAIProfileBusy(false)
+    }
+  }
+
+  const saveAIProfile = async (approvalStatus: "draft" | "ready") => {
+    if (!selectedProfileAccountId || !selectedProfileVideoId) return
+    setAIProfileBusy(true)
+    try {
+      const facts = aiProfileFacts
+        .split(/\n/)
+        .map((item) => item.trim())
+        .filter(Boolean)
+      const result = await apiFetch<{ profile: AIProfile }>(
+        `/api/comment-replies/ai/profiles/${encodeURIComponent(selectedProfileAccountId)}/${encodeURIComponent(selectedProfileVideoId)}`,
+        {
+          method: "PUT",
+          body: JSON.stringify({
+            summary: aiProfileSummary.trim(),
+            facts,
+            faq: aiProfile?.faq || [],
+            forbidden_claims: aiProfile?.forbidden_claims || [],
+            missing_facts: aiProfile?.missing_facts || [],
+            confidence: Number(aiProfile?.confidence || 0),
+            approval_status: approvalStatus,
+            source_text: aiProfile?.source_text || "",
+          }),
+        },
+      )
+      let persistedProfile = result.profile
+      if (approvalStatus === "ready") {
+        const persisted = await apiFetch<{ profile: AIProfile | null }>(
+          `/api/comment-replies/ai/profiles/${encodeURIComponent(selectedProfileAccountId)}/${encodeURIComponent(selectedProfileVideoId)}`,
+        )
+        if (persisted.profile?.approval_status !== "ready") {
+          throw new Error("画像确认未成功持久化，请重试")
+        }
+        persistedProfile = persisted.profile
+      }
+      applyAIProfile(persistedProfile)
+      if (approvalStatus === "ready") {
+        await loadData()
+      }
+      toast({ title: approvalStatus === "ready" ? "商品画像已确认，可用于自动回复" : "商品画像已保存" })
+    } catch (error) {
+      toast({
+        title: "保存失败",
+        description: error instanceof Error ? error.message : String(error),
+        variant: "destructive",
+      })
+    } finally {
+      setAIProfileBusy(false)
+    }
+  }
+
+  const analyzeCommentWithAI = async (comment: CommentItem) => {
+    setAICommentBusyId(comment.id)
+    try {
+      const result = await apiFetch<{ comment: CommentItem }>(`/api/comment-replies/comments/${comment.id}/ai/analyze`, {
+        method: "POST",
+        body: JSON.stringify({ queue_for_send: false, force: true }),
+      })
+      setComments((current) => current.map((item) => (
+        item.id === comment.id ? mergeCommentUpdate(item, result.comment) : item
+      )))
+      if (result.comment.ai_reply) {
+        setReplyDrafts((current) => ({ ...current, [comment.id]: result.comment.ai_reply || "" }))
+      }
+      toast({ title: "AI 分析完成" })
+    } catch (error) {
+      toast({
+        title: "AI 分析失败",
+        description: error instanceof Error ? error.message : String(error),
+        variant: "destructive",
+      })
+    } finally {
+      setAICommentBusyId(null)
+    }
+  }
+
+  const loadAIAudit = async (comment: CommentItem) => {
+    setAIAuditBusyId(comment.id)
+    try {
+      const result = await apiFetch<{ items: unknown[] }>(
+        `/api/comment-replies/ai/audit?comment_db_id=${encodeURIComponent(comment.id)}&limit=100`,
+      )
+      const items = Array.isArray(result?.items)
+        ? result.items.map(normalizeAIAuditItem).filter((item): item is AIAuditItem => item !== null)
+        : []
+      setAIAuditLogs((current) => ({ ...current, [comment.id]: items }))
+      setExpandedAIAuditIds((current) => {
+        const next = new Set(current)
+        next.add(comment.id)
+        return next
+      })
+    } catch (error) {
+      toast({
+        title: "加载 AI 记录失败",
+        description: error instanceof Error ? error.message : String(error),
+        variant: "destructive",
+      })
+    } finally {
+      setAIAuditBusyId(null)
+    }
+  }
+
+  const toggleAIAudit = (comment: CommentItem) => {
+    if (expandedAIAuditIds.has(comment.id)) {
+      setExpandedAIAuditIds((current) => {
+        const next = new Set(current)
+        next.delete(comment.id)
+        return next
+      })
+      return
+    }
+    if (aiAuditLogs[comment.id]) {
+      setExpandedAIAuditIds((current) => {
+        const next = new Set(current)
+        next.add(comment.id)
+        return next
+      })
+      return
+    }
+    void loadAIAudit(comment)
+  }
+
+  const approveAIReply = async (comment: CommentItem) => {
+    setAICommentBusyId(comment.id)
+    try {
+      const result = await apiFetch<{
+        comment: CommentItem
+        execution?: { processed?: number; sent?: number; failed?: number; retry_scheduled?: number }
+      }>(`/api/comment-replies/comments/${comment.id}/ai/approve`, {
+        method: "POST",
+        body: JSON.stringify({
+          reply_text: (replyDrafts[comment.id] || comment.ai_reply || "").trim() || null,
+          send_now: true,
+        }),
+      })
+      setComments((current) => current.map((item) => (
+        item.id === comment.id ? mergeCommentUpdate(item, result.comment) : item
+      )))
+      if (result.comment.status === "replied" || result.execution?.sent) {
+        toast({ title: "AI 回复已发送" })
+      } else if (result.execution?.retry_scheduled) {
+        toast({
+          title: "AI 回复已安排重试",
+          description: result.comment.ai_error || "网络暂时不可用，系统会稍后重试",
+        })
+      } else if (result.execution?.failed) {
+        toast({
+          title: "AI 回复发送失败",
+          description: result.comment.ai_error || result.comment.reply_error || "请查看 AI 操作记录",
+          variant: "destructive",
+        })
+      } else {
+        toast({ title: "AI 回复已进入发送队列" })
+      }
+      await loadData()
+    } catch (error) {
+      toast({
+        title: "发送失败",
+        description: error instanceof Error ? error.message : String(error),
+        variant: "destructive",
+      })
+    } finally {
+      setAICommentBusyId(null)
+    }
+  }
 
   const toggleReplyThread = (commentId: string) => {
     setExpandedReplyThreads((current) => {
@@ -667,6 +1187,8 @@ export default function CommentRepliesPage() {
   const renderCommentCard = (comment: CommentItem, depth = 0) => {
     const childReplies = repliesByParent.get(comment.comment_id) || []
     const repliesExpanded = expandedReplyThreads.has(comment.comment_id)
+    const isFirstLevel = (comment.comment_level || 1) <= 1
+    const canApproveAI = isFirstLevel && ["manual_review", "approved"].includes(String(comment.ai_status || "")) && !!comment.ai_reply
     return (
       <div
         key={comment.id}
@@ -680,9 +1202,12 @@ export default function CommentRepliesPage() {
         <div className="min-w-0 space-y-1">
           <div className="flex flex-wrap items-center gap-2">
             <span className="font-medium text-white">{comment.commenter_name || "未知用户"}</span>
-            {comment.comment_level && comment.comment_level > 1 && <Badge variant="secondary">回复</Badge>}
-            {comment.is_author_comment && <Badge variant="outline">作者</Badge>}
-            <Badge variant="outline">{statusText[comment.status] || comment.status}</Badge>
+             {!isFirstLevel && <Badge variant="secondary">回复</Badge>}
+             {comment.is_author_comment && <Badge variant="outline">作者</Badge>}
+             <Badge variant="outline">{statusText[comment.status] || comment.status}</Badge>
+             {isFirstLevel && comment.ai_status && comment.ai_status !== "not_analyzed" && (
+               <Badge variant="outline">AI：{aiStatusText[comment.ai_status] || comment.ai_status}</Badge>
+             )}
           </div>
           <p className="break-words text-sm text-white/80">{comment.comment_text}</p>
           <p className="truncate text-xs text-white/45">
@@ -695,32 +1220,109 @@ export default function CommentRepliesPage() {
           {comment.reply_error}
         </div>
       )}
+      {isFirstLevel && comment.ai_error && (
+        <div className="mt-3 rounded-md border border-amber-400/30 bg-amber-400/10 px-3 py-2 text-xs text-amber-100">
+          AI 处理提示：{comment.ai_error}
+        </div>
+      )}
       {comment.delete_error && (
         <div className="mt-3 rounded-md border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-200">
           {comment.delete_error}
         </div>
       )}
-      <div className="mt-4 grid gap-3 md:grid-cols-[1fr_auto_auto_auto]">
+      {isFirstLevel && comment.ai_reason && (
+        <div className="mt-3 rounded-md border border-cyan-400/20 bg-cyan-400/5 px-3 py-2 text-xs text-cyan-50/80">
+          <div>{comment.ai_reason}</div>
+          {comment.ai_risk_flags && comment.ai_risk_flags.length > 0 && <div className="mt-1">风险：{comment.ai_risk_flags.join("、")}</div>}
+        </div>
+      )}
+      {isFirstLevel && (
+        <div className="mt-3 border-t border-white/10 pt-3">
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={() => toggleAIAudit(comment)}
+            disabled={aiAuditBusyId === comment.id}
+            title="查看 AI 分析和发送记录"
+            className="px-0 text-white/60 hover:bg-transparent hover:text-white"
+          >
+            <History className={cn("h-4 w-4", aiAuditBusyId === comment.id && "animate-pulse")} />
+            {aiAuditBusyId === comment.id ? "加载记录" : expandedAIAuditIds.has(comment.id) ? "收起 AI 记录" : "查看 AI 记录"}
+          </Button>
+          {expandedAIAuditIds.has(comment.id) && (
+            <div className="mt-2 space-y-2 text-xs text-white/65">
+              {(aiAuditLogs[comment.id] || []).length === 0 ? (
+                <div className="text-white/40">暂无 AI 操作记录</div>
+              ) : (
+                (aiAuditLogs[comment.id] || []).map((audit) => (
+                  <div key={audit.id} className="border-l border-white/15 pl-3">
+                    <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                      <span className="text-white/85">{aiAuditEventText[audit.event_type] || audit.event_type}</span>
+                      {audit.send_status && <Badge variant="outline">{audit.send_status}</Badge>}
+                      <span className="text-white/40">{audit.created_at}</span>
+                    </div>
+                    {audit.reply_text && <div className="mt-1 break-words">回复：{audit.reply_text}</div>}
+                    {audit.risk_flags && audit.risk_flags.length > 0 && (
+                      <div className="mt-1 break-words text-amber-200/80">风险：{audit.risk_flags.join("、")}</div>
+                    )}
+                    {audit.error_reason && <div className="mt-1 break-words text-red-200/85">原因：{audit.error_reason}</div>}
+                    {audit.metadata?.attempt !== undefined && <div className="mt-1 text-white/40">尝试次数：{String(audit.metadata.attempt)}</div>}
+                  </div>
+                ))
+              )}
+            </div>
+          )}
+        </div>
+      )}
+      <div className="mt-4 grid gap-3 md:grid-cols-[minmax(0,1fr)_auto_auto_auto_auto_auto]">
         <Textarea
-          value={replyDrafts[comment.id] ?? comment.suggested_reply ?? comment.reply_text ?? ""}
+          value={replyDrafts[comment.id] ?? comment.ai_reply ?? comment.suggested_reply ?? comment.reply_text ?? ""}
           onChange={(event) =>
             setReplyDrafts((drafts) => ({ ...drafts, [comment.id]: event.target.value }))
           }
           placeholder="回复内容"
           className="min-h-11"
-          disabled={comment.status === "deleted" || comment.is_author_comment}
+          disabled={comment.status === "deleted" || comment.is_author_comment || !isFirstLevel}
         />
+        {isFirstLevel && (
+          <Button
+            variant="outline"
+            onClick={() => analyzeCommentWithAI(comment)}
+            disabled={
+              comment.status === "deleted" ||
+              comment.status === "replied" ||
+              comment.is_author_comment ||
+              ["queued", "sent"].includes(String(comment.ai_status || "")) ||
+              aiCommentBusyId === comment.id
+            }
+            title="AI 分析一级评论"
+          >
+            <Bot className="h-4 w-4" />
+            {comment.ai_status === "failed" ? "重新分析" : "分析"}
+          </Button>
+        )}
+        {canApproveAI && (
+          <Button
+            variant="outline"
+            onClick={() => approveAIReply(comment)}
+            disabled={comment.status === "deleted" || aiCommentBusyId === comment.id}
+            title="确认 AI 回复并发送"
+          >
+            <Check className="h-4 w-4" />
+            确认发送
+          </Button>
+        )}
         <Button
           variant="outline"
           onClick={() => replyComment(comment, false)}
-          disabled={comment.status === "deleted" || comment.is_author_comment}
+          disabled={comment.status === "deleted" || comment.is_author_comment || !isFirstLevel}
         >
           <Save className="h-4 w-4" />
           保存
         </Button>
         <Button
           onClick={() => replyComment(comment, true)}
-          disabled={comment.status === "deleted" || comment.is_author_comment}
+          disabled={comment.status === "deleted" || comment.is_author_comment || !isFirstLevel}
         >
           <Send className="h-4 w-4" />
           发送
@@ -865,18 +1467,115 @@ export default function CommentRepliesPage() {
             <input
               type="checkbox"
               checked={autoReplyOnSync}
-              onChange={(event) => setAutoReplyOnSync(event.target.checked)}
+              onChange={(event) => {
+                setAutoReplyOnSync(event.target.checked)
+                if (event.target.checked) setAIReplyOnSync(false)
+              }}
             />
             同步后立即按规则自动回复选中范围
+          </label>
+          <label className="flex items-center gap-2">
+            <input
+              type="checkbox"
+              checked={aiReplyOnSync}
+              onChange={(event) => {
+                setAIReplyOnSync(event.target.checked)
+                if (event.target.checked) setAutoReplyOnSync(false)
+              }}
+            />
+            同步后使用 AI 分析一级评论并自动发送低风险回复
           </label>
           <span>
             后台自动：{autoStatus?.running ? "运行中" : "已停止"}
             {autoStatus?.last_result
               ? `，上次同步 一级 ${autoStatus.last_result.level1_count || 0} 条、回复 ${autoStatus.last_result.level2_count || 0} 条，自动回复 ${autoStatus.last_result.auto_reply_count || 0} 条，删除 ${autoStatus.last_result.auto_delete_count || 0} 条${autoStatus.last_result.last_sync_at ? `，时间 ${autoStatus.last_result.last_sync_at}` : ""}`
               : ""}
+            {autoStatus?.last_result?.ai_job_result
+              ? `，AI处理 ${autoStatus.last_result.ai_job_result.processed || 0} 条，发送 ${autoStatus.last_result.ai_job_result.sent || 0} 条，失败 ${autoStatus.last_result.ai_job_result.failed || 0} 条，重试 ${autoStatus.last_result.ai_job_result.retry_scheduled || 0} 条`
+              : ""}
+            {autoStatus?.ai_job_stats
+              ? `；队列待发送 ${autoStatus.ai_job_stats.pending_count || 0}，重试等待 ${autoStatus.ai_job_stats.retry_waiting_count || 0}，发送中 ${autoStatus.ai_job_stats.sending_count || 0}，失败 ${autoStatus.ai_job_stats.failed_count || 0}，待人工审核 ${autoStatus.ai_job_stats.manual_review_count || 0}，待确认画像 ${autoStatus.ai_job_stats.profile_required_count || 0}`
+              : ""}
           </span>
           {autoStatus?.last_error && <span className="text-red-300">错误：{autoStatus.last_error}</span>}
         </div>
+      </PageSection>
+
+      <PageSection
+        title="作品 AI 内容画像"
+        description={selectedVideoGroup ? `${selectedVideoGroup.title} · 先生成并确认画像，AI 才允许自动发送` : "先在下方选择一个作品"}
+        contentClassName="space-y-4"
+      >
+        {!selectedVideoGroup ? (
+          <div className="flex h-20 items-center justify-center rounded-md border border-dashed border-white/10 text-sm text-white/50">
+            暂无选中的作品
+          </div>
+        ) : (
+          <>
+            <div className="flex flex-wrap items-center gap-3 text-sm text-white/65">
+              <Badge variant="outline">状态：{aiProfile?.approval_status === "ready" ? "已确认" : aiProfile ? "待确认" : "未生成"}</Badge>
+              {aiProfile?.analysis_scope === "full_video" && <Badge variant="outline">已解析完整视频</Badge>}
+              {aiProfile?.model_name && <span>模型：{aiProfile.model_name}</span>}
+              {aiProfile?.analyzed_at && <span>分析时间：{aiProfile.analyzed_at}</span>}
+              {aiProfile?.confidence !== undefined && <span>置信度：{Math.round(Number(aiProfile.confidence || 0) * 100)}%</span>}
+              {aiProfile?.frame_count ? <span>关键帧：{aiProfile.frame_count} 张</span> : null}
+              {aiProfile?.video_duration ? <span>时长：{Number(aiProfile.video_duration).toFixed(1)} 秒</span> : null}
+              {aiProfile?.transcript_status === "completed" && <span>音频：已转写</span>}
+              {aiProfile?.transcript_status === "no_audio" && <span>音频：无音轨</span>}
+              {aiProfile?.transcript_status === "failed" && <span className="text-amber-200">音频：转写失败</span>}
+            </div>
+            <div className="grid gap-4 lg:grid-cols-2">
+              <div className="space-y-2">
+                <Label>内容摘要</Label>
+                <Textarea
+                  value={aiProfileSummary}
+                  onChange={(event) => setAIProfileSummary(event.target.value)}
+                  placeholder="模型生成后请核对，不确定的内容不要保留为事实"
+                  className="min-h-28"
+                />
+              </div>
+              <div className="space-y-2">
+                <Label>可引用事实（一行一条）</Label>
+                <Textarea
+                  value={aiProfileFacts}
+                  onChange={(event) => setAIProfileFacts(event.target.value)}
+                  placeholder="只填写作品或商品资料中明确出现的事实"
+                  className="min-h-28"
+                />
+              </div>
+            </div>
+            {aiProfile?.transcript ? (
+              <div className="space-y-2">
+                <Label>整段视频音频转写</Label>
+                <Textarea value={aiProfile.transcript} readOnly className="min-h-24" />
+              </div>
+            ) : null}
+            {(aiProfile?.forbidden_claims?.length || aiProfile?.missing_facts?.length) ? (
+              <div className="grid gap-3 text-xs text-white/65 md:grid-cols-2">
+                <div className="rounded-md border border-amber-400/20 bg-amber-400/5 px-3 py-2">
+                  禁止承诺：{profileListToText(aiProfile?.forbidden_claims) || "未识别"}
+                </div>
+                <div className="rounded-md border border-amber-400/20 bg-amber-400/5 px-3 py-2">
+                  缺少信息：{profileListToText(aiProfile?.missing_facts) || "无"}
+                </div>
+              </div>
+            ) : null}
+            <div className="flex flex-wrap gap-2">
+              <Button variant="outline" onClick={generateAIProfile} disabled={aiProfileBusy}>
+                <Bot className="h-4 w-4" />
+                {aiProfileBusy ? "处理中" : "生成画像"}
+              </Button>
+              <Button variant="outline" onClick={() => saveAIProfile("draft")} disabled={aiProfileBusy || !aiProfileSummary.trim()}>
+                <Save className="h-4 w-4" />
+                保存修改
+              </Button>
+              <Button onClick={() => saveAIProfile("ready")} disabled={aiProfileBusy || !aiProfileSummary.trim()}>
+                <Check className="h-4 w-4" />
+                确认画像
+              </Button>
+            </div>
+          </>
+        )}
       </PageSection>
 
       <Tabs value={activeTab} onValueChange={setActiveTab} className="space-y-4">

@@ -419,6 +419,64 @@ class CommentReplyHardeningTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(resolved["account_id"], "account-new")
         by_user_id.assert_called_once_with("yzr01", platform="douyin")
 
+    def test_platform_identity_wins_when_historical_account_id_still_exists(self):
+        historical_account = {
+            "account_id": "account-old",
+            "platform": "douyin",
+            "user_id": "old-user",
+        }
+        current_account = {
+            "account_id": "account-new",
+            "platform": "douyin",
+            "user_id": "yzr01",
+        }
+        with (
+            patch(
+                "fastapi_app.services.comment_reply_service.cookie_manager.get_account_by_user_id",
+                return_value=current_account,
+            ) as by_user_id,
+            patch(
+                "fastapi_app.services.comment_reply_service.cookie_manager.get_account_by_id",
+                return_value=historical_account,
+            ) as by_id,
+        ):
+            resolved = self.service._find_account_for_comment(self._comment(), "douyin")
+
+        self.assertEqual(resolved["account_id"], "account-new")
+        by_user_id.assert_called_once_with("yzr01", platform="douyin")
+        by_id.assert_not_called()
+
+    async def test_ai_profile_uses_current_account_after_rebind(self):
+        self.service._upsert_comment(self._comment())
+        current_account = {
+            "account_id": "account-new",
+            "platform": "douyin",
+            "user_id": "yzr01",
+            "name": "Loch",
+        }
+        with (
+            patch(
+                "fastapi_app.services.comment_reply_service.cookie_manager.get_account_by_id",
+                return_value=None,
+            ),
+            patch(
+                "fastapi_app.services.comment_reply_service.cookie_manager.get_account_by_user_id",
+                return_value=current_account,
+            ),
+            patch.object(
+                self.service._comment_ai_service,
+                "analyze_product_profile",
+                new=AsyncMock(return_value={"summary": "已生成"}),
+            ) as analyze,
+        ):
+            result = await self.service.analyze_ai_profile(
+                account_id="account-old",
+                video_id="7674583351902301641",
+            )
+
+        self.assertEqual(result["summary"], "已生成")
+        self.assertEqual(analyze.await_args.args[0]["account_id"], "account-new")
+
     async def test_concurrent_reply_requests_send_only_once(self):
         stored = self.service._upsert_comment(self._comment())
         account = {
@@ -444,6 +502,404 @@ class CommentReplyHardeningTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(second["sent"])
         self.assertEqual(send.await_count, 1)
         self.assertTrue(second["platform_response"].get("already_replied"))
+
+    def test_ai_queue_requires_completed_analysis_and_confirmed_profile(self):
+        stored = self.service._upsert_comment(self._comment())
+
+        with self.assertRaisesRegex(ValueError, "AI 分析尚未完成"):
+            self.service.enqueue_ai_reply(stored["id"], "测试回复")
+
+        self.service._update_ai_result(
+            stored["id"],
+            ai_status="approved",
+            payload={
+                "decision": "auto_reply",
+                "intent": "praise",
+                "confidence": 0.9,
+                "reply": "测试回复",
+                "risk_flags": [],
+                "facts_used": [],
+                "reason": "测试",
+                "model_name": "test-model",
+            },
+        )
+        with self.assertRaisesRegex(ValueError, "画像尚未确认"):
+            self.service.enqueue_ai_reply(stored["id"], "测试回复")
+
+    async def test_ai_approval_requires_ai_analysis_state(self):
+        stored = self.service._upsert_comment(self._comment())
+        self.service._find_account = lambda account_id, platform: {
+            "account_id": account_id,
+            "platform": platform,
+            "user_id": "yzr01",
+        }
+
+        with self.assertRaisesRegex(ValueError, "AI 分析尚未完成"):
+            await self.service.approve_ai_reply(stored["id"], reply_text="测试回复", send_now=False)
+
+    async def test_transient_ai_send_failure_is_delayed_and_retried(self):
+        stored = self.service._upsert_comment(self._comment())
+        account = {"account_id": "account-old", "platform": "douyin", "user_id": "yzr01"}
+        self.service._find_account_for_comment = lambda comment, platform: account
+        self.service._comment_ai_service.save_profile(
+            platform="douyin",
+            account_id="account-old",
+            video_id=stored["video_id"],
+            profile={"summary": "商品", "facts": ["事实"], "approval_status": "ready"},
+        )
+        self.service._update_ai_result(
+            stored["id"],
+            ai_status="approved",
+            payload={
+                "decision": "auto_reply",
+                "intent": "usage_question",
+                "confidence": 0.9,
+                "reply": "测试回复",
+                "risk_flags": [],
+                "facts_used": ["事实"],
+                "reason": "测试",
+                "model_name": "test-model",
+            },
+        )
+        self.service.enqueue_ai_reply(stored["id"], "测试回复")
+        self.service._send_douyin_reply = AsyncMock(
+            side_effect=[
+                RuntimeError("network timeout"),
+                {"provider": "test", "http_status": 200, "status_code": 0},
+            ]
+        )
+
+        first = await self.service.process_ai_reply_jobs(limit=1)
+        self.assertEqual(first["retry_scheduled"], 1)
+        self.assertEqual(first["failed"], 0)
+        self.assertEqual((await self.service.process_ai_reply_jobs(limit=1))["processed"], 0)
+
+        with self.service._connect() as conn:
+            conn.execute(
+                "UPDATE comment_ai_reply_jobs SET next_attempt_at = ? WHERE comment_db_id = ?",
+                ("2000-01-01T00:00:00+08:00", stored["id"]),
+            )
+            conn.commit()
+
+        second = await self.service.process_ai_reply_jobs(limit=1)
+        self.assertEqual(second, {"processed": 1, "sent": 1, "failed": 0})
+        self.assertEqual(self.service._send_douyin_reply.await_count, 2)
+
+    async def test_stale_sending_job_is_not_resent_automatically(self):
+        stored = self.service._upsert_comment(self._comment())
+        account = {"account_id": "account-old", "platform": "douyin", "user_id": "yzr01"}
+        self.service._find_account_for_comment = lambda comment, platform: account
+        self.service._comment_ai_service.save_profile(
+            platform="douyin",
+            account_id="account-old",
+            video_id=stored["video_id"],
+            profile={"summary": "商品", "facts": ["事实"], "approval_status": "ready"},
+        )
+        self.service._update_ai_result(
+            stored["id"],
+            ai_status="approved",
+            payload={
+                "decision": "auto_reply",
+                "intent": "praise",
+                "confidence": 0.9,
+                "reply": "测试回复",
+                "risk_flags": [],
+                "facts_used": ["事实"],
+                "reason": "测试",
+                "model_name": "test-model",
+            },
+        )
+        self.service.enqueue_ai_reply(stored["id"], "测试回复")
+        with self.service._connect() as conn:
+            conn.execute(
+                """
+                UPDATE comment_ai_reply_jobs
+                SET status = 'sending', updated_at = ?
+                WHERE comment_db_id = ?
+                """,
+                ("2000-01-01T00:00:00+08:00", stored["id"]),
+            )
+            conn.commit()
+        self.service._send_douyin_reply = AsyncMock()
+
+        result = await self.service.process_ai_reply_jobs(limit=1)
+
+        self.assertEqual(result, {"processed": 0, "sent": 0, "failed": 0})
+        self.service._send_douyin_reply.assert_not_awaited()
+        with self.service._connect() as conn:
+            job = conn.execute(
+                "SELECT status, last_error FROM comment_ai_reply_jobs WHERE comment_db_id = ?",
+                (stored["id"],),
+            ).fetchone()
+        self.assertEqual(job["status"], "failed")
+        self.assertTrue(job["last_error"])
+        self.assertEqual(self.service.get_comment(stored["id"])["ai_status"], "manual_review")
+
+    async def test_auto_reply_config_is_restored_after_service_recreation(self):
+        config = {
+            "account_id": "account-a",
+            "account_ids": ["account-a"],
+            "all_accounts": False,
+            "video_id": "video-a",
+            "limit": 10,
+            "interval_seconds": 60,
+            "ai_reply": True,
+            "started_at": "2026-08-28T10:00:00+08:00",
+        }
+        self.service._persist_auto_config(config, enabled=True)
+
+        restored = CommentReplyService(self.service.db_path)
+
+        self.assertEqual(restored._auto_config["account_id"], "account-a")
+        self.assertTrue(restored._auto_config["enabled"])
+        restored._find_account = lambda account_id, platform: {
+            "account_id": account_id,
+            "platform": platform,
+        }
+        restored._auto_reply_loop = AsyncMock()
+        status = await restored.restore_persisted_auto_reply_worker()
+
+        self.assertTrue(status["running"])
+        self.assertIn("restored_at", restored._auto_config)
+        await restored.stop_auto_reply_worker()
+        with restored._connect() as conn:
+            row = conn.execute(
+                "SELECT enabled FROM comment_ai_auto_reply_config WHERE id = 1"
+            ).fetchone()
+        self.assertEqual(row["enabled"], 0)
+
+    async def test_ai_reply_job_stats_report_queue_and_review_states(self):
+        first = self.service._upsert_comment(self._comment(comment_id="stats-1"))
+        second = self.service._upsert_comment(self._comment(comment_id="stats-2"))
+        third = self.service._upsert_comment(self._comment(comment_id="stats-3"))
+        fourth = self.service._upsert_comment(self._comment(comment_id="stats-4"))
+        fifth = self.service._upsert_comment(self._comment(comment_id="stats-5"))
+
+        with self.service._connect() as conn:
+            now = "2026-08-28T10:00:00+08:00"
+            conn.execute(
+                "INSERT INTO comment_ai_reply_jobs (comment_db_id, reply_text, status, attempts, created_at, updated_at) VALUES (?, ?, 'pending', 0, ?, ?)",
+                (first["id"], "待发送", now, now),
+            )
+            conn.execute(
+                "INSERT INTO comment_ai_reply_jobs (comment_db_id, reply_text, status, attempts, next_attempt_at, created_at, updated_at) VALUES (?, ?, 'pending', 1, ?, ?, ?)",
+                (second["id"], "重试", "2999-01-01T00:00:00+08:00", now, now),
+            )
+            conn.execute(
+                "INSERT INTO comment_ai_reply_jobs (comment_db_id, reply_text, status, attempts, created_at, updated_at) VALUES (?, ?, 'sending', 1, ?, ?)",
+                (third["id"], "发送中", now, now),
+            )
+            conn.execute(
+                "INSERT INTO comment_ai_reply_jobs (comment_db_id, reply_text, status, attempts, created_at, updated_at) VALUES (?, ?, 'failed', 3, ?, ?)",
+                (fourth["id"], "失败", now, now),
+            )
+            conn.execute(
+                "INSERT INTO comment_ai_reply_jobs (comment_db_id, reply_text, status, attempts, created_at, updated_at) VALUES (?, ?, 'sent', 1, ?, ?)",
+                (fifth["id"], "已发送", now, now),
+            )
+            conn.execute("UPDATE comment_items SET ai_status = 'manual_review' WHERE id = ?", (fourth["id"],))
+            conn.execute("UPDATE comment_items SET ai_status = 'profile_required' WHERE id = ?", (third["id"],))
+            conn.commit()
+
+        stats = self.service.get_ai_reply_job_stats(account_id="account-old")
+
+        self.assertEqual(stats["pending_count"], 1)
+        self.assertEqual(stats["retry_waiting_count"], 1)
+        self.assertEqual(stats["sending_count"], 1)
+        self.assertEqual(stats["failed_count"], 1)
+        self.assertEqual(stats["sent_count"], 1)
+        self.assertEqual(stats["manual_review_count"], 1)
+        self.assertEqual(stats["profile_required_count"], 1)
+
+    async def test_ai_queue_deduplicates_sending_job_and_keeps_original_text(self):
+        stored = self.service._upsert_comment(self._comment(comment_id="dedupe-1"))
+        self.service._find_account_for_comment = lambda comment, platform: {
+            "account_id": "account-old",
+            "platform": platform,
+            "user_id": "yzr01",
+        }
+        self.service._comment_ai_service.save_profile(
+            platform="douyin",
+            account_id="account-old",
+            video_id=stored["video_id"],
+            profile={"summary": "商品", "approval_status": "ready"},
+        )
+        self.service._update_ai_result(
+            stored["id"],
+            ai_status="approved",
+            payload={
+                "decision": "auto_reply",
+                "intent": "praise",
+                "confidence": 0.9,
+                "reply": "第一版",
+                "risk_flags": [],
+                "facts_used": [],
+                "reason": "测试",
+                "model_name": "test-model",
+            },
+        )
+
+        first = self.service.enqueue_ai_reply(stored["id"], "第一版")
+        with self.service._connect() as conn:
+            conn.execute(
+                "UPDATE comment_ai_reply_jobs SET status = 'sending' WHERE comment_db_id = ?",
+                (stored["id"],),
+            )
+            conn.execute(
+                "UPDATE comment_items SET ai_status = 'approved' WHERE id = ?",
+                (stored["id"],),
+            )
+            conn.commit()
+
+        second = self.service.enqueue_ai_reply(stored["id"], "不应覆盖")
+
+        self.assertEqual(first["status"], "pending")
+        self.assertTrue(second["deduplicated"])
+        self.assertEqual(second["status"], "sending")
+        self.assertEqual(second["reply_text"], "第一版")
+        with self.service._connect() as conn:
+            rows = conn.execute(
+                "SELECT COUNT(*) AS count, reply_text FROM comment_ai_reply_jobs WHERE comment_db_id = ?",
+                (stored["id"],),
+            ).fetchone()
+        self.assertEqual(rows["count"], 1)
+        self.assertEqual(rows["reply_text"], "第一版")
+
+    async def test_ai_job_is_blocked_when_state_changes_before_platform_send(self):
+        stored = self.service._upsert_comment(self._comment(comment_id="gate-1"))
+        account = {"account_id": "account-old", "platform": "douyin", "user_id": "yzr01"}
+        self.service._find_account_for_comment = lambda comment, platform: account
+        self.service._comment_ai_service.save_profile(
+            platform="douyin",
+            account_id="account-old",
+            video_id=stored["video_id"],
+            profile={"summary": "商品", "approval_status": "ready"},
+        )
+        self.service._update_ai_result(
+            stored["id"],
+            ai_status="approved",
+            payload={
+                "decision": "auto_reply",
+                "intent": "praise",
+                "confidence": 0.9,
+                "reply": "测试回复",
+                "risk_flags": [],
+                "facts_used": [],
+                "reason": "测试",
+                "model_name": "test-model",
+            },
+        )
+        self.service.enqueue_ai_reply(stored["id"], "测试回复")
+        self.service._update_ai_result(
+            stored["id"],
+            ai_status="manual_review",
+            payload={
+                "decision": "manual_review",
+                "intent": "manual_review",
+                "confidence": 0.2,
+                "reply": "测试回复",
+                "risk_flags": ["状态已变化"],
+                "facts_used": [],
+                "reason": "需要人工复核",
+                "model_name": "test-model",
+            },
+        )
+        self.service._send_douyin_reply = AsyncMock()
+
+        result = await self.service.process_ai_reply_jobs(limit=1)
+
+        self.assertEqual(result, {"processed": 1, "sent": 0, "failed": 1})
+        self.service._send_douyin_reply.assert_not_awaited()
+        with self.service._connect() as conn:
+            job = conn.execute(
+                "SELECT status, last_error FROM comment_ai_reply_jobs WHERE comment_db_id = ?",
+                (stored["id"],),
+            ).fetchone()
+        self.assertEqual(job["status"], "failed")
+        self.assertIn("发送前校验未通过", job["last_error"])
+        self.assertEqual(self.service.get_comment(stored["id"])["ai_status"], "manual_review")
+        audit = self.service.list_ai_audit_logs(comment_db_id=stored["id"], event_type="reply_blocked_before_send")
+        self.assertEqual(audit["total"], 1)
+
+    async def test_ai_audit_captures_analysis_queue_and_send_lifecycle(self):
+        stored = self.service._upsert_comment(self._comment())
+        profile = self.service._comment_ai_service.save_profile(
+            platform="douyin",
+            account_id="account-old",
+            video_id=stored["video_id"],
+            profile={
+                "summary": "测试商品",
+                "facts": ["事实一"],
+                "approval_status": "ready",
+            },
+        )
+        self.service._comment_ai_service.analyze_comment = AsyncMock(
+            return_value={
+                "decision": "auto_reply",
+                "intent": "praise",
+                "confidence": 0.95,
+                "reply": "谢谢支持",
+                "risk_flags": [],
+                "facts_used": ["事实一"],
+                "reason": "基于商品事实回复",
+                "model_name": "test-model",
+            }
+        )
+
+        analyzed = await self.service.analyze_comment_with_ai(stored["id"], queue_for_send=True)
+        self.assertTrue(analyzed["queued"])
+
+        self.service._find_account_for_comment = lambda comment, platform: {
+            "account_id": "account-old",
+            "platform": platform,
+            "user_id": "yzr01",
+        }
+        self.service._send_douyin_reply = AsyncMock(
+            return_value={"provider": "test", "http_status": 200, "status_code": 0}
+        )
+        result = await self.service.process_ai_reply_jobs(limit=1)
+        self.assertEqual(result, {"processed": 1, "sent": 1, "failed": 0})
+
+        audit = self.service.list_ai_audit_logs(comment_db_id=stored["id"], limit=20)
+        event_types = [item["event_type"] for item in audit["items"]]
+        self.assertEqual(audit["total"], 3)
+        self.assertEqual(
+            set(event_types),
+            {"comment_analyzed", "reply_queued", "reply_sent"},
+        )
+        analyzed_event = next(item for item in audit["items"] if item["event_type"] == "comment_analyzed")
+        sent_event = next(item for item in audit["items"] if item["event_type"] == "reply_sent")
+        self.assertEqual(analyzed_event["ai_decision"], "auto_reply")
+        self.assertEqual(analyzed_event["risk_flags"], [])
+        self.assertEqual(analyzed_event["facts_used"], ["事实一"])
+        self.assertEqual(analyzed_event["profile_hash"], profile["source_hash"])
+        self.assertEqual(sent_event["send_status"], "sent")
+        self.assertEqual(sent_event["metadata"]["provider"], "test")
+        self.assertNotIn("cookie", sent_event["metadata"])
+
+    def test_ai_audit_query_can_filter_event_type_and_normalize_legacy_lists(self):
+        stored = self.service._upsert_comment(self._comment())
+        self.service._record_ai_audit(
+            event_type="comment_analyzed",
+            comment=stored,
+            payload={
+                "decision": "manual_review",
+                "risk_flags": "风险一\n风险二",
+                "facts_used": "事实一\n事实二",
+            },
+            metadata={"force": True},
+        )
+
+        result = self.service.list_ai_audit_logs(
+            comment_db_id=stored["id"],
+            event_type="comment_analyzed",
+            limit=1,
+        )
+
+        self.assertEqual(result["total"], 1)
+        self.assertEqual(result["items"][0]["risk_flags"], ["风险一\n风险二"])
+        self.assertEqual(result["items"][0]["facts_used"], ["事实一\n事实二"])
+        self.assertEqual(result["items"][0]["metadata"], {"force": True})
 
     def test_reply_response_must_have_explicit_success_code(self):
         self.assertFalse(

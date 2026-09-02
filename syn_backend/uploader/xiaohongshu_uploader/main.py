@@ -14,6 +14,7 @@ from myUtils.browser_context import build_context_options
 from myUtils.close_guide import try_close_guide
 from myUtils.cookie_persistence import save_storage_state_atomically
 from utils.log import xiaohongshu_logger
+from utils.runtime_paths import runtime_logs_dir
 
 XHS_TOUR_CONTAINERS = [
     ".semi-modal",
@@ -504,9 +505,8 @@ async def set_xhs_image_files(page, image_paths):
 
 async def dump_xhs_debug(page, prefix: str):
     """保存小红书发布页现场，方便定位平台页面变化。"""
-    os.makedirs("logs", exist_ok=True)
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    base = os.path.join("logs", f"{prefix}_{timestamp}")
+    base = str(runtime_logs_dir() / f"{prefix}_{timestamp}")
     try:
         await page.screenshot(path=f"{base}.png", full_page=True)
     except Exception as exc:

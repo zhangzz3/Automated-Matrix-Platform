@@ -8,8 +8,9 @@ from fastapi_app.models.campaign_new import Campaign, CreateCampaignRequest, Cam
 from fastapi_app.services.matrix_scheduler import get_matrix_scheduler
 from fastapi_app.api.v1.accounts.services import account_service
 from fastapi_app.core.logger import logger
+from fastapi_app.core.config import settings
 
-CAMPAIGNS_FILE = Path("data/campaigns.json")
+CAMPAIGNS_FILE = Path(settings.DATA_DIR) / "data" / "campaigns.json"
 
 class CampaignService:
     def __init__(self):

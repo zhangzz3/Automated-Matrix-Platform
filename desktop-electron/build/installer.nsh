@@ -21,10 +21,11 @@
 !macroend
 
 !macro customInstall
-  CreateShortCut "$DESKTOP\SynapseAutomation.lnk" "$INSTDIR\SynapseAutomation.exe"
+  CreateShortCut "$DESKTOP\数智自动化平台.lnk" "$INSTDIR\数智自动化平台.exe"
 !macroend
 
 !macro customUnInstall
+  Delete "$DESKTOP\数智自动化平台.lnk"
   Delete "$DESKTOP\SynapseAutomation.lnk"
   ${if} $deleteSynapseUserData == "1"
     RMDir /r "$APPDATA\数智自动化平台"

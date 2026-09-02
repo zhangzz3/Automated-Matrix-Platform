@@ -7,6 +7,7 @@ import json
 import os
 import sqlite3
 from pathlib import Path
+from utils.runtime_paths import runtime_database_path
 from typing import Any, Callable, Dict, List, Optional
 
 import httpx
@@ -319,8 +320,7 @@ async def get_function_calling_service() -> Optional[FunctionCallingService]:
 
                 db_path = settings.DATABASE_PATH
             except Exception:
-                base_dir = Path(__file__).resolve().parent.parent
-                db_path = str(base_dir / "db" / "database.db")
+                db_path = str(runtime_database_path())
 
         conn = sqlite3.connect(db_path)
         conn.row_factory = sqlite3.Row

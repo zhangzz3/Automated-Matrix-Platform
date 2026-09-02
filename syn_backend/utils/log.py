@@ -2,7 +2,7 @@ from pathlib import Path
 from sys import stdout
 from loguru import logger
 
-from config.conf import BASE_DIR
+from utils.runtime_paths import runtime_logs_dir
 
 
 def log_formatter(record: dict) -> str:
@@ -33,8 +33,8 @@ def create_logger(log_name: str, file_path: str):
     def filter_record(record):
         return record["extra"].get("business_name") == log_name
 
-    Path(BASE_DIR / file_path).parent.mkdir(exist_ok=True)
-    logger.add(Path(BASE_DIR / file_path), filter=filter_record, level="INFO", rotation="10 MB", retention="10 days", backtrace=True, diagnose=True)
+    log_path = runtime_logs_dir() / Path(file_path).name
+    logger.add(log_path, filter=filter_record, level="INFO", rotation="10 MB", retention="10 days", backtrace=True, diagnose=True)
     return logger.bind(business_name=log_name)
 
 

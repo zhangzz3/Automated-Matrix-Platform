@@ -117,15 +117,19 @@ const chunkArray = <T,>(items: T[], size: number) => {
 function AccountPageContent() {
   const searchParams = useSearchParams()
   const queryClient = useQueryClient()
-  const { data: accountResponse, isLoading, isFetching, refetch, error } = useQuery({
+  const { data: accountResponse, isLoading, isFetching, refetch, error, isError } = useQuery({
     queryKey: ["accounts"],
     queryFn: () => fetcher("/api/accounts?limit=1000", accountsResponseSchema),
     refetchInterval: 10000,
+    retry: 2,
+    retryDelay: (attemptIndex) => Math.min(1000 * 2 ** attemptIndex, 4000),
+    refetchOnWindowFocus: true,
+    throwOnError: false,
   })
 
   useEffect(() => {
     console.log("API Response:", accountResponse)
-    if (error) console.error("API Error:", error)
+    if (error) console.warn("Account list request failed:", error)
   }, [accountResponse, error])
 
   const [accounts, setAccounts] = useState<Account[]>([])
@@ -241,6 +245,7 @@ function AccountPageContent() {
     setFormState({ id: undefined, name: "", note: "", platform: "kuaishou" })
     setBindingStatus("idle")
     setQrImage(null)
+    setLoginMessage("")
   }
 
   const openEditDialog = (account: Account) => {
@@ -811,13 +816,13 @@ function AccountPageContent() {
               onOpenChange={(open) => {
                 setDialogOpen(open)
                 if (!open) {
-                  setBindingStatus("idle")
-                  setQrImage(null)
+                  stopPolling()
+                  resetDialogState()
                 }
               }}
             >
               <DialogTrigger asChild>
-                <Button className="rounded-2xl">
+                <Button className="rounded-2xl" onClick={resetDialogState}>
                   <Plus className="h-4 w-4" />
                   添加账号
                 </Button>
@@ -1082,6 +1087,48 @@ function AccountPageContent() {
         {isLoading && (
           <div className="rounded-2xl border border-white/10 bg-black p-6 text-sm text-white/60">
             正在加载账号列表...
+          </div>
+        )}
+        {isError && !accountResponse?.data?.length && (
+          <div
+            role="alert"
+            className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-red-500/30 bg-red-500/10 p-4 text-sm text-red-100"
+          >
+            <div>
+              <p className="font-medium">账号服务暂时不可用</p>
+              <p className="mt-1 text-red-100/70">
+                后端服务可能正在启动或暂时中断，请稍后重试。
+                {error instanceof Error && error.message ? `（${error.message}）` : ""}
+              </p>
+            </div>
+            <Button
+              size="sm"
+              variant="outline"
+              className="border-red-300/30 bg-transparent text-red-100 hover:bg-red-500/20"
+              onClick={() => void refetch()}
+              disabled={isFetching}
+            >
+              {isFetching ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCcw className="h-4 w-4" />}
+              {isFetching ? "重试中..." : "重新加载"}
+            </Button>
+          </div>
+        )}
+        {isError && Boolean(accountResponse?.data?.length) && (
+          <div
+            role="status"
+            className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-500/30 bg-amber-500/10 p-3 text-sm text-amber-100"
+          >
+            <span>账号列表刷新失败，当前显示上一次成功加载的数据。</span>
+            <Button
+              size="sm"
+              variant="ghost"
+              className="bg-white/10 text-amber-100 hover:bg-white/20"
+              onClick={() => void refetch()}
+              disabled={isFetching}
+            >
+              {isFetching ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCcw className="h-4 w-4" />}
+              重试
+            </Button>
           </div>
         )}
         <DataTable columns={columns} data={filteredAccounts} pageSize={8} />

@@ -475,6 +475,32 @@ export default function SettingsPage() {
   const renderModels = () => (
     <div className="space-y-6">
       <AIServiceProviderCard
+        serviceType="comment_reply_text"
+        title="评论回复 AI"
+        description="分析一级评论并生成基于已确认作品画像的回复建议。"
+        defaultOpen={false}
+        providerOptions={[
+          { value: "siliconflow", label: "SiliconFlow" },
+          { value: "volcengine", label: "Volcengine" },
+          { value: "openai_compatible", label: "OpenAI Compatible" },
+          { value: "openai", label: "OpenAI" },
+        ]}
+        note="这里写入 comment_reply_text 配置。未配置时系统才会回退使用现有聊天模型。"
+      />
+      <AIServiceProviderCard
+        serviceType="comment_reply_vision"
+        title="评论作品图片分析 AI"
+        description="生成作品画像时分析公开封面和已采集的作品内容字段。"
+        defaultOpen={false}
+        providerOptions={[
+          { value: "siliconflow", label: "SiliconFlow" },
+          { value: "volcengine", label: "Volcengine" },
+          { value: "openai_compatible", label: "OpenAI Compatible" },
+          { value: "openai", label: "OpenAI" },
+        ]}
+        note="这里写入 comment_reply_vision 配置。模型需要支持聊天接口中的图片输入；仅会发送公开封面 URL。"
+      />
+      <AIServiceProviderCard
         serviceType="cover_generation"
         title="图片生成"
         description="管理封面图、配图和图像生成模型提供商。"

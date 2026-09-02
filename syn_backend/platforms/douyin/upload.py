@@ -17,6 +17,7 @@ from myUtils.close_guide import try_close_guide
 from utils.video_probe import probe_video_metadata
 from ..base import BasePlatform
 from ..path_utils import resolve_cookie_file, resolve_video_file
+from utils.runtime_paths import runtime_logs_dir
 
 logger = logging.getLogger(__name__)
 
@@ -125,8 +126,7 @@ class DouyinUpload(BasePlatform):
             "html": None,
         }
         try:
-            log_dir = Path(__file__).resolve().parents[2] / "logs"
-            log_dir.mkdir(parents=True, exist_ok=True)
+            log_dir = runtime_logs_dir()
             ts = datetime.now().strftime("%Y%m%d_%H%M%S")
             png = log_dir / f"{prefix}_{ts}.png"
             html_path = log_dir / f"{prefix}_{ts}.html"

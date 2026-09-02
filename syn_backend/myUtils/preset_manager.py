@@ -8,10 +8,10 @@ from sqlalchemy import text
 
 from fastapi_app.db.runtime import mysql_enabled, sa_connection
 from fastapi_app.cache.redis_client import get_redis
+from fastapi_app.core.config import settings
 
 # 数据库路径配置
-BASE_DIR = Path(__file__).parent.parent
-DB_PATH = BASE_DIR / "db" / "database.db"
+DB_PATH = Path(settings.DATABASE_PATH)
 
 class PresetManager:
     def __init__(self, db_path=None):

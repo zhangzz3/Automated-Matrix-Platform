@@ -15,6 +15,7 @@ class DouyinCommentSyncRequest(BaseModel):
     video_id: Optional[str] = Field(None, description="Optional aweme_id; empty means recent local videos")
     limit: int = Field(20, ge=1, le=100, description="Max comments per video and max recent videos")
     auto_reply: bool = Field(False, description="Only send replies when matched rules also enable auto_reply")
+    ai_reply: bool = Field(False, description="Analyze first-level comments with AI and send only approved low-risk replies")
 
 
 class RuleCreateRequest(BaseModel):
@@ -73,6 +74,28 @@ class AutoReplyWorkerRequest(BaseModel):
     video_id: Optional[str] = None
     limit: int = Field(20, ge=1, le=100)
     interval_seconds: int = Field(300, ge=60, le=86400)
+    ai_reply: bool = Field(False, description="Use AI workflow for first-level comments instead of legacy keyword auto-send")
+
+
+class AIProfileSaveRequest(BaseModel):
+    summary: str = ""
+    facts: List[Any] = Field(default_factory=list)
+    faq: List[Any] = Field(default_factory=list)
+    forbidden_claims: List[Any] = Field(default_factory=list)
+    missing_facts: List[Any] = Field(default_factory=list)
+    confidence: float = Field(0, ge=0, le=1)
+    approval_status: str = Field("draft", description="draft/review/ready")
+    source_text: str = ""
+
+
+class AICommentAnalyzeRequest(BaseModel):
+    queue_for_send: bool = False
+    force: bool = False
+
+
+class AIReplyApproveRequest(BaseModel):
+    reply_text: Optional[str] = None
+    send_now: bool = False
 
 
 class DouyinOAuthAuthorizeRequest(BaseModel):
@@ -175,6 +198,7 @@ async def sync_douyin_comments(request: DouyinCommentSyncRequest):
             video_id=request.video_id,
             limit=request.limit,
             auto_reply=request.auto_reply,
+            ai_reply=request.ai_reply,
         )
         return Response(success=True, message="抖音评论同步完成", data=result)
     except ValueError as exc:
@@ -200,6 +224,89 @@ async def list_comments(
             limit=limit,
         )
         return Response(success=True, data=result)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.get("/ai/profiles/{account_id}/{video_id}", response_model=Response[Dict[str, Any]])
+async def get_ai_profile(account_id: str, video_id: str):
+    profile = comment_reply_service.get_ai_profile(account_id=account_id, video_id=video_id)
+    return Response(success=True, data={"profile": profile})
+
+
+@router.get("/ai/audit", response_model=Response[Dict[str, Any]])
+async def list_ai_audit_logs(
+    comment_db_id: Optional[int] = Query(None, ge=1),
+    account_id: Optional[str] = Query(None),
+    video_id: Optional[str] = Query(None),
+    event_type: Optional[str] = Query(None),
+    limit: int = Query(100, ge=1, le=500),
+):
+    result = comment_reply_service.list_ai_audit_logs(
+        comment_db_id=comment_db_id,
+        account_id=account_id,
+        video_id=video_id,
+        event_type=event_type,
+        limit=limit,
+    )
+    return Response(success=True, data=result)
+
+
+@router.post("/ai/profiles/{account_id}/{video_id}/analyze", response_model=Response[Dict[str, Any]])
+async def analyze_ai_profile(account_id: str, video_id: str):
+    try:
+        profile = await comment_reply_service.analyze_ai_profile(account_id=account_id, video_id=video_id)
+        return Response(success=True, message="作品商品画像已生成，确认后才能自动发送", data={"profile": profile})
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=502, detail=f"作品画像生成失败: {exc}")
+
+
+@router.put("/ai/profiles/{account_id}/{video_id}", response_model=Response[Dict[str, Any]])
+async def save_ai_profile(account_id: str, video_id: str, request: AIProfileSaveRequest):
+    try:
+        profile = comment_reply_service.save_ai_profile(
+            account_id=account_id,
+            video_id=video_id,
+            profile=request.model_dump(),
+        )
+        return Response(success=True, message="作品商品画像已保存", data={"profile": profile})
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.post("/comments/{comment_id}/ai/analyze", response_model=Response[Dict[str, Any]])
+async def analyze_comment_with_ai(comment_id: int, request: AICommentAnalyzeRequest):
+    try:
+        result = await comment_reply_service.analyze_comment_with_ai(
+            comment_id,
+            queue_for_send=request.queue_for_send,
+            force=request.force,
+        )
+        return Response(success=True, message="评论 AI 分析完成", data=result)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.post("/comments/{comment_id}/ai/approve", response_model=Response[Dict[str, Any]])
+async def approve_ai_reply(comment_id: int, request: AIReplyApproveRequest):
+    try:
+        result = await comment_reply_service.approve_ai_reply(
+            comment_id,
+            reply_text=request.reply_text,
+            send_now=request.send_now,
+        )
+        execution = result.get("execution") or {}
+        if execution.get("sent"):
+            message = "AI 回复已发送"
+        elif execution.get("failed"):
+            message = "AI 回复发送失败，请查看失败原因"
+        elif execution.get("retry_scheduled"):
+            message = "AI 回复发送失败，已安排重试"
+        else:
+            message = "AI 回复已进入发送队列"
+        return Response(success=True, message=message, data=result)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
@@ -313,6 +420,7 @@ async def start_auto_reply_worker(request: AutoReplyWorkerRequest):
             video_id=request.video_id,
             limit=request.limit,
             interval_seconds=request.interval_seconds,
+            ai_reply=request.ai_reply,
         )
         return Response(success=True, message="评论自动回复已启动", data=result)
     except ValueError as exc:

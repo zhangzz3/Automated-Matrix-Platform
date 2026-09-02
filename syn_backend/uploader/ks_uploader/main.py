@@ -12,6 +12,7 @@ from myUtils.browser_context import build_context_options
 from myUtils.close_guide import try_close_guide
 from utils.files_times import get_absolute_path
 from utils.log import kuaishou_logger
+from utils.runtime_paths import runtime_logs_dir
 
 TOUR_CONTAINER_SELECTORS = [
     "div[class*='_tooltip']",
@@ -269,8 +270,7 @@ async def _debug_dump(page, prefix: str) -> None:
         from datetime import datetime
         import os
 
-        log_dir = Path(__file__).resolve().parents[2] / "logs"
-        log_dir.mkdir(parents=True, exist_ok=True)
+        log_dir = runtime_logs_dir()
         ts = datetime.now().strftime("%Y%m%d_%H%M%S")
         png = log_dir / f"{prefix}_{ts}.png"
         html_path = log_dir / f"{prefix}_{ts}.html"
@@ -702,7 +702,7 @@ class KSVideo(object):
 
         if not upload_button:
             kuaishou_logger.error('未找到上传按钮，尝试截图')
-            await page.screenshot(path='logs/ks_upload_button_not_found.png', full_page=True)
+            await page.screenshot(path=str(runtime_logs_dir() / 'ks_upload_button_not_found.png'), full_page=True)
             raise Exception("未找到上传图片按钮" if is_image else "未找到上传视频按钮")
 
         async with page.expect_file_chooser() as fc_info:

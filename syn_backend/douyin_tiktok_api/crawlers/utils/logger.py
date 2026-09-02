@@ -37,6 +37,7 @@ import threading
 import time
 import logging
 import datetime
+import os
 
 from pathlib import Path
 from rich.logging import RichHandler
@@ -150,9 +151,9 @@ def log_setup(log_to_console=True):
         # logger已经被设置，不做任何操作
         return logger
 
-    # 创建临时的日志目录
-    temp_log_dir = Path("./logs")
-    temp_log_dir.mkdir(exist_ok=True)
+    data_dir = os.getenv("SYNAPSE_DATA_DIR")
+    temp_log_dir = Path(data_dir) / "logs" / "douyin_tiktok_api" if data_dir else Path("./logs")
+    temp_log_dir.mkdir(parents=True, exist_ok=True)
 
     # 初始化日志管理器
     log_manager = LogManager()

@@ -27,7 +27,7 @@ export function PlatformSelector({ selected, onSelect, available, contentType = 
     return (
         <div className={cn(
             "grid grid-cols-1 gap-3 sm:grid-cols-2",
-            visiblePlatforms.length > 3 ? "lg:grid-cols-6" : "lg:grid-cols-3"
+            visiblePlatforms.length > 3 ? "lg:grid-cols-3 2xl:grid-cols-6" : "lg:grid-cols-3"
         )}>
             {visiblePlatforms.map((platform) => {
                 const isSelected = selected.includes(platform.key)

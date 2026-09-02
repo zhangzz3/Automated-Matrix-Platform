@@ -36,6 +36,8 @@ from .integrations.router import router as integrations_router
 from .comment_replies.router import router as comment_replies_router
 from .account_warmup.router import router as account_warmup_router
 from .douyin_outbound_comments.router import router as douyin_outbound_comments_router
+from .douyin_traffic.router import router as douyin_traffic_router
+from .douyin_search_outreach.router import router as douyin_search_outreach_router
 
 # 导入平台路由
 from .platforms.douyin.router import router as douyin_router
@@ -81,6 +83,8 @@ api_router.include_router(integrations_router)  # router 已自带 /integrations
 api_router.include_router(comment_replies_router)  # router 已自带 /comment-replies 前缀
 api_router.include_router(account_warmup_router)  # router 已自带 /account-warmup 前缀
 api_router.include_router(douyin_outbound_comments_router)  # router 已自带 /douyin-outbound-comments 前缀
+api_router.include_router(douyin_traffic_router)  # router 已自带 /douyin-traffic 前缀
+api_router.include_router(douyin_search_outreach_router)  # router 已自带 /douyin-search-outreach 前缀
 
 # 注册平台路由
 api_router.include_router(douyin_router)  # router 已自带 /platforms/douyin 前缀
