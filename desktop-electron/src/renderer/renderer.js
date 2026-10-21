@@ -765,6 +765,7 @@ async function toggleSettingsPanel() {
         panel.classList.add('open');
         overlay.classList.add('open');
         updateSettingsUserInfo();
+        void refreshUpdaterStatusOnSettingsOpen();
     }
 }
 
@@ -986,6 +987,141 @@ function showToast(message, type = 'info') {
     document.body.appendChild(toast);
 
     setTimeout(() => toast.remove(), 3000);
+}
+
+let updaterStatus = null;
+let updaterStatusUnsubscribe = null;
+let updaterSetupRetryTimer = null;
+
+function formatUpdaterSize(bytes) {
+    const value = Number(bytes || 0);
+    return value > 0 ? `${(value / 1024 / 1024).toFixed(1)} MB` : '';
+}
+
+function renderUpdaterStatus(status = {}) {
+    updaterStatus = status;
+    const statusNode = document.getElementById('settings-updater-status');
+    const button = document.getElementById('settings-updater-btn');
+    const item = document.getElementById('settings-updater-item');
+    if (!statusNode || !button) return;
+
+    const info = status.updateInfo || {};
+    let text = '尚未检查更新';
+    let buttonText = '检查';
+    let disabled = false;
+    if (!status.supported) {
+        text = status.error || '开发模式或当前系统不支持自动更新';
+        disabled = true;
+    } else if (status.state === 'checking') {
+        text = '正在检查远程版本...';
+        buttonText = '检查中';
+        disabled = true;
+    } else if (status.state === 'available') {
+        const size = formatUpdaterSize(info.size);
+        text = `发现版本 ${info.version || '新版本'}${size ? `，${size}` : ''}`;
+        buttonText = '下载更新';
+    } else if (status.state === 'downloading') {
+        text = `正在下载更新包 ${Number(status.progress?.percent || 0).toFixed(0)}%`;
+        buttonText = '下载中';
+        disabled = true;
+    } else if (status.state === 'downloaded') {
+        text = `更新包已下载并校验完成${info.version ? `，版本 ${info.version}` : ''}`;
+        buttonText = '安装更新';
+    } else if (status.state === 'installing') {
+        text = '正在关闭服务并启动安装程序...';
+        buttonText = '安装中';
+        disabled = true;
+    } else if (status.state === 'up-to-date') {
+        text = `当前已是最新版本 ${status.currentVersion || ''}`;
+    } else if (status.state === 'unavailable') {
+        text = '暂无可用版本';
+    } else if (status.state === 'error') {
+        text = status.error || '检查更新失败';
+        buttonText = '重试';
+    }
+
+    statusNode.textContent = text;
+    button.textContent = buttonText;
+    button.disabled = disabled;
+    item?.classList.toggle('is-loading', disabled);
+}
+
+async function handleUpdaterAction() {
+    const updater = window.electronAPI?.updater;
+    if (!updater) {
+        showToast('当前版本不支持自动更新', 'error');
+        return;
+    }
+
+    try {
+        if (updaterStatus?.state === 'available') {
+            const result = await updater.download();
+            if (!result?.success) showToast(result?.error || '更新下载失败', 'error');
+            return;
+        }
+        if (updaterStatus?.state === 'downloaded') {
+            const confirmed = await confirmShellAction({
+                title: '确认安装更新',
+                description: '安装更新会关闭当前系统和本地服务，请确认没有正在运行的任务。',
+                confirmText: '立即安装'
+            });
+            if (!confirmed) return;
+            const result = await updater.install();
+            if (!result?.success) showToast(result?.error || '更新安装失败', 'error');
+            return;
+        }
+
+        const result = await updater.check();
+        if (!result?.success) {
+            showToast(result?.error || '检查更新失败', 'error');
+        } else if (result.available) {
+            showToast(`发现新版本 ${result.status?.updateInfo?.version || ''}`);
+        } else if (result.status?.state === 'unavailable') {
+            showToast('暂无可用版本');
+        } else {
+            showToast('当前已是最新版本');
+        }
+    } catch (error) {
+        showToast(`更新操作失败：${error.message || error}`, 'error');
+    }
+}
+
+function setupUpdaterUI() {
+    const updater = window.electronAPI?.updater;
+    const statusNode = document.getElementById('settings-updater-status');
+    const button = document.getElementById('settings-updater-btn');
+    if (!updater || !statusNode || !button) {
+        if (!updaterSetupRetryTimer) {
+            updaterSetupRetryTimer = setTimeout(() => {
+                updaterSetupRetryTimer = null;
+                setupUpdaterUI();
+            }, 250);
+        }
+        return;
+    }
+    if (!updaterStatusUnsubscribe) {
+        updaterStatusUnsubscribe = updater.onStatus(renderUpdaterStatus);
+        window.__updaterStatusUnsubscribe = updaterStatusUnsubscribe;
+    }
+    updater.getStatus().then(renderUpdaterStatus).catch((error) => {
+        renderUpdaterStatus({ state: 'error', supported: false, error: error.message || '更新状态读取失败' });
+    });
+}
+
+async function refreshUpdaterStatusOnSettingsOpen() {
+    setupUpdaterUI();
+    const updater = window.electronAPI?.updater;
+    if (!updater) return;
+    try {
+        const status = await updater.getStatus();
+        renderUpdaterStatus(status);
+        if (status?.state === 'idle' || status?.state === 'error') {
+            const result = await updater.check();
+            if (result?.status) renderUpdaterStatus(result.status);
+        }
+    } catch (error) {
+        renderUpdaterStatus({ state: 'error', supported: false, error: error.message || '更新状态读取失败' });
+    }
 }
 
 function normalizeShellSystemError(error, fallback = '操作失败') {
@@ -1258,6 +1394,7 @@ function bootstrapShell() {
         setupShellConfirmDialog();
     const manager = new TabManager();
     window.__tabManagerInstance = manager;
+    setupUpdaterUI();
     void syncShellThemeFromHome();
     return manager;
 }

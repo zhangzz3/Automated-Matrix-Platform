@@ -25,7 +25,7 @@ class TikTokCollectorProxyTests(unittest.IsolatedAsyncioTestCase):
         }
 
         with patch(
-            "fastapi_app.services.ip_pool_service.get_ip_pool_service",
+            "myUtils.account_network.get_ip_pool_service",
             return_value=service,
         ):
             network = self.collector._resolve_tiktok_collection_network("account-1")
@@ -34,13 +34,13 @@ class TikTokCollectorProxyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(network["ip_id"], "ip-1")
         self.assertEqual(network["proxy"]["server"], "socks5://127.0.0.1:27848")
 
-    def test_unbound_account_does_not_use_vpn_or_system_proxy(self):
+    def test_unbound_account_uses_explicit_local_direct_mode(self):
         service = MagicMock()
         service.get_ip_for_account.return_value = None
 
         with (
             patch(
-                "fastapi_app.services.ip_pool_service.get_ip_pool_service",
+                "myUtils.account_network.get_ip_pool_service",
                 return_value=service,
             ),
             patch.object(
@@ -49,10 +49,11 @@ class TikTokCollectorProxyTests(unittest.IsolatedAsyncioTestCase):
                 return_value={"server": "http://127.0.0.1:7890"},
             ) as detect_local_proxy,
         ):
-            with self.assertRaisesRegex(RuntimeError, "未绑定IP资源"):
-                self.collector._resolve_tiktok_collection_network("account-2")
+            network = self.collector._resolve_tiktok_collection_network("account-2")
 
         detect_local_proxy.assert_not_called()
+        self.assertEqual(network["mode"], "unbound_direct")
+        self.assertIsNone(network["proxy"])
 
     async def test_bound_proxy_outbound_ip_is_verified(self):
         response = SimpleNamespace(status=200)

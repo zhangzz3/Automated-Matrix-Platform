@@ -1,4 +1,4 @@
-"""Run isolated local SOCKS5 adapters for VMess IP-pool entries."""
+"""Run local browser-compatible adapters for VMess and authenticated SOCKS5."""
 from __future__ import annotations
 
 import atexit
@@ -150,6 +150,23 @@ class VMessAdapterService:
 
     @staticmethod
     def _build_xray_config(ip: ProxyIP, local_port: int) -> Dict:
+        protocol = str(getattr(ip.protocol, "value", ip.protocol)).lower()
+        if protocol == "socks5":
+            # Chromium cannot authenticate SOCKS5 directly. Only listen on
+            # loopback and let Xray authenticate to the original upstream;
+            # there is deliberately no direct/freedom outbound fallback.
+            server = {"address": ip.ip, "port": int(ip.port)}
+            if ip.username or ip.password:
+                server["users"] = [{"user": ip.username or "", "pass": ip.password or ""}]
+            return {
+                "log": {"loglevel": "warning"},
+                "inbounds": [{
+                    "listen": "127.0.0.1", "port": local_port, "protocol": "socks",
+                    "settings": {"auth": "noauth", "udp": False},
+                    "sniffing": {"enabled": False},
+                }],
+                "outbounds": [{"protocol": "socks", "settings": {"servers": [server]}}],
+            }
         uuid = str(ip.vmess_uuid or "").strip()
         if not uuid:
             raise VMessAdapterError("VMess节点缺少UUID")
@@ -209,8 +226,9 @@ class VMessAdapterService:
         }
 
     def ensure_running(self, ip: ProxyIP) -> Dict[str, str]:
-        if not self._is_vmess(ip):
-            raise VMessAdapterError("当前节点不是VMess协议")
+        protocol = str(getattr(ip.protocol, "value", ip.protocol)).lower()
+        if not self._is_vmess(ip) and protocol != "socks5":
+            raise VMessAdapterError("当前节点不支持本机代理适配")
         with self._lock:
             existing = self._adapters.get(ip.id)
             if existing and existing[0].poll() is None:
@@ -227,7 +245,7 @@ class VMessAdapterService:
             binary = self._find_xray_binary()
             if not binary:
                 raise VMessAdapterError(
-                    "未找到Xray运行时，请设置SYNAPSE_XRAY_PATH或运行scripts/setup/install-xray.ps1"
+                    "未找到Xray代理适配运行时，请设置SYNAPSE_XRAY_PATH或运行scripts/setup/install-xray.ps1"
                 )
             local_port = self._allocate_port(ip.id)
             config_path = self._state_dir / f"{ip.id}.json"
@@ -271,7 +289,7 @@ class VMessAdapterService:
             except Exception:
                 pass
             raise VMessAdapterError(
-                f"Xray VMess适配器启动失败，节点 {ip.ip}:{ip.port}，退出码 {exit_code}，详情见 {log_path}"
+                f"Xray代理适配器启动失败，退出码 {exit_code}，请检查本机适配日志"
             )
 
     def ensure_route(self, ip: ProxyIP, target_host: str, target_port: int = 443) -> Dict[str, str]:

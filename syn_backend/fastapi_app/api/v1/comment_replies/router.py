@@ -16,6 +16,7 @@ class DouyinCommentSyncRequest(BaseModel):
     limit: int = Field(20, ge=1, le=100, description="Max comments per video and max recent videos")
     auto_reply: bool = Field(False, description="Only send replies when matched rules also enable auto_reply")
     ai_reply: bool = Field(False, description="Analyze first-level comments with AI and send only approved low-risk replies")
+    auto_delete: bool = Field(False, description="Explicitly allow deletion when matched rules also enable auto_delete")
 
 
 class RuleCreateRequest(BaseModel):
@@ -75,6 +76,7 @@ class AutoReplyWorkerRequest(BaseModel):
     limit: int = Field(20, ge=1, le=100)
     interval_seconds: int = Field(300, ge=60, le=86400)
     ai_reply: bool = Field(False, description="Use AI workflow for first-level comments instead of legacy keyword auto-send")
+    auto_delete: bool = Field(False, description="Explicitly allow rule-based deletion during background sync")
 
 
 class AIProfileSaveRequest(BaseModel):
@@ -199,8 +201,13 @@ async def sync_douyin_comments(request: DouyinCommentSyncRequest):
             limit=request.limit,
             auto_reply=request.auto_reply,
             ai_reply=request.ai_reply,
+            auto_delete=request.auto_delete,
         )
-        return Response(success=True, message="抖音评论同步完成", data=result)
+        return Response(
+            success=result.get("sync_status") != "failed",
+            message=result.get("error_summary") or "抖音评论同步完成",
+            data=result,
+        )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     except Exception as exc:  # noqa: BLE001
@@ -421,6 +428,7 @@ async def start_auto_reply_worker(request: AutoReplyWorkerRequest):
             limit=request.limit,
             interval_seconds=request.interval_seconds,
             ai_reply=request.ai_reply,
+            auto_delete=request.auto_delete,
         )
         return Response(success=True, message="评论自动回复已启动", data=result)
     except ValueError as exc:

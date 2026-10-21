@@ -997,6 +997,7 @@ async def get_analytics(
     platform: Optional[str] = Query(None, description="Legacy single platform"),
     platforms: Optional[List[str]] = Query(None, description="List of platforms"),
     accounts: Optional[List[str]] = Query(None, description="List of account IDs"),
+    granularity: str = Query("day", pattern="^(day|week|month|year)$", description="Trend time unit"),
     limit: int = Query(100, ge=1, le=10000, description="Limit")
 ):
     """获取汇总、视频列表和图表数据"""
@@ -1025,13 +1026,21 @@ async def get_analytics(
                 video["accountId"] = account_id
                 
         # Pass filters to chart data as well
-        chart_data = get_chart_data(DB_PATH, startDate, endDate, platforms=platforms, account_ids=account_ids)
+        chart_data = get_chart_data(
+            DB_PATH,
+            startDate,
+            endDate,
+            platforms=platforms,
+            account_ids=account_ids,
+            granularity=granularity,
+        )
         
         return {
             "code": 200,
             "summary": summary,
             "videos": videos,
-            "chartData": chart_data
+            "chartData": chart_data,
+            "granularity": granularity,
         }
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))

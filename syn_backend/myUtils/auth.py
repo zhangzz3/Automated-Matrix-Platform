@@ -91,10 +91,14 @@ async def _close_context(browser, context):
         if browser:
             await browser.close()
 
-async def cookie_auth_douyin(file_path):
+async def cookie_auth_douyin(
+    file_path, account_id: str | None = None, proxy: dict | None = None, disable_proxy: bool = False
+):
     """通过二次抓取cookie验证cookie状态"""
     async with async_playwright() as p:
-        browser, context, _, _ = await _open_context_with_policy(p, "douyin", Path(file_path))
+        browser, context, _, _ = await _open_context_with_policy(
+            p, "douyin", Path(file_path), account_id=account_id, proxy=proxy, disable_proxy=disable_proxy
+        )
         page = await context.new_page()
         try:
             logger.info(f"[Douyin Check] Validating cookie by re-capture...")
@@ -207,10 +211,14 @@ async def cookie_auth_douyin(file_path):
         finally:
             await _close_context(browser, context)
 
-async def cookie_auth_tencent(file_path):
+async def cookie_auth_tencent(
+    file_path, account_id: str | None = None, proxy: dict | None = None, disable_proxy: bool = False
+):
     """通过二次抓取cookie验证cookie状态"""
     async with async_playwright() as p:
-        browser, context, _, _ = await _open_context_with_policy(p, "tencent", Path(file_path))
+        browser, context, _, _ = await _open_context_with_policy(
+            p, "tencent", Path(file_path), account_id=account_id, proxy=proxy, disable_proxy=disable_proxy
+        )
         page = await context.new_page()
         try:
             logger.info(f"[Tencent Check] Validating cookie by re-capture...")
@@ -315,10 +323,14 @@ async def cookie_auth_tencent(file_path):
         finally:
             await _close_context(browser, context)
 
-async def cookie_auth_ks(file_path):
+async def cookie_auth_ks(
+    file_path, account_id: str | None = None, proxy: dict | None = None, disable_proxy: bool = False
+):
     """通过二次抓取cookie验证cookie状态"""
     async with async_playwright() as p:
-        browser, context, _, _ = await _open_context_with_policy(p, "kuaishou", Path(file_path))
+        browser, context, _, _ = await _open_context_with_policy(
+            p, "kuaishou", Path(file_path), account_id=account_id, proxy=proxy, disable_proxy=disable_proxy
+        )
         page = await context.new_page()
         try:
             logger.info(f"[Kuaishou Check] Validating cookie by re-capture...")
@@ -425,10 +437,14 @@ async def cookie_auth_ks(file_path):
         finally:
             await _close_context(browser, context)
 
-async def cookie_auth_xhs(file_path):
+async def cookie_auth_xhs(
+    file_path, account_id: str | None = None, proxy: dict | None = None, disable_proxy: bool = False
+):
     """通过二次抓取cookie验证cookie状态"""
     async with async_playwright() as p:
-        browser, context, _, _ = await _open_context_with_policy(p, "xiaohongshu", Path(file_path))
+        browser, context, _, _ = await _open_context_with_policy(
+            p, "xiaohongshu", Path(file_path), account_id=account_id, proxy=proxy, disable_proxy=disable_proxy
+        )
         page = await context.new_page()
         try:
             logger.info(f"[XHS Check] Validating cookie by re-capture...")
@@ -535,10 +551,14 @@ async def cookie_auth_xhs(file_path):
         finally:
             await _close_context(browser, context)
 
-async def cookie_auth_bilibili(file_path):
+async def cookie_auth_bilibili(
+    file_path, account_id: str | None = None, proxy: dict | None = None, disable_proxy: bool = False
+):
     """通过二次抓取cookie验证cookie状态"""
     async with async_playwright() as p:
-        browser, context, _, _ = await _open_context_with_policy(p, "bilibili", Path(file_path))
+        browser, context, _, _ = await _open_context_with_policy(
+            p, "bilibili", Path(file_path), account_id=account_id, proxy=proxy, disable_proxy=disable_proxy
+        )
         page = await context.new_page()
         try:
             logger.info(f"[Bilibili Check] Validating cookie by re-capture...")
@@ -638,7 +658,12 @@ async def cookie_auth_bilibili(file_path):
             await _close_context(browser, context)
 
 
-async def cookie_auth_tiktok(file_path, account_id: str | None = None, proxy: dict | None = None):
+async def cookie_auth_tiktok(
+    file_path,
+    account_id: str | None = None,
+    proxy: dict | None = None,
+    disable_proxy: bool = False,
+):
     """Validate TikTok cookie by opening TikTok Studio."""
     async with async_playwright() as p:
         browser, context, _, _ = await _open_context_with_policy(
@@ -647,6 +672,7 @@ async def cookie_auth_tiktok(file_path, account_id: str | None = None, proxy: di
             Path(file_path),
             account_id=account_id,
             proxy=proxy,
+            disable_proxy=disable_proxy,
         )
         page = await context.new_page()
         try:

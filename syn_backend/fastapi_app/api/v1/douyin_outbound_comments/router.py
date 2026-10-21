@@ -9,10 +9,10 @@ from pydantic import BaseModel, Field
 
 from fastapi_app.api.v1.account_warmup.router import _build_warmup_launch_kwargs
 from fastapi_app.core import logger
-from fastapi_app.models.ip_pool import IPProtocol
 from fastapi_app.schemas.common import Response
 from fastapi_app.services.douyin_comment_lifecycle_browser import delete_douyin_comment_from_page
 from fastapi_app.services.douyin_comment_lifecycle_service import douyin_comment_lifecycle_service
+from fastapi_app.services.ip_pool_service import get_ip_pool_service
 from fastapi_app.services.ip_pool_service import get_ip_pool_service
 from myUtils.cookie_manager import cookie_manager
 from myUtils.playwright_context_factory import create_context_with_policy
@@ -170,24 +170,17 @@ async def delete_outbound_comment(comment_id: int, request: DeleteOutboundCommen
         ).strip()
         playwright = await async_playwright().start()
         launch_kwargs = _build_warmup_launch_kwargs()
-        disable_proxy = True
-        ip_service = get_ip_pool_service()
-        bound_ip = ip_service.get_ip_for_account(resolved_account_id)
-        if bound_ip:
-            protocol = str(getattr(bound_ip.protocol, "value", bound_ip.protocol)).strip().lower()
-            if protocol != IPProtocol.DIRECT.value:
-                status_value = str(getattr(bound_ip.status, "value", bound_ip.status)).strip().lower()
-                if status_value not in {"available", "in_use"}:
-                    raise RuntimeError(f"账号绑定代理状态为 {status_value}，已停止删除")
-                proxy = ip_service.get_playwright_proxy_config(
-                    bound_ip,
-                    target_host="www.douyin.com",
-                    target_port=443,
-                )
-                if not isinstance(proxy, dict) or not str(proxy.get("server") or "").strip():
-                    raise RuntimeError("账号绑定代理配置不完整，已停止删除")
-                launch_kwargs["proxy"] = proxy
-                disable_proxy = False
+        from myUtils.account_network import resolve_account_network
+
+        network = resolve_account_network(
+            resolved_account_id,
+            platform="douyin",
+            target_host="www.douyin.com",
+            ip_service=get_ip_pool_service(),
+        )
+        disable_proxy = bool(network.get("disable_proxy", True))
+        if network.get("proxy"):
+            launch_kwargs["proxy"] = network["proxy"]
 
         browser, context, _, _ = await create_context_with_policy(
             playwright,

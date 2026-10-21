@@ -8,6 +8,7 @@ import asyncio
 import base64
 import io
 from typing import Tuple, Dict, Any
+from urllib.parse import quote
 
 import httpx
 from loguru import logger
@@ -27,6 +28,31 @@ class BilibiliAdapter(PlatformAdapter):
     def __init__(self, config: Dict[str, Any] = None):
         super().__init__(config)
         self.platform_name = "bilibili"
+        self.proxy = config.get("proxy") if config else None
+
+    def _proxy_url(self) -> str | None:
+        """Build an httpx-compatible URL from the selected Playwright proxy."""
+        if not isinstance(self.proxy, dict):
+            return None
+        server = str(self.proxy.get("server") or "").strip().rstrip("/")
+        if not server:
+            return None
+        username = str(self.proxy.get("username") or "")
+        password = str(self.proxy.get("password") or "")
+        if not username and not password:
+            return server
+        if "://" not in server:
+            raise ValueError("B站登录代理地址无效")
+        scheme, endpoint = server.split("://", 1)
+        return f"{scheme}://{quote(username, safe='')}:{quote(password, safe='')}@{endpoint}"
+
+    def _client_options(self, **options: Any) -> Dict[str, Any]:
+        """Ensure the B站 API login never falls back to a system proxy."""
+        client_options: Dict[str, Any] = {"trust_env": False, **options}
+        proxy_url = self._proxy_url()
+        if proxy_url:
+            client_options["proxy"] = proxy_url
+        return client_options
 
     async def get_qrcode(self) -> QRCodeData:
         """
@@ -35,7 +61,7 @@ class BilibiliAdapter(PlatformAdapter):
         API: https://passport.bilibili.com/x/passport-login/web/qrcode/generate
         """
         try:
-            async with httpx.AsyncClient() as client:
+            async with httpx.AsyncClient(**self._client_options()) as client:
                 resp = await client.get(
                     "https://passport.bilibili.com/x/passport-login/web/qrcode/generate",
                     headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
@@ -77,7 +103,7 @@ class BilibiliAdapter(PlatformAdapter):
         - 86038: expired (已过期)
         """
         try:
-            async with httpx.AsyncClient(follow_redirects=True) as client:
+            async with httpx.AsyncClient(**self._client_options(follow_redirects=True)) as client:
                 resp = await client.get(
                     "https://passport.bilibili.com/x/passport-login/web/qrcode/poll",
                     params={"qrcode_key": session_id},

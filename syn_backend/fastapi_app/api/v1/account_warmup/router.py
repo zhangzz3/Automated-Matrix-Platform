@@ -12,6 +12,7 @@ import os
 import random
 import re
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -56,9 +57,19 @@ DOUYIN_COMMENT_PUBLISH_TIMEOUT_MS = 30000
 
 
 def _get_warmup_max_concurrency() -> int:
+    try:
+        store = _load_store()
+        configured = (store.get("settings") or {}).get("max_concurrency")
+        if configured is not None:
+            return min(20, max(1, int(configured)))
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.warning(f"[AccountWarmup] Failed to read queue configuration: {exc}")
+
     raw_value = os.getenv("ACCOUNT_WARMUP_MAX_CONCURRENCY", "5")
     try:
-        return max(1, int(raw_value))
+        return min(20, max(1, int(raw_value)))
     except (TypeError, ValueError):
         return 5
 
@@ -158,39 +169,23 @@ def _enum_value(value: Any) -> str:
 
 def _resolve_warmup_network(platform: str, account_id: str) -> Dict[str, Any]:
     """Resolve the account IP binding without falling back from a bound proxy."""
+    from myUtils.account_network import resolve_account_network
+
     platform_label = PLATFORM_LABELS.get(platform, platform)
-    ip_service = get_ip_pool_service()
-    bound_ip = ip_service.get_ip_for_account(account_id)
-    if not bound_ip:
-        return {
+    network = resolve_account_network(
+        account_id,
+        platform=platform,
+        ip_service=get_ip_pool_service(),
+    )
+    # Keep the warmup API's historical label for UI/test compatibility while
+    # sharing the same strict resolver as publish, collection, and comments.
+    if network.get("mode") == "unbound_direct":
+        network = {
+            **network,
             "mode": "unbound_default",
-            "ip_id": "",
-            "proxy": None,
-            "description": f"该{platform_label}账号未绑定IP资源，使用当前默认网络",
+            "description": f"该{platform_label}账号未绑定IP资源，使用本机直连",
         }
-
-    protocol = _enum_value(bound_ip.protocol)
-    if protocol == "direct":
-        return {
-            "mode": "bound_direct",
-            "ip_id": str(bound_ip.id),
-            "proxy": None,
-            "description": f"该{platform_label}账号已明确绑定本机直连",
-        }
-
-    status = _enum_value(bound_ip.status)
-    if status in {"failed", "banned"}:
-        raise RuntimeError(f"{platform_label}账号绑定的IP资源当前状态为{status}，已停止以防止改用本机直连")
-
-    proxy = ip_service.get_playwright_proxy_config(bound_ip)
-    if not proxy.get("server"):
-        raise RuntimeError(f"{platform_label}账号绑定的代理配置不完整，已停止以防止改用本机直连")
-    return {
-        "mode": "bound_proxy",
-        "ip_id": str(bound_ip.id),
-        "proxy": proxy,
-        "description": f"该{platform_label}账号已绑定代理 {protocol}://{bound_ip.ip}:{bound_ip.port}",
-    }
+    return network
 
 
 def _resolve_tiktok_warmup_network(account_id: str) -> Dict[str, Any]:
@@ -686,6 +681,7 @@ def _default_store() -> Dict[str, Any]:
         "personas": [],
         "bindings": [],
         "records": [],
+        "settings": {},
         "updated_at": now,
     }
 
@@ -703,23 +699,73 @@ def _migrate_tiktok_watch_window(store: Dict[str, Any]) -> bool:
     return changed
 
 
+def _read_store_file(path: Path) -> Dict[str, Any]:
+    store = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(store, dict):
+        raise ValueError("warmup store root must be object")
+    for key in ("personas", "bindings", "records"):
+        if key in store and not isinstance(store[key], list):
+            raise ValueError(f"warmup store {key} must be list")
+    if "settings" in store and not isinstance(store["settings"], dict):
+        raise ValueError("warmup store settings must be object")
+    return store
+
+
+def _atomic_write_store_file(path: Path, text: str) -> None:
+    """Never truncate the live store, even if writing or replacing fails."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=path.parent,
+            prefix=f".{path.name}.", suffix=".tmp", delete=False,
+        ) as stream:
+            temporary = Path(stream.name)
+            stream.write(text)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
 def _load_store() -> Dict[str, Any]:
     with _LOCK:
-        if not DATA_PATH.exists():
-            store = _default_store()
-            _save_store(store)
-            return store
+        backup_path = DATA_PATH.with_suffix(".json.bak")
         try:
-            store = json.loads(DATA_PATH.read_text(encoding="utf-8"))
-            if not isinstance(store, dict):
-                raise ValueError("warmup store root must be object")
+            if DATA_PATH.exists():
+                store = _read_store_file(DATA_PATH)
+            elif backup_path.exists():
+                store = _read_store_file(backup_path)
+                _atomic_write_store_file(DATA_PATH, json.dumps(store, ensure_ascii=False, indent=2))
+                logger.warning("[AccountWarmup] Restored missing store from backup")
+            else:
+                store = _default_store()
+                _save_store(store)
         except Exception as exc:
             logger.error(f"[AccountWarmup] Failed to read store: {exc}")
-            raise HTTPException(status_code=500, detail="养号配置读取失败")
+            try:
+                store = _read_store_file(backup_path)
+                # Preserve evidence; never silently replace corrupt data with defaults.
+                if DATA_PATH.exists():
+                    corrupt_path = DATA_PATH.with_name(
+                        f"{DATA_PATH.stem}.corrupt-{uuid.uuid4().hex}.json"
+                    )
+                    corrupt_path.write_bytes(DATA_PATH.read_bytes())
+                _atomic_write_store_file(DATA_PATH, json.dumps(store, ensure_ascii=False, indent=2))
+                logger.warning("[AccountWarmup] Recovered damaged store from validated backup")
+            except Exception as recovery_exc:
+                logger.error(f"[AccountWarmup] Store recovery failed: {recovery_exc}")
+                raise HTTPException(
+                    status_code=500,
+                    detail="养号配置读取失败，且无可用备份；原文件已保留，请勿清空或覆盖",
+                ) from exc
 
         store.setdefault("personas", [])
         store.setdefault("bindings", [])
         store.setdefault("records", [])
+        store.setdefault("settings", {})
         if _migrate_tiktok_watch_window(store):
             _save_store(store)
         return store
@@ -727,9 +773,15 @@ def _load_store() -> Dict[str, Any]:
 
 def _save_store(store: Dict[str, Any]) -> None:
     with _LOCK:
-        DATA_PATH.parent.mkdir(parents=True, exist_ok=True)
         store["updated_at"] = _now()
-        DATA_PATH.write_text(json.dumps(store, ensure_ascii=False, indent=2), encoding="utf-8")
+        # Serialize before touching either file. Keep the previous valid snapshot.
+        text = json.dumps(store, ensure_ascii=False, indent=2)
+        backup_text = text
+        if DATA_PATH.exists():
+            previous = _read_store_file(DATA_PATH)
+            backup_text = json.dumps(previous, ensure_ascii=False, indent=2)
+        _atomic_write_store_file(DATA_PATH.with_suffix(".json.bak"), backup_text)
+        _atomic_write_store_file(DATA_PATH, text)
 
 
 def _public_persona(item: Dict[str, Any]) -> Dict[str, Any]:
@@ -889,6 +941,12 @@ def _persist_action_counts(record_id: str, counts: Dict[str, int]) -> None:
 
 
 def _account_display_name(account: Dict[str, Any]) -> str:
+    platform = str(account.get("platform") or "").strip().lower()
+    user_id = str(account.get("user_id") or "").strip()
+    if platform == "tiktok" and user_id and not user_id.isdigit():
+        # TikTok post/item_list supplies the visible username in user_id.
+        # Prefer it over historical numeric names saved by older login flows.
+        return user_id
     for key in ("original_name", "name", "user_id", "account_id"):
         value = account.get(key)
         if value:
@@ -6787,11 +6845,31 @@ async def _execute_xiaohongshu_warmup(
             await _human_delay(page, 1200, 2600)
 
 
+def _observe_warmup_browser_lifecycle(browser, context, page, record_id: str) -> Dict[str, Any]:
+    """Log unexpected closure without treating our own cleanup as a crash."""
+    state: Dict[str, Any] = {"closing": False}
+    started = time.monotonic()
+
+    def observe(event: str) -> None:
+        if not state["closing"]:
+            logger.warning(
+                f"[AccountWarmup] unexpected browser event record={record_id} "
+                f"event={event} elapsed={time.monotonic() - started:.1f}s"
+            )
+
+    browser.on("disconnected", lambda *_: observe("browser_disconnected"))
+    context.on("close", lambda *_: observe("context_closed"))
+    page.on("close", lambda *_: observe("page_closed"))
+    page.on("crash", lambda *_: observe("page_crashed"))
+    return state
+
+
 async def _execute_warmup_record(record_id: str) -> None:
     browser = None
     context = None
     page = None
     playwright = None
+    browser_lifecycle = None
     counts: Dict[str, int] = {}
     try:
         store = _load_store()
@@ -6868,6 +6946,7 @@ async def _execute_warmup_record(record_id: str) -> None:
             record_id=record_id,
         )
         page = await context.new_page()
+        browser_lifecycle = _observe_warmup_browser_lifecycle(browser, context, page, record_id)
         if network.get("mode") == "bound_proxy" or platform == "tiktok":
             if not fingerprint or not fingerprint.get("device_id"):
                 raise RuntimeError(f"{PLATFORM_LABELS.get(platform, platform)}账号稳定指纹生成失败，已停止养号")
@@ -7143,6 +7222,8 @@ async def _execute_warmup_record(record_id: str) -> None:
             finished_at=_now(),
         )
     finally:
+        if browser_lifecycle is not None:
+            browser_lifecycle["closing"] = True
         try:
             if context:
                 await context.close()
@@ -7211,6 +7292,10 @@ class RecordPatchPayload(BaseModel):
     content_note: Optional[str] = None
 
 
+class WarmupQueueConfigPayload(BaseModel):
+    max_concurrency: int = Field(..., ge=1, le=20)
+
+
 @router.get("/summary")
 async def summary() -> Dict[str, Any]:
     store = _load_store()
@@ -7234,6 +7319,24 @@ async def summary() -> Dict[str, Any]:
             "warmup_active": active_count,
             "warmup_queued": max(queued_count, len(queued)),
             "mode": "accessibility_auto_assist",
+        },
+    }
+
+
+@router.put("/queue-config")
+async def update_queue_config(payload: WarmupQueueConfigPayload) -> Dict[str, Any]:
+    store = _load_store()
+    settings_data = store.setdefault("settings", {})
+    settings_data["max_concurrency"] = payload.max_concurrency
+    _save_store(store)
+    _ensure_warmup_dispatcher()
+    _notify_warmup_dispatcher()
+    return {
+        "success": True,
+        "data": {
+            "warmup_concurrency": payload.max_concurrency,
+            "warmup_active": len(_WARMUP_ACTIVE_IDS),
+            "warmup_queued": len(_WARMUP_QUEUED_IDS),
         },
     }
 
@@ -7898,6 +8001,56 @@ async def cancel_record(record_id: str) -> Dict[str, Any]:
     _refresh_warmup_queue_metadata()
     _notify_warmup_dispatcher()
     return {"success": True, "message": "已发送停止指令", "data": record}
+
+
+@router.post("/records/cancel-all")
+async def cancel_all_records() -> Dict[str, Any]:
+    """Stop all currently queued or running warmup records in one operation."""
+    store = _load_store()
+    now = _now()
+    with _RUNNING_LOCK:
+        active_ids = set(_WARMUP_ACTIVE_IDS)
+        queued_ids = set(_WARMUP_QUEUED_IDS)
+
+        cancelled_records: List[Dict[str, Any]] = []
+        cancelled_ids: set[str] = set()
+        for record in store.get("records", []):
+            record_id = str(record.get("id") or "")
+            if not record_id:
+                continue
+            if record.get("status") not in {"queued", "running"}:
+                continue
+            record["status"] = "cancelled"
+            record["summary"] = "用户已停止全部养号操作"
+            record["finished_at"] = record.get("finished_at") or now
+            record["queue_position"] = None
+            record["updated_at"] = now
+            cancelled_records.append(record)
+            cancelled_ids.add(record_id)
+
+        _WARMUP_QUEUE.clear()
+        _WARMUP_QUEUED_IDS.clear()
+        tasks_to_cancel = [
+            task
+            for record_id, task in _RUNNING_RECORDS.items()
+            if record_id in cancelled_ids and not task.done()
+        ]
+        for task in tasks_to_cancel:
+            task.cancel()
+
+    _save_store(store)
+    _refresh_warmup_queue_metadata(store)
+    _notify_warmup_dispatcher()
+    return {
+        "success": True,
+        "message": f"已停止 {len(cancelled_records)} 个养号任务",
+        "data": {
+            "cancelled_count": len(cancelled_records),
+            "running_cancelled": sum(1 for record in cancelled_records if record.get("id") in active_ids),
+            "queued_cancelled": sum(1 for record in cancelled_records if record.get("id") in queued_ids),
+            "records": cancelled_records,
+        },
+    }
 
 
 @router.delete("/records/{record_id}")

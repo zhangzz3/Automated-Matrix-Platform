@@ -1,5 +1,11 @@
 # AGENT.md
 
+## Release SOP
+
+- 每次正式发版必须执行 [正式发版 SOP](docs/正式发版SOP.md)，逐项核对前后端代码、数据库字段、前端菜单、菜单权限、按钮配置及枚举更新，并在正式发布后测试最终产物。
+- 发版需保留检查和验收结果；不涉及的项目必须注明原因，不得以源码检查或开发环境正常代替正式版本验证。
+- 仅在用户明确要求后打包或正式发布；普通修复不自动打包，不删除用户数据代替数据库升级。
+
 ## Repo Hygiene
 
 - GitHub only carries source code, docs, sanitized examples, and build scripts.

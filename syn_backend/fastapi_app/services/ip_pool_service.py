@@ -115,6 +115,8 @@ class IPPoolService:
             if target_host:
                 return vmess_adapter_service.ensure_route(ip, target_host, target_port)
             return vmess_adapter_service.ensure_running(ip)
+        if self._protocol_value(ip.protocol) == IPProtocol.SOCKS5.value and (ip.username or ip.password):
+            return vmess_adapter_service.ensure_running(ip)
         return self._playwright_proxy_config(ip)
 
     async def _check_with_publish_browser(self, ip: ProxyIP) -> bool:
@@ -247,6 +249,16 @@ class IPPoolService:
     def get_ip(self, ip_id: str) -> Optional[ProxyIP]:
         """获取单个IP"""
         return self.ips.get(ip_id)
+
+    def update_ip_note(self, ip_id: str, note: Optional[str]) -> Optional[ProxyIP]:
+        """更新IP备注并持久化。"""
+        ip = self.ips.get(ip_id)
+        if not ip:
+            return None
+        ip.note = str(note or "").strip() or None
+        ip.updated_at = datetime.now()
+        self._save_ips()
+        return ip
     
     def list_ips(
         self,
@@ -271,7 +283,9 @@ class IPPoolService:
         if ip_id in self.ips:
             ip = self.ips[ip_id]
             del self.ips[ip_id]
-            if self._is_vmess(ip):
+            if self._is_vmess(ip) or (
+                self._protocol_value(ip.protocol) == IPProtocol.SOCKS5.value and (ip.username or ip.password)
+            ):
                 vmess_adapter_service.stop(ip_id)
             self._save_ips()
             logger.info(f"删除IP: {ip.ip}:{ip.port}")
@@ -309,8 +323,8 @@ class IPPoolService:
         if not ip:
             raise ValueError(f"IP {ip_id} 不存在")
         
-        # 检查是否已达到绑定上限
-        if len(ip.bound_account_ids) >= ip.max_bindings:
+        # 已绑定到当前 IP 的账号不应因为达到上限而无法再次确认绑定。
+        if account_id not in ip.bound_account_ids and len(ip.bound_account_ids) >= ip.max_bindings:
             raise ValueError(f"IP已达到绑定上限 ({ip.max_bindings})")
         
         # 先解绑该账号在其他IP的绑定

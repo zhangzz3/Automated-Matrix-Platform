@@ -28,6 +28,7 @@ ENV/
 .pytest_tmp/
 
 # Tests and scratch (repo root)
+/artifacts/
 /test_*.py
 /check_*.py
 /debug_*.py

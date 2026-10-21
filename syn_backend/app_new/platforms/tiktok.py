@@ -11,6 +11,7 @@ import base64
 import contextlib
 import uuid
 from typing import Any, Dict
+from urllib.parse import urlparse
 
 from loguru import logger
 from utils.playwright_provider import Page, async_playwright
@@ -49,32 +50,40 @@ class TikTokAdapter(PlatformAdapter):
         self.platform_name = "tiktok"
         self.headless = config.get("headless", True) if config else True
         self.account_id = config.get("account_id") if config else None
+        self.proxy = config.get("proxy") if config else None
+        self._interface_user_info: Dict[str, str] = {}
+        self._identity_listener_attached = False
 
     async def get_qrcode(self) -> QRCodeData:
         session_id = str(uuid.uuid4())
         try:
             playwright = await async_playwright().start()
+            launch_kwargs = {
+                "args": [
+                    "--no-sandbox",
+                    "--disable-quic",
+                    "--disable-http2",
+                    "--disable-blink-features=AutomationControlled",
+                ]
+            }
+            if self.proxy:
+                launch_kwargs["proxy"] = self.proxy
             browser, context, _, _ = await create_context_with_policy(
                 playwright,
                 platform=self.platform_name,
                 account_id=self.account_id,
                 headless=self.headless,
                 force_ephemeral=True,
-                disable_proxy=False,
+                disable_proxy=not bool(self.proxy),
+                ignore_policy_proxy=True,
                 base_context_opts={
                     "viewport": {"width": 1280, "height": 800},
                     "locale": "en-US",
                 },
-                launch_kwargs={
-                    "args": [
-                        "--no-sandbox",
-                        "--disable-quic",
-                        "--disable-http2",
-                        "--disable-blink-features=AutomationControlled",
-                    ]
-                },
+                launch_kwargs=launch_kwargs,
             )
             page = await context.new_page()
+            self._attach_identity_response_listener(page)
 
             tiktok_session_manager.create_session(
                 session_id,
@@ -195,6 +204,40 @@ class TikTokAdapter(PlatformAdapter):
     async def supports_api_login(self) -> bool:
         return False
 
+    def _attach_identity_response_listener(self, page: Page) -> None:
+        """Capture the logged-in TikTok identity from the post list API response."""
+        if self._identity_listener_attached:
+            return
+        self._identity_listener_attached = True
+
+        async def capture_response(response: Any) -> None:
+            try:
+                path = urlparse(str(response.url or "")).path.lower()
+                if "/api/post/item_list" not in path:
+                    return
+                payload = await response.json()
+                identity = self._extract_interface_identity(payload)
+                if not identity:
+                    return
+                for key, value in identity.items():
+                    if value and not self._interface_user_info.get(key):
+                        self._interface_user_info[key] = value
+                logger.debug(
+                    "[TikTok] Identity captured from post list API: "
+                    f"nickname={bool(self._interface_user_info.get('nickname'))}, "
+                    f"unique_id={bool(self._interface_user_info.get('unique_id'))}, "
+                    f"sec_uid={bool(self._interface_user_info.get('sec_uid'))}"
+                )
+            except Exception:
+                # Some responses are not JSON or are disposed before their body
+                # can be read. DOM and cookie fallbacks remain available.
+                return
+
+        def on_response(response: Any) -> None:
+            asyncio.create_task(capture_response(response))
+
+        page.on("response", on_response)
+
     @staticmethod
     def _is_login_url(url: str) -> bool:
         lower = (url or "").lower()
@@ -292,6 +335,7 @@ class TikTokAdapter(PlatformAdapter):
 
     async def _extract_user_info(self, page: Page, cookies_list: list, full_state: Dict[str, Any] | None = None) -> UserInfo:
         user_info = UserInfo()
+        self._attach_identity_response_listener(page)
         try:
             if "tiktokstudio" not in (page.url or ""):
                 await page.goto(self.STUDIO_URL, timeout=20000, wait_until="domcontentloaded")
@@ -334,11 +378,20 @@ class TikTokAdapter(PlatformAdapter):
                             }
                         }
                     }
+                    let handle = '';
+                    for (const link of Array.from(document.links || [])) {
+                        const candidate = parseHandle(link.href || link.getAttribute('href'));
+                        if (candidate) {
+                            handle = candidate;
+                            break;
+                        }
+                    }
                     const img = document.querySelector(
                         'img[data-tt*="Avatar"], img[src*="avt"], img[src*="avatar"], img[alt*="avatar"], [class*="avatar"] img'
                     );
                     return {
                         name,
+                        handle,
                         avatar: img ? img.src : '',
                         title: document.title || '',
                         href: location.href || ''
@@ -348,24 +401,108 @@ class TikTokAdapter(PlatformAdapter):
             if isinstance(data, dict):
                 user_info.name = data.get("name") or ""
                 user_info.avatar = data.get("avatar") or ""
+                dom_handle = str(data.get("handle") or "").strip().lstrip("@")
+                if dom_handle:
+                    user_info.user_id = dom_handle
         except Exception as e:
             logger.warning(f"[TikTok] DOM user extraction failed: {e}")
 
-        user_info.user_id = self._first_cookie_value(
-            cookies_list,
-            [
-                "uid_tt",
-                "uid_tt_ss",
-                "sso_uid_tt",
-                "sso_uid_tt_ss",
-                "sid_tt",
-                "sessionid",
-                "passport_auth_id",
-            ],
-        )
+        interface_identity = self._apply_interface_identity(user_info)
+        if not interface_identity.user_id:
+            user_info.user_id = self._first_cookie_value(
+                cookies_list,
+                [
+                    "uid_tt",
+                    "uid_tt_ss",
+                    "sso_uid_tt",
+                    "sso_uid_tt_ss",
+                    "sid_tt",
+                    "sessionid",
+                    "passport_auth_id",
+                ],
+            )
         if not user_info.name and user_info.user_id and not self._looks_like_token(user_info.user_id):
             user_info.name = user_info.user_id
         return user_info
+
+    def _apply_interface_identity(self, user_info: UserInfo) -> UserInfo:
+        """Use the post-list API identity before DOM/cookie fallbacks.
+
+        TikTok creator pages can expose an internal numeric ID or a stale
+        label in the DOM. The post-list response contains the visible handle
+        (`nickname`/`uniqueId`), which is the value the account UI should show.
+        """
+        nickname = self._interface_user_info.get("nickname") or ""
+        unique_id = self._interface_user_info.get("unique_id") or ""
+        interface_user_id = nickname or unique_id
+        if not interface_user_id:
+            return user_info
+
+        user_info.user_id = interface_user_id
+        # nickname is the requested visible username. Do not keep a numeric
+        # DOM name when the interface has provided a better identity.
+        user_info.name = nickname or unique_id
+        user_info.username = unique_id or nickname
+        user_info.extra = {
+            "identity_source": "tiktok_post_item_list_api",
+            "nickname": nickname,
+            "unique_id": unique_id,
+            "sec_uid": self._interface_user_info.get("sec_uid") or "",
+        }
+        return user_info
+
+    @classmethod
+    def _extract_interface_identity(cls, payload: Any) -> Dict[str, str]:
+        """Extract author identity from TikTok post-list API payloads."""
+        if not isinstance(payload, (dict, list)):
+            return {}
+
+        stack = [payload]
+        visited = 0
+        while stack and visited < 5000:
+            node = stack.pop()
+            visited += 1
+            if isinstance(node, dict):
+                author = node.get("author")
+                if isinstance(author, dict):
+                    nickname = cls._clean_identity_value(author.get("nickname"))
+                    unique_id = cls._clean_identity_value(
+                        author.get("uniqueId")
+                        or author.get("unique_id")
+                        or author.get("uniqueID")
+                    )
+                    sec_uid = cls._clean_identity_value(
+                        author.get("secUid")
+                        or author.get("sec_uid")
+                    )
+                    if nickname or unique_id or sec_uid:
+                        return {
+                            "nickname": nickname,
+                            "unique_id": unique_id,
+                            "sec_uid": sec_uid,
+                        }
+
+                # Limit traversal to common response containers rather than
+                # scanning arbitrary strings in the whole response.
+                for key in (
+                    "itemList",
+                    "item_list",
+                    "items",
+                    "aweme_list",
+                    "awemeList",
+                    "data",
+                    "result",
+                ):
+                    child = node.get(key)
+                    if isinstance(child, (dict, list)):
+                        stack.append(child)
+            elif isinstance(node, list):
+                stack.extend(item for item in node if isinstance(item, (dict, list)))
+        return {}
+
+    @staticmethod
+    def _clean_identity_value(value: Any) -> str:
+        return str(value or "").strip()
 
     @staticmethod
     def _looks_like_token(value: str | None) -> bool:

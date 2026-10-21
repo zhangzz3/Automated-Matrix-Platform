@@ -75,6 +75,27 @@ CHANNELS_CLICK_FILE_INPUT_JS = """() => {
     return walk(document);
 }"""
 
+CHANNELS_HAS_PUBLISH_SUCCESS_JS = """() => {
+    const seen = new Set();
+    const visible = (element) => {
+        const style = window.getComputedStyle(element);
+        const rect = element.getBoundingClientRect();
+        return style.display !== 'none' && style.visibility !== 'hidden' &&
+            Number(style.opacity || 1) > 0 && rect.width > 0 && rect.height > 0;
+    };
+    function walk(root) {
+        if (!root || seen.has(root)) return false;
+        seen.add(root);
+        for (const element of root.querySelectorAll('*')) {
+            const text = (element.innerText || element.textContent || '').trim();
+            if (text === '已发表' && visible(element)) return true;
+            if (element.shadowRoot && walk(element.shadowRoot)) return true;
+        }
+        return false;
+    }
+    return walk(document);
+}"""
+
 
 async def _channels_has_file_input(page) -> bool:
     try:
@@ -109,6 +130,14 @@ async def _channels_login_required(page) -> bool:
             "微信扫码",
         )
     )
+
+
+async def _channels_publish_success_visible(page) -> bool:
+    """Return whether Channels has shown its explicit post-publish success toast."""
+    try:
+        return bool(await page.evaluate(CHANNELS_HAS_PUBLISH_SUCCESS_JS))
+    except Exception:
+        return False
 
 
 async def _wait_channels_file_input(page, timeout_seconds: int) -> bool:
@@ -333,7 +362,7 @@ async def weixin_setup(account_file, handle=False):
 
 
 class TencentVideo(object):
-    def __init__(self, title, file_path, tags, publish_date: datetime, account_file, category=None, thumbnail_path=None, proxy=None, account_id=None, description=""):
+    def __init__(self, title, file_path, tags, publish_date: datetime, account_file, category=None, thumbnail_path=None, proxy=None, account_id=None, description="", disable_proxy=True):
         self.title = title  # 视频标题
         self.file_path = file_path
         self.tags = tags
@@ -345,6 +374,7 @@ class TencentVideo(object):
         self.proxy = proxy
         self.account_id = account_id
         self.description = description or ""
+        self.disable_proxy = bool(disable_proxy)
 
     async def set_schedule_time_tencent(self, page, publish_date):
         label_element = page.locator("label").filter(has_text="定时").nth(1)
@@ -395,8 +425,15 @@ class TencentVideo(object):
             pass
         # 视频号必须使用 Chrome for Testing（支持 H.265）
         # Playwright Chromium 不支持 H.265 会导致"浏览器不支持此视频格式"错误
-        browser_args = build_channels_browser_args(self.proxy)
+        browser_args = build_channels_browser_args(self.proxy if not (self.disable_proxy and not self.proxy) else None)
         browser_args['headless'] = CHANNELS_HEADLESS
+        if self.disable_proxy and not self.proxy:
+            browser_args["env"] = {
+                str(name): str(value)
+                for name, value in os.environ.items()
+                if str(name).lower() not in {"http_proxy", "https_proxy", "all_proxy"}
+            }
+            browser_args.setdefault("args", []).extend(["--no-proxy-server", "--proxy-bypass-list=*"])
 
         # Inject Proxy if available
         if self.proxy:
@@ -475,6 +512,7 @@ class TencentVideo(object):
                 headless=CHANNELS_HEADLESS,
                 storage_state=f"{self.account_file}",
                 force_ephemeral=True,
+                disable_proxy=self.disable_proxy and not self.proxy,
                 ignore_policy_proxy=True,
                 enable_fingerprint_init_script=False,
                 enable_stealth_init_script=False,
@@ -728,6 +766,10 @@ class TencentVideo(object):
         deadline = asyncio.get_running_loop().time() + 90
         while asyncio.get_running_loop().time() < deadline:
             try:
+                if await _channels_publish_success_visible(page):
+                    tencent_logger.success("  [-]视频发布成功（检测到已发表提示）")
+                    return
+
                 # 2025修正：优先使用 primary class 按钮
                 publish_button = page.locator('button.weui-desktop-btn_primary:has-text("发表")')
                 if await publish_button.count() == 0:
@@ -740,14 +782,24 @@ class TencentVideo(object):
                         await publish_button.click(timeout=1000)
                     except:
                         pass
+
+                    # 视频号可能停留在发布页，只显示“已发表”提示而不跳转列表。
+                    await page.wait_for_timeout(300)
+                    if await _channels_publish_success_visible(page):
+                        tencent_logger.success("  [-]视频发布成功（检测到已发表提示）")
+                        return
                 
                 # 检查是否出现成功跳转或列表页
                 try:
-                    await page.wait_for_url("**/platform/post/list", timeout=3000)
+                    await page.wait_for_url("**/platform/post/list", timeout=1000)
                     tencent_logger.success("  [-]视频发布成功")
                     return
                 except:
                     pass
+
+                if await _channels_publish_success_visible(page):
+                    tencent_logger.success("  [-]视频发布成功（检测到已发表提示）")
+                    return
                 
                 # 再次检查URL
                 current_url = page.url

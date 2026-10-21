@@ -22,6 +22,7 @@ from fastapi_app.services.comment_image_service import (
 from fastapi_app.services.comment_ai_service import CommentAIService
 from fastapi_app.services.douyin_comment_lifecycle_service import douyin_comment_lifecycle_service
 from fastapi_app.services.ip_pool_service import get_ip_pool_service
+from fastapi_app.services.ip_pool_service import get_ip_pool_service
 from myUtils.cookie_manager import cookie_manager
 from myUtils.playwright_context_factory import create_context_with_policy
 from utils.playwright_provider import async_playwright
@@ -1221,46 +1222,17 @@ class DouyinTrafficReplyService:
         *,
         target_host: Optional[str] = None,
     ) -> Dict[str, Any]:
-        ip_pool_service = get_ip_pool_service()
-        bound_ip = ip_pool_service.get_ip_for_account(str(account_id or "").strip())
-        if not bound_ip:
-            return {
-                "mode": "unbound_default",
-                "ip_id": "",
-                "proxy": None,
-                "description": "账号未绑定代理，使用本机直连",
-            }
-        protocol = str(getattr(bound_ip.protocol, "value", bound_ip.protocol)).strip().lower()
-        if protocol == "direct":
-            return {
-                "mode": "bound_direct",
-                "ip_id": str(getattr(bound_ip, "id", "") or ""),
-                "proxy": None,
-                "description": "账号已明确绑定本机直连",
-            }
-        status = str(getattr(bound_ip.status, "value", bound_ip.status)).strip().lower()
-        if status not in {"available", "in_use"}:
-            raise RuntimeError(f"账号绑定代理状态为 {status}，已停止抖音引流操作")
-        if target_host:
-            proxy = ip_pool_service.get_playwright_proxy_config(
-                bound_ip,
-                target_host=target_host,
-                target_port=443,
-            )
-        else:
-            proxy = ip_pool_service.get_playwright_proxy_config(bound_ip)
-        if not isinstance(proxy, dict) or not str(proxy.get("server") or "").strip():
-            raise RuntimeError("账号绑定代理配置不完整，已停止抖音引流操作")
-        return {
-            "mode": "bound_proxy",
-            "ip_id": str(getattr(bound_ip, "id", "") or ""),
-            "proxy": {
-                "server": str(proxy.get("server") or "").strip(),
-                **({"username": str(proxy.get("username") or "")} if proxy.get("username") else {}),
-                **({"password": str(proxy.get("password") or "")} if proxy.get("password") else {}),
-            },
-            "description": "账号使用绑定代理",
-        }
+        from myUtils.account_network import resolve_account_network
+
+        network = resolve_account_network(
+            str(account_id or "").strip(),
+            platform="douyin",
+            target_host=target_host,
+            ip_service=get_ip_pool_service(),
+        )
+        if network.get("mode") == "unbound_direct":
+            network = {**network, "mode": "unbound_default"}
+        return network
 
     async def send_comment_reply_job(self, job_id: int) -> Dict[str, Any]:
         async with self._lock(f"traffic-comment-reply:{int(job_id)}"):

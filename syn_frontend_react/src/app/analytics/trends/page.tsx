@@ -22,9 +22,17 @@ const METRICS = {
     collect: { label: "收藏", key: "collectCount", color: "#22c55e", icon: <Bookmark className="h-4 w-4" /> },
 }
 
+const TREND_GRANULARITIES = [
+    { value: "day", label: "日" },
+    { value: "week", label: "周" },
+    { value: "month", label: "月" },
+    { value: "year", label: "年" },
+] as const
+
 export default function TrendsPage() {
     const { toast } = useToast()
     const [chartMetric, setChartMetric] = useState<keyof typeof METRICS>("play")
+    const [chartGranularity, setChartGranularity] = useState<(typeof TREND_GRANULARITIES)[number]["value"]>("day")
     const [isCollecting, setIsCollecting] = useState(false)
 
     const accountIdOf = useCallback((account: any) => {
@@ -58,10 +66,11 @@ export default function TrendsPage() {
     }, [accounts])
 
     const { data: analyticsData, isLoading, refetch } = useQuery({
-        queryKey: ["analytics-trends", accountIds],
+        queryKey: ["analytics-trends", accountIds, chartGranularity],
         queryFn: async () => {
             const params = new URLSearchParams()
             accountIds.forEach((id) => params.append("accounts", id))
+            params.append("granularity", chartGranularity)
             const res = await fetch(`/api/analytics?${params}`)
             if (!res.ok) throw new Error("获取趋势数据失败")
             return res.json()
@@ -206,18 +215,31 @@ export default function TrendsPage() {
                     <div className="flex items-center justify-between gap-4">
                         <div>
                             <CardTitle>{METRICS[chartMetric].label}趋势</CardTitle>
-                            <CardDescription>每日表现变化。</CardDescription>
+                            <CardDescription>按{TREND_GRANULARITIES.find((item) => item.value === chartGranularity)?.label}汇总的表现变化。</CardDescription>
                         </div>
-                        <div className="flex items-center bg-black/40 rounded-lg p-1 border border-white/10">
-                            {Object.entries(METRICS).map(([key, config]) => (
-                                <button
-                                    key={key}
-                                    onClick={() => setChartMetric(key as keyof typeof METRICS)}
-                                    className={`px-3 py-1.5 text-xs font-medium rounded-md transition-all ${chartMetric === key ? "bg-white/10 text-white shadow-sm" : "text-white/40 hover:text-white/80"}`}
-                                >
-                                    {config.label}
-                                </button>
-                            ))}
+                        <div className="flex flex-wrap items-center justify-end gap-2">
+                            <div className="flex items-center bg-black/40 rounded-lg p-1 border border-white/10">
+                                {TREND_GRANULARITIES.map((item) => (
+                                    <button
+                                        key={item.value}
+                                        onClick={() => setChartGranularity(item.value)}
+                                        className={`px-3 py-1.5 text-xs font-medium rounded-md transition-all ${chartGranularity === item.value ? "bg-white/10 text-white shadow-sm" : "text-white/40 hover:text-white/80"}`}
+                                    >
+                                        {item.label}
+                                    </button>
+                                ))}
+                            </div>
+                            <div className="flex items-center bg-black/40 rounded-lg p-1 border border-white/10">
+                                {Object.entries(METRICS).map(([key, config]) => (
+                                    <button
+                                        key={key}
+                                        onClick={() => setChartMetric(key as keyof typeof METRICS)}
+                                        className={`px-3 py-1.5 text-xs font-medium rounded-md transition-all ${chartMetric === key ? "bg-white/10 text-white shadow-sm" : "text-white/40 hover:text-white/80"}`}
+                                    >
+                                        {config.label}
+                                    </button>
+                                ))}
+                            </div>
                         </div>
                     </div>
                 </CardHeader>
@@ -227,6 +249,7 @@ export default function TrendsPage() {
                             dataKey={METRICS[chartMetric].key}
                             color={METRICS[chartMetric].color}
                             title={METRICS[chartMetric].label}
+                            granularity={chartGranularity}
                         />
                 </CardContent>
             </Card>

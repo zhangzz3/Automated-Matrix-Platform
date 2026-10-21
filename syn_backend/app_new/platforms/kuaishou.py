@@ -27,6 +27,7 @@ class KuaishouAdapter(PlatformAdapter):
         self.platform_name = "kuaishou"
         self.headless = config.get("headless", True) if config else True
         self.account_id = config.get("account_id") if config else None
+        self.proxy = config.get("proxy") if config else None
 
     async def get_qrcode(self) -> QRCodeData:
         """
@@ -40,13 +41,19 @@ class KuaishouAdapter(PlatformAdapter):
         try:
             # 创建浏览器会话
             playwright = await async_playwright().start()
+            launch_kwargs = {"args": ["--no-sandbox", "--disable-blink-features=AutomationControlled"]}
+            if self.proxy:
+                launch_kwargs["proxy"] = self.proxy
             browser, context, _, _ = await create_context_with_policy(
                 playwright,
                 platform=self.platform_name,
                 account_id=self.account_id,
                 headless=self.headless,
+                force_ephemeral=True,
+                disable_proxy=not bool(self.proxy),
+                ignore_policy_proxy=True,
                 base_context_opts={"viewport": {"width": 1280, "height": 800}},
-                launch_kwargs={"args": ["--no-sandbox", "--disable-blink-features=AutomationControlled"]},
+                launch_kwargs=launch_kwargs,
             )
             page = await context.new_page()
 

@@ -7,9 +7,10 @@ interface AnalyticsChartProps {
     dataKey?: string
     color?: string
     title?: string
+    granularity?: "day" | "week" | "month" | "year"
 }
 
-export function AnalyticsChart({ data, dataKey = "playCount", color = "#3b82f6", title = "数据" }: AnalyticsChartProps) {
+export function AnalyticsChart({ data, dataKey = "playCount", color = "#3b82f6", title = "数据", granularity = "day" }: AnalyticsChartProps) {
     const safeData = (data || []).filter((item) => {
         const dateValue = item?.date
         return typeof dateValue === "string" && dateValue.trim() && !Number.isNaN(Date.parse(dateValue))
@@ -43,6 +44,18 @@ export function AnalyticsChart({ data, dataKey = "playCount", color = "#3b82f6",
         return value.toLocaleString()
     }
 
+    const formatBucket = (value: unknown, long = false) => {
+        const date = new Date(String(value ?? ""))
+        if (Number.isNaN(date.getTime())) return ""
+        const year = date.getFullYear()
+        const month = date.getMonth() + 1
+        const day = date.getDate()
+        if (granularity === "year") return long ? `${year}年` : String(year)
+        if (granularity === "month") return long ? `${year}年${month}月` : `${year}/${month}`
+        if (granularity === "week") return long ? `${year}年${month}月${day}日所在周` : `${month}/${day}周`
+        return long ? `${year}年${month}月${day}日` : `${month}/${day}`
+    }
+
     return (
         <ResponsiveContainer width="100%" height={350}>
             <AreaChart
@@ -69,11 +82,7 @@ export function AnalyticsChart({ data, dataKey = "playCount", color = "#3b82f6",
                     tickLine={false}
                     axisLine={{ stroke: 'rgba(255,255,255,0.1)' }}
                     dy={8}
-                    tickFormatter={(value) => {
-                        const date = new Date(String(value ?? ""))
-                        if (Number.isNaN(date.getTime())) return ""
-                        return `${date.getMonth() + 1}/${date.getDate()}`
-                    }}
+                    tickFormatter={(value) => formatBucket(value)}
                 />
 
                 <YAxis
@@ -110,11 +119,7 @@ export function AnalyticsChart({ data, dataKey = "playCount", color = "#3b82f6",
                         formatValue(value),
                         title
                     ]}
-                    labelFormatter={(label) => {
-                        const date = new Date(String(label ?? ""))
-                        if (Number.isNaN(date.getTime())) return "日期未知"
-                        return `${date.getFullYear()}年${date.getMonth() + 1}月${date.getDate()}日`
-                    }}
+                    labelFormatter={(label) => formatBucket(label, true) || "日期未知"}
                 />
 
                 <Area

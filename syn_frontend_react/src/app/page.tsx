@@ -9,6 +9,10 @@ import {
   AlertTriangle,
   ArrowRight,
   BarChart3,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  ChevronUp,
   Users,
 } from "lucide-react"
 
@@ -23,6 +27,7 @@ import {
   CardTitle,
 } from "@/components/ui/card"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible"
 import { fetcher } from "@/lib/api"
 import { quickActions as fallbackQuickActions } from "@/lib/mock-data"
 import {
@@ -31,6 +36,7 @@ import {
   dashboardSchema,
   tasksResponseSchema,
 } from "@/lib/schemas"
+import type { TasksResponse } from "@/lib/schemas"
 import { formatBeijingDateTime } from "@/lib/time"
 import { PageHeader } from "@/components/layout/page-scaffold"
 
@@ -95,8 +101,13 @@ export default function DashboardPage() {
   const accountList: any[] = accounts?.data ?? []
   const quickActionData = publishMeta?.quickActions ?? fallbackQuickActions
   const recordedTasks = taskQueue?.data ?? dashboard?.data?.tasks ?? []
-  const errorTaskCount =
+  const warmupFailures: NonNullable<TasksResponse["warmupFailures"]> = taskQueue?.warmupFailures ?? []
+  const publishErrorCount =
     taskQueue?.summary?.error ?? recordedTasks.filter((task: any) => task.status === "error").length
+  const errorTaskCount = publishErrorCount + warmupFailures.length
+  const [alertPage, setAlertPage] = useState(1)
+  const [expandedAlertIds, setExpandedAlertIds] = useState<Set<string>>(() => new Set())
+  const alertsPerPage = 5
 
   const searchTerm = useMemo(
     () => (searchParams.get("q") ?? "").trim().toLowerCase(),
@@ -126,19 +137,50 @@ export default function DashboardPage() {
   )
 
   const filteredAlerts = useMemo(() => {
-    const alerts: Array<{ id: string | number; title: string; action: string }> = recordedTasks
+    const publishAlerts = recordedTasks
       .filter((task: any) => task.status === "error")
-      .slice(0, 5)
       .map((task: any) => ({
         id: task.id,
         title: `${task.platform} · ${task.account}`,
         action: task.result || "发布失败，请查看任务详情",
+        createdAt: task.createdAt,
+        source: task.source === "warmup" ? "warmup" : "publish",
       }))
+    const alerts = [
+      ...publishAlerts,
+      ...warmupFailures.map((failure) => ({
+        id: failure.id,
+        title: failure.title,
+        action: failure.result,
+        createdAt: failure.createdAt,
+        source: "warmup" as const,
+      })),
+    ].sort((left, right) => {
+      const leftTime = new Date(left.createdAt).getTime()
+      const rightTime = new Date(right.createdAt).getTime()
+      return (Number.isFinite(rightTime) ? rightTime : 0) - (Number.isFinite(leftTime) ? leftTime : 0)
+    })
+
     if (!hasSearch) return alerts
     return alerts.filter((alert) =>
       [alert.title, alert.action].some(matchesSearch)
     )
-  }, [recordedTasks, hasSearch, searchTerm])
+  }, [recordedTasks, warmupFailures, hasSearch, searchTerm])
+
+  const alertTotalPages = Math.max(1, Math.ceil(filteredAlerts.length / alertsPerPage))
+  const safeAlertPage = Math.min(alertPage, alertTotalPages)
+  const alertsToShow = useMemo(() => {
+    const start = (safeAlertPage - 1) * alertsPerPage
+    return filteredAlerts.slice(start, start + alertsPerPage)
+  }, [filteredAlerts, safeAlertPage])
+
+  useEffect(() => {
+    setAlertPage(1)
+  }, [searchTerm])
+
+  useEffect(() => {
+    if (alertPage > alertTotalPages) setAlertPage(alertTotalPages)
+  }, [alertPage, alertTotalPages])
 
   const filteredAccounts = useMemo(
     () =>
@@ -159,8 +201,6 @@ export default function DashboardPage() {
         : quickActionData,
     [quickActionData, hasSearch, searchTerm]
   )
-
-  const alertsToShow: any[] = filteredAlerts
 
   const statCards = useMemo(
     () => [
@@ -362,15 +402,69 @@ export default function DashboardPage() {
               </p>
             )}
             {alertsToShow.map((alert) => (
-              <div
+              <Collapsible
                 key={alert.id}
-                className="rounded-2xl border border-red-500/30 bg-red-500/10 p-4 text-sm text-red-100"
+                open={expandedAlertIds.has(String(alert.id))}
+                onOpenChange={(open) => {
+                  setExpandedAlertIds((current) => {
+                    const next = new Set(current)
+                    if (open) next.add(String(alert.id))
+                    else next.delete(String(alert.id))
+                    return next
+                  })
+                }}
+                className="rounded-2xl border border-red-500/30 bg-red-500/10 text-sm text-red-100"
               >
-                <p className="font-semibold">{alert.title}</p>
-                <p className="text-xs text-red-200">{alert.action}</p>
-              </div>
+                <CollapsibleTrigger asChild>
+                  <button className="flex w-full items-center justify-between gap-3 p-4 text-left" type="button">
+                    <span className="min-w-0">
+                      <span className="block truncate font-semibold">{alert.title}</span>
+                      <span className="mt-1 block text-xs text-red-200/70">
+                        {alert.source === "warmup" ? "养号任务失败" : "发布任务失败"} · {formatBeijingDateTime(alert.createdAt)}
+                      </span>
+                    </span>
+                    {expandedAlertIds.has(String(alert.id)) ? (
+                      <ChevronUp className="h-4 w-4 shrink-0 text-red-200" />
+                    ) : (
+                      <ChevronDown className="h-4 w-4 shrink-0 text-red-200" />
+                    )}
+                  </button>
+                </CollapsibleTrigger>
+                <CollapsibleContent className="border-t border-red-500/20 px-4 pb-4 pt-3">
+                  <p className="max-h-48 overflow-y-auto whitespace-pre-wrap break-words text-xs text-red-200">{alert.action}</p>
+                </CollapsibleContent>
+              </Collapsible>
             ))}
           </CardContent>
+          {filteredAlerts.length > 0 && (
+            <CardFooter className="justify-between border-t border-white/10 pt-4 text-xs text-white/60">
+              <span>第 {safeAlertPage} / {alertTotalPages} 页 · 共 {filteredAlerts.length} 条</span>
+              <div className="flex items-center gap-1">
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  className="h-8 w-8 text-white/70"
+                  onClick={() => setAlertPage((page) => Math.max(1, page - 1))}
+                  disabled={safeAlertPage <= 1}
+                  title="上一页"
+                  aria-label="上一页"
+                >
+                  <ChevronLeft className="h-4 w-4" />
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  className="h-8 w-8 text-white/70"
+                  onClick={() => setAlertPage((page) => Math.min(alertTotalPages, page + 1))}
+                  disabled={safeAlertPage >= alertTotalPages}
+                  title="下一页"
+                  aria-label="下一页"
+                >
+                  <ChevronRight className="h-4 w-4" />
+                </Button>
+              </div>
+            </CardFooter>
+          )}
         </Card>
 
         <Card className="space-y-4 border-white/10 bg-black text-white">

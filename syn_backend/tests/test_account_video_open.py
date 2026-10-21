@@ -22,9 +22,12 @@ from playwright_worker.client import PlaywrightWorkerClient, PlaywrightWorkerRes
 from playwright_worker.worker import (
     OpenCreatorCenterRequest,
     _classify_account_video_state,
+    _classify_bilibili_creator_login_state,
+    _classify_creator_login_state,
     _classify_douyin_creator_login_state,
     _classify_tiktok_login_state,
     _extract_public_ip,
+    _normalize_bilibili_storage_state,
     open_creator_center as worker_open_creator_center,
 )
 
@@ -231,6 +234,112 @@ class PlaywrightWorkerClientVideoOpenTests(unittest.IsolatedAsyncioTestCase):
         state, _ = await _classify_tiktok_login_state(page, context, page.url, 200)
 
         self.assertEqual(state, "logged_in")
+
+    async def test_creator_login_modal_marks_kuaishou_session_expired(self):
+        page = SimpleNamespace(
+            url="https://cp.kuaishou.com/profile",
+            evaluate=AsyncMock(return_value={
+                "login": True,
+                "verification": False,
+                "logged_in": False,
+                "body_length": 100,
+            }),
+        )
+        context = SimpleNamespace(cookies=AsyncMock(return_value=[{
+            "name": "passToken",
+            "value": "stale-cookie",
+            "domain": ".kuaishou.com",
+            "expires": -1,
+        }]))
+
+        state, _ = await _classify_creator_login_state(
+            "kuaishou", page, context, page.url, 200
+        )
+
+        self.assertEqual(state, "session_expired")
+
+    async def test_bilibili_navigation_api_confirms_logged_in(self):
+        page = SimpleNamespace(
+            url="https://member.bilibili.com/platform/home",
+            evaluate=AsyncMock(return_value={
+                "http_status": 200,
+                "body": {"code": 0, "data": {"isLogin": True}},
+            }),
+        )
+        context = SimpleNamespace(cookies=AsyncMock(return_value=[{
+            "name": "SESSDATA",
+            "value": "test",
+            "domain": ".bilibili.com",
+            "expires": -1,
+        }]))
+
+        state, _ = await _classify_bilibili_creator_login_state(page, context, 200)
+
+        self.assertEqual(state, "logged_in")
+
+    async def test_bilibili_biliup_cookie_state_is_normalized_for_playwright(self):
+        storage_state = _normalize_bilibili_storage_state({
+            "cookie_info": {
+                "cookies": [
+                    {"name": "SESSDATA", "value": "active-session"},
+                    {"name": "DedeUserID", "value": "100000001"},
+                ]
+            },
+            "token_info": {"user_id": "100000001"},
+        })
+
+        self.assertEqual(storage_state["origins"], [])
+        self.assertEqual(
+            [(cookie["name"], cookie["domain"], cookie["path"])
+            for cookie in storage_state["cookies"]],
+            [
+                ("SESSDATA", ".bilibili.com", "/"),
+                ("DedeUserID", ".bilibili.com", "/"),
+            ],
+        )
+
+    async def test_bilibili_navigation_api_marks_expired_session(self):
+        page = SimpleNamespace(
+            url="https://member.bilibili.com/platform/home",
+            evaluate=AsyncMock(return_value={
+                "http_status": 200,
+                "body": {"code": -101, "data": {"isLogin": False}},
+            }),
+        )
+        context = SimpleNamespace(cookies=AsyncMock(return_value=[{
+            "name": "SESSDATA",
+            "value": "stale-cookie",
+            "domain": ".bilibili.com",
+            "expires": -1,
+        }]))
+
+        state, _ = await _classify_bilibili_creator_login_state(page, context, 200)
+
+        self.assertEqual(state, "session_expired")
+
+    async def test_creator_requires_positive_login_marker(self):
+        page = SimpleNamespace(
+            url="https://creator.xiaohongshu.com/new/home",
+            evaluate=AsyncMock(return_value={
+                "login": False,
+                "verification": False,
+                "logged_in": False,
+                "body_length": 100,
+            }),
+            wait_for_timeout=AsyncMock(),
+        )
+        context = SimpleNamespace(cookies=AsyncMock(return_value=[{
+            "name": "web_session",
+            "value": "test",
+            "domain": ".xiaohongshu.com",
+            "expires": -1,
+        }]))
+
+        state, _ = await _classify_creator_login_state(
+            "xiaohongshu", page, context, page.url, 200
+        )
+
+        self.assertEqual(state, "error")
 
     async def test_douyin_creator_api_rejection_marks_session_expired(self):
         page = SimpleNamespace(

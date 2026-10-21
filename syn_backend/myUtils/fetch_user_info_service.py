@@ -113,10 +113,20 @@ async def fetch_user_info(platform: str, cookie_file: Path):
             f"[UserInfoFetch] Worker enrich: platform={platform_code} headless={bool(PLAYWRIGHT_HEADLESS)} url={worker_base_url}"
         )
 
-        async with httpx.AsyncClient(timeout=30.0) as client:
+        from myUtils.account_network import resolve_account_network
+        network = resolve_account_network(account_id, account_file=cookie_file, platform=platform_code)
+        async with httpx.AsyncClient(timeout=30.0, trust_env=False) as client:
+            payload = {
+                "platform": platform_code,
+                "storage_state": storage_state,
+                "headless": bool(PLAYWRIGHT_HEADLESS),
+                "account_id": network.get("account_id") or account_id,
+                "proxy": network.get("proxy"),
+                "disable_proxy": bool(network.get("disable_proxy", True)),
+            }
             resp = await client.post(
                 f"{worker_base_url}/account/enrich",
-                json={"platform": platform_code, "storage_state": storage_state, "headless": bool(PLAYWRIGHT_HEADLESS)},
+                json=payload,
             )
             resp.raise_for_status()
             payload = resp.json()

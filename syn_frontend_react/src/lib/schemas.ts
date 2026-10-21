@@ -205,6 +205,15 @@ export const tasksResponseSchema = z.object({
     pending: z.number(),
     total: z.number(),
   }).optional(),
+  warmupFailures: z.array(z.object({
+    id: z.string(),
+    title: z.string(),
+    platform: z.string(),
+    account: z.string(),
+    result: z.string(),
+    createdAt: z.string(),
+    source: z.literal("warmup"),
+  })).optional(),
   updatedAt: z.number().optional(),
 })
 

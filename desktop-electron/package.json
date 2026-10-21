@@ -1,6 +1,6 @@
 {
   "name": "shuzhi-automation-platform",
-  "version": "1.1.0",
+  "version": "1.2.1",
   "description": "数智自动化平台",
   "main": "src/main/index.js",
   "author": "数智AI",
@@ -11,6 +11,7 @@
     "build": "electron-builder --win --x64",
     "build:dir": "electron-builder --win --x64 --dir",
     "pack": "electron-builder --dir",
+    "test:updater": "node scripts/test-updater.js",
     "postinstall": "electron-builder install-app-deps"
   },
   "dependencies": {
@@ -208,6 +209,12 @@
       "deleteAppDataOnUninstall": false
     },
     "compression": "maximum",
+    "publish": [
+      {
+        "provider": "generic",
+        "url": "https://hglmprod.oss-cn-beijing.aliyuncs.com/ai_app"
+      }
+    ],
     "electronVersion": "39.2.7"
   }
 }

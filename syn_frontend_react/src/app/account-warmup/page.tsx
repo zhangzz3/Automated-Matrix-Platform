@@ -1,7 +1,7 @@
 "use client"
 
 import type { ReactNode } from "react"
-import { Suspense, useCallback, useEffect, useMemo, useState } from "react"
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { useSearchParams } from "next/navigation"
 import {
   ChevronLeft,
@@ -17,6 +17,7 @@ import {
   Search,
   ShieldCheck,
   Sparkles,
+  Square,
   Trash2,
   UserPlus,
   UserRoundCog,
@@ -45,7 +46,6 @@ import { Tabs, TabsContent } from "@/components/ui/tabs"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { Textarea } from "@/components/ui/textarea"
 import { useToast } from "@/components/ui/use-toast"
-import { backendBaseUrl } from "@/lib/env"
 import { cn } from "@/lib/utils"
 
 type WarmupRules = {
@@ -497,7 +497,7 @@ function personaToStageRules(persona: Persona): Record<StageRuleKey, StageRuleFo
 
 async function api<T>(path: string, options?: Parameters<typeof fetch>[1]): Promise<T> {
   const normalizedPath = path.replace(/^\/+/, "")
-  const response = await fetch(`${backendBaseUrl}/api/v1/account-warmup/${normalizedPath}`, {
+  const response = await fetch(`/api/v1/account-warmup/${normalizedPath}`, {
     ...options,
     headers: {
       "Content-Type": "application/json",
@@ -644,11 +644,15 @@ function AccountWarmupPageContent() {
   const activeContentTab = activeSection === "overview" ? "personas" : activeSection
   const pageCopy = warmupSectionLabels[activeSection]
   const [summary, setSummary] = useState<Summary | null>(null)
+  const [warmupConcurrencyInput, setWarmupConcurrencyInput] = useState("5")
+  const [savingWarmupConcurrency, setSavingWarmupConcurrency] = useState(false)
+  const warmupConcurrencyEditing = useRef(false)
   const [personas, setPersonas] = useState<Persona[]>([])
   const [accounts, setAccounts] = useState<WarmupAccount[]>([])
   const [bindings, setBindings] = useState<Binding[]>([])
   const [records, setRecords] = useState<WarmupRecord[]>([])
   const [loading, setLoading] = useState(false)
+  const [stopAllBusy, setStopAllBusy] = useState(false)
   const [form, setForm] = useState(defaultForm)
   const [stageRules, setStageRules] = useState<Record<StageRuleKey, StageRuleForm>>({
     douyin_1_3: cloneDefaultStageRule(),
@@ -661,6 +665,7 @@ function AccountWarmupPageContent() {
     tiktok_4_7: cloneDefaultStageRule("tiktok_4_7"),
   })
   const [bindingAccountIds, setBindingAccountIds] = useState<string[]>([])
+  const [bindingAccountSearch, setBindingAccountSearch] = useState("")
   const [bindingPersona, setBindingPersona] = useState("")
   const [bindingPage, setBindingPage] = useState(1)
   const [startBinding, setStartBinding] = useState("")
@@ -727,6 +732,9 @@ function AccountWarmupPageContent() {
         api<{ data: WarmupRecord[] }>("records"),
       ])
       setSummary(summaryRes.data)
+      if (!warmupConcurrencyEditing.current) {
+        setWarmupConcurrencyInput(String(summaryRes.data.warmup_concurrency ?? 5))
+      }
       setRecords(recordRes.data || [])
     } catch (error) {
       console.warn("刷新养号记录失败", error)
@@ -766,8 +774,35 @@ function AccountWarmupPageContent() {
     () => bindings.filter((item) => selectedStartBindingIds.includes(item.id)),
     [bindings, selectedStartBindingIds],
   )
+
+  const saveWarmupConcurrency = async () => {
+    const maxConcurrency = Number(warmupConcurrencyInput)
+    if (!Number.isInteger(maxConcurrency) || maxConcurrency < 1 || maxConcurrency > 20) {
+      toast({ title: "并发数量无效", description: "请输入 1 到 20 之间的整数", variant: "destructive" })
+      return
+    }
+    setSavingWarmupConcurrency(true)
+    try {
+      const response = await api<{ data: { warmup_concurrency: number } }>("queue-config", {
+        method: "PUT",
+        body: JSON.stringify({ max_concurrency: maxConcurrency }),
+      })
+      setSummary((current) => current ? { ...current, warmup_concurrency: response.data.warmup_concurrency } : current)
+      setWarmupConcurrencyInput(String(response.data.warmup_concurrency))
+      warmupConcurrencyEditing.current = false
+      toast({ title: "并发数量已保存", description: `养号队列上限为 ${response.data.warmup_concurrency} 个账号` })
+    } catch (error) {
+      toast({ title: "保存并发数量失败", description: error instanceof Error ? error.message : String(error), variant: "destructive" })
+    } finally {
+      setSavingWarmupConcurrency(false)
+    }
+  }
   const runningAccountIds = useMemo(
     () => new Set(records.filter((record) => record.status === "running" || isQueuedRecord(record)).map((record) => record.account_id)),
+    [records],
+  )
+  const activeWarmupCount = useMemo(
+    () => records.filter((record) => record.status === "running" || isQueuedRecord(record)).length,
     [records],
   )
   const startableBindings = useMemo(
@@ -870,16 +905,23 @@ function AccountWarmupPageContent() {
     () => accounts.filter((account) => !bindingByAccountId.has(account.account_id)),
     [accounts, bindingByAccountId],
   )
+  const filteredUnboundAccounts = useMemo(() => {
+    const keyword = bindingAccountSearch.trim().toLowerCase()
+    if (!keyword) return unboundAccounts
+    return unboundAccounts.filter((account) =>
+      [account.name, account.note].some((value) => String(value || "").toLowerCase().includes(keyword)),
+    )
+  }, [bindingAccountSearch, unboundAccounts])
 
   const groupedUnboundAccounts = useMemo(() => {
     const map: Record<string, WarmupAccount[]> = {}
-    for (const acc of unboundAccounts) {
+    for (const acc of filteredUnboundAccounts) {
       const p = acc.platform || "other"
       if (!map[p]) map[p] = []
       map[p].push(acc)
     }
     return Object.entries(map).sort(([a], [b]) => a.localeCompare(b))
-  }, [unboundAccounts])
+  }, [filteredUnboundAccounts])
 
   const filteredStartBindings = useMemo(() => {
     const keyword = startBindingSearch.trim().toLowerCase()
@@ -1168,6 +1210,37 @@ function AccountWarmupPageContent() {
         description: error instanceof Error ? error.message : String(error),
         variant: "destructive",
       })
+    }
+  }
+
+  const cancelAllRecords = async () => {
+    if (activeWarmupCount === 0) {
+      toast({ title: "当前没有运行中的养号任务" })
+      return
+    }
+    if (
+      !(await confirm({
+        title: "确认停止全部养号操作",
+        description: `将停止 ${activeWarmupCount} 个运行中或排队中的养号任务，历史已完成记录不会删除。`,
+        confirmText: "停止全部",
+        destructive: true,
+      }))
+    ) {
+      return
+    }
+    setStopAllBusy(true)
+    try {
+      const result = await api<{ data?: { cancelled_count?: number } }>("records/cancel-all", { method: "POST" })
+      toast({ title: `已停止 ${result.data?.cancelled_count ?? activeWarmupCount} 个养号任务` })
+      await loadAll()
+    } catch (error) {
+      toast({
+        title: "停止全部养号失败",
+        description: error instanceof Error ? error.message : String(error),
+        variant: "destructive",
+      })
+    } finally {
+      setStopAllBusy(false)
     }
   }
 
@@ -1550,6 +1623,18 @@ function AccountWarmupPageContent() {
                         </Button>
                       </div>
                     </div>
+                    <div className="border-b border-white/10 p-2">
+                      <div className="relative">
+                        <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-white/35" />
+                        <Input
+                          value={bindingAccountSearch}
+                          onChange={(event) => setBindingAccountSearch(event.target.value)}
+                          placeholder="搜索账号名称或备注"
+                          className="h-9 pl-9"
+                          aria-label="搜索关联账号"
+                        />
+                      </div>
+                    </div>
                     <div className="max-h-64 divide-y divide-white/10 overflow-auto">
                       {groupedUnboundAccounts.map(([platform, accs]) => (
                         <div key={platform}>
@@ -1579,10 +1664,11 @@ function AccountWarmupPageContent() {
                                     )
                                   }}
                                 />
-                                <div className="min-w-0 flex-1">
-                                  <div className="truncate font-medium text-white">{account.name}</div>
-                                  <div className="truncate text-xs text-white/45">{account.user_id || account.account_id}</div>
-                                </div>
+                                  <div className="min-w-0 flex-1">
+                                    <div className="truncate font-medium text-white">{account.name}</div>
+                                    <div className="truncate text-xs text-white/45">{account.user_id || account.account_id}</div>
+                                    {account.note && <div className="truncate text-xs text-white/35">备注：{account.note}</div>}
+                                  </div>
                                 {existingBinding && (
                                   <Badge variant="outline" className="border-white/10 text-white/55">
                                     已关联 {existingBinding.persona_name}
@@ -1594,6 +1680,9 @@ function AccountWarmupPageContent() {
                         </div>
                       ))}
                       {unboundAccounts.length === 0 && <div className="px-3 py-8 text-center text-sm text-white/45">暂无可关联账号</div>}
+                      {unboundAccounts.length > 0 && filteredUnboundAccounts.length === 0 && (
+                        <div className="px-3 py-8 text-center text-sm text-white/45">没有匹配的账号</div>
+                      )}
                     </div>
                   </div>
                 </Field>
@@ -1629,6 +1718,7 @@ function AccountWarmupPageContent() {
                     <TableRow>
                       <TableHead>平台</TableHead>
                       <TableHead>账号</TableHead>
+                      <TableHead>账号备注</TableHead>
                       <TableHead>关联人设</TableHead>
                       <TableHead>关键词</TableHead>
                       <TableHead>创建时间</TableHead>
@@ -1644,6 +1734,9 @@ function AccountWarmupPageContent() {
                           </Badge>
                         </TableCell>
                         <TableCell className="font-medium text-white">{binding.account?.name || binding.account_name}</TableCell>
+                        <TableCell className="max-w-[220px] truncate text-white/60" title={binding.account?.note || ""}>
+                          {binding.account?.note || "-"}
+                        </TableCell>
                         <TableCell>{binding.persona?.name || binding.persona_name}</TableCell>
                         <TableCell className="max-w-[320px] truncate text-white/60">
                           {firstText(binding.persona?.rules?.copy_library?.search_keywords)}
@@ -1658,7 +1751,7 @@ function AccountWarmupPageContent() {
                     ))}
                     {bindings.length === 0 && (
                       <TableRow>
-                        <TableCell colSpan={6} className="py-10 text-center text-white/45">
+                        <TableCell colSpan={7} className="py-10 text-center text-white/45">
                           暂无关联，请先选择账号和人设
                         </TableCell>
                       </TableRow>
@@ -1708,7 +1801,7 @@ function AccountWarmupPageContent() {
                 <CardDescription>选择账号后，系统会按人设关键词、阶段时长和账号记录自动匹配策略</CardDescription>
               </CardHeader>
               <CardContent>
-                <div className="grid gap-4 xl:grid-cols-[minmax(420px,1fr)_220px] xl:items-end">
+                <div className="grid gap-4 xl:grid-cols-[minmax(420px,1fr)_220px_220px] xl:items-end">
                   <Field label="账号关联">
                     <div className="flex min-h-[76px] items-center justify-between gap-3 rounded-md border border-white/10 bg-white/[0.03] px-4 py-3">
                       <div className="min-w-0">
@@ -1726,10 +1819,39 @@ function AccountWarmupPageContent() {
                       </Button>
                     </div>
                   </Field>
-                  <Button onClick={startRecord} className="w-full gap-2">
-                    <Play className="h-4 w-4" />
-                    批量开始自动辅助
-                  </Button>
+                  <Field label="同时运行账号数">
+                    <div className="flex min-h-[76px] items-center gap-2 rounded-md border border-white/10 bg-white/[0.03] px-3 py-3">
+                      <Input
+                        type="number"
+                        min={1}
+                        max={20}
+                        step={1}
+                        value={warmupConcurrencyInput}
+                        onFocus={() => { warmupConcurrencyEditing.current = true }}
+                        onChange={(event) => setWarmupConcurrencyInput(event.target.value)}
+                        aria-label="养号并发数量"
+                      />
+                      <Button type="button" variant="outline" onClick={() => void saveWarmupConcurrency()} disabled={savingWarmupConcurrency}>
+                        {savingWarmupConcurrency ? "保存中..." : "确定"}
+                      </Button>
+                    </div>
+                  </Field>
+                  <div className="flex flex-col gap-2">
+                    <Button onClick={startRecord} className="w-full gap-2">
+                      <Play className="h-4 w-4" />
+                      批量开始自动辅助
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="destructive"
+                      className="w-full gap-2"
+                      onClick={() => void cancelAllRecords()}
+                      disabled={stopAllBusy || activeWarmupCount === 0}
+                    >
+                      <Square className="h-4 w-4" />
+                      {stopAllBusy ? "停止中..." : `停止全部养号${activeWarmupCount > 0 ? `（${activeWarmupCount}）` : ""}`}
+                    </Button>
+                  </div>
                 </div>
               </CardContent>
             </Card>

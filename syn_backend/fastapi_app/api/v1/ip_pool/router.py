@@ -7,7 +7,7 @@ from pydantic import BaseModel
 
 from fastapi_app.models.ip_pool import (
     ProxyIP, IPStatus, IPSourceType, AddIPRequest, 
-    BindAccountRequest, IPStatsResponse, IPProtocol
+    BindAccountRequest, IPStatsResponse, IPProtocol, UpdateIPNoteRequest
 )
 from fastapi_app.services.ip_pool_service import get_ip_pool_service, IPPoolService
 from fastapi_app.services.qingguo_service import qingguo_service
@@ -128,6 +128,18 @@ async def add_ip(
     except Exception as e:
         logger.error(f"添加IP失败: {e}")
         raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.patch("/{ip_id}/note")
+async def update_ip_note(
+    ip_id: str,
+    request: UpdateIPNoteRequest,
+    service: IPPoolService = Depends(get_ip_pool_service),
+):
+    ip = service.update_ip_note(ip_id, request.note)
+    if not ip:
+        raise HTTPException(status_code=404, detail="IP不存在")
+    return {"status": "success", "result": {"success": True, "ip": _public_ip(ip)}}
 
 
 @router.delete("/{ip_id}")

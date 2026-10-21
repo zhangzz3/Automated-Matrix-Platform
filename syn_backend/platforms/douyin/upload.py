@@ -3,6 +3,7 @@
 """
 import os
 import asyncio
+import os
 import time
 import logging
 import re
@@ -381,6 +382,13 @@ class DouyinUpload(BasePlatform):
                 if proxy:
                     browser_options['proxy'] = proxy
                     logger.info(f"[DouyinUpload] 使用代理: {proxy.get('server', 'unknown')}")
+                else:
+                    browser_options["env"] = {
+                        str(name): str(value)
+                        for name, value in os.environ.items()
+                        if str(name).lower() not in {"http_proxy", "https_proxy", "all_proxy"}
+                    }
+                    browser_options.setdefault("args", []).extend(["--no-proxy-server", "--proxy-bypass-list=*"])
 
                 browser = await playwright.chromium.launch(**browser_options)
                 context = await browser.new_context(**build_context_options(storage_state=account_file))

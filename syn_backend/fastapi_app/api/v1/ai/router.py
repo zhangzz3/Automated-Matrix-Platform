@@ -1687,9 +1687,9 @@ async def test_model_connection(request: TestConnectionRequest):
                                 "model_available": model_available,
                                 "note": "语音识别需要实际音频文件才能完全测试"
                             }
-                        elif response.status_code == 401:
+                        elif response.status_code in {401, 403}:
                             raise HTTPException(
-                                status_code=401,
+                                status_code=response.status_code,
                                 detail="接口密钥无效，请检查"
                             )
                         else:
@@ -1797,9 +1797,9 @@ async def test_model_connection(request: TestConnectionRequest):
                                 "provider": "Runway",
                                 "note": "API Key 已验证。视频生成需要实际请求且可能需要1-5分钟"
                             }
-                        elif response.status_code == 401:
+                        elif response.status_code in {401, 403}:
                             raise HTTPException(
-                                status_code=401,
+                                status_code=response.status_code,
                                 detail="Runway 接口密钥无效"
                             )
                     else:
@@ -1823,7 +1823,14 @@ async def test_model_connection(request: TestConnectionRequest):
                 detail=f"不支持的 service_type: {request.service_type}"
             )
 
-    except HTTPException:
+    except HTTPException as exc:
+        # These failures come from the provider tested above, not system login.
+        # Do not forward its 401/403 as our application's authentication status.
+        if exc.status_code in {401, 403}:
+            raise HTTPException(
+                status_code=502,
+                detail=f"模型提供商鉴权失败（HTTP {exc.status_code}）：{exc.detail}",
+            ) from exc
         raise
     except httpx.TimeoutException:
         raise HTTPException(

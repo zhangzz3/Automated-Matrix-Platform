@@ -303,6 +303,9 @@ def get_analytics_videos(
         return videos
 
 
+CHART_GRANULARITIES = {"day", "week", "month", "year"}
+
+
 def get_chart_data(
     db_path: Path,
     start_date: Optional[str] = None,
@@ -310,32 +313,67 @@ def get_chart_data(
     days: int = 7,
     platforms: Optional[List[str]] = None,
     account_ids: Optional[List[str]] = None,
+    granularity: str = "day",
 ) -> List[Dict]:
-    """Get chart data for trend visualization"""
+    """Get chart data grouped by a unique calendar day, week, month, or year."""
+    normalized_granularity = str(granularity or "day").strip().lower()
+    if normalized_granularity not in CHART_GRANULARITIES:
+        normalized_granularity = "day"
+
+    # publish_date may contain either a date or a full timestamp. Grouping by
+    # the raw value creates multiple chart points for the same visible day.
+    event_date = """
+        COALESCE(
+            NULLIF(substr(publish_date, 1, 10), ''),
+            NULLIF(substr(collected_at, 1, 10), ''),
+            NULLIF(substr(last_updated, 1, 10), ''),
+            date('now')
+        )
+    """
+    bucket_expressions = {
+        "day": "event_date",
+        # Monday is the first day of a week. The label returned is the week's
+        # start date, keeping every bucket stable and unambiguous.
+        "week": "date(event_date, '-' || ((CAST(strftime('%w', event_date) AS INTEGER) + 6) % 7) || ' days')",
+        "month": "substr(event_date, 1, 7) || '-01'",
+        "year": "substr(event_date, 1, 4) || '-01-01'",
+    }
+    bucket_expression = bucket_expressions[normalized_granularity]
+
     with sqlite3.connect(db_path) as conn:
         cursor = conn.cursor()
 
-        # Build filter clause
-        # Note: we pass None for platform single arg, but pass the lists
+        # Apply date filters after normalizing the timestamp to a calendar day,
+        # so an end date includes every record from that day.
         where_clause, params = _build_filter_clause(
-            start_date, end_date, None, platforms, account_ids
+            None, None, None, platforms, account_ids
         )
+        if start_date:
+            where_clause += f" AND ({event_date}) >= ?"
+            params.append(start_date)
+        if end_date:
+            where_clause += f" AND ({event_date}) <= ?"
+            params.append(end_date)
         
         cursor.execute(f"""
-            SELECT 
-                COALESCE(
-                    NULLIF(publish_date, ''),
-                    substr(NULLIF(collected_at, ''), 1, 10),
-                    substr(NULLIF(last_updated, ''), 1, 10),
-                    date('now')
-                ) as date,
-                SUM(play_count) as playCount,
-                SUM(like_count) as likeCount,
-                SUM(comment_count) as commentCount,
-                SUM(collect_count) as collectCount
-            FROM video_analytics
-            {where_clause}
-            GROUP BY date
+            WITH dated_metrics AS (
+                SELECT
+                    ({event_date}) AS event_date,
+                    play_count,
+                    like_count,
+                    comment_count,
+                    collect_count
+                FROM video_analytics
+                {where_clause}
+            )
+            SELECT
+                {bucket_expression} AS date,
+                SUM(play_count) AS playCount,
+                SUM(like_count) AS likeCount,
+                SUM(comment_count) AS commentCount,
+                SUM(collect_count) AS collectCount
+            FROM dated_metrics
+            GROUP BY {bucket_expression}
             ORDER BY date ASC
         """, params)
         

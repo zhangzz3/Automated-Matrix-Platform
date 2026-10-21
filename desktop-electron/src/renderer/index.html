@@ -797,6 +797,13 @@
             background: rgba(255, 255, 255, 0.12);
         }
 
+        .settings-update-status {
+            margin-top: 6px;
+            font-size: 11px;
+            color: var(--text-muted);
+            line-height: 1.45;
+        }
+
         .settings-overlay {
             position: fixed;
             inset: 0;
@@ -995,6 +1002,19 @@
                     </div>
                     <div class="settings-item-action">
                         <button class="settings-btn-small settings-btn-danger">停止</button>
+                    </div>
+                </div>
+            </div>
+
+            <div class="settings-section">
+                <div class="settings-section-title">版本更新</div>
+                <div class="settings-item" id="settings-updater-item" onclick="handleUpdaterAction()">
+                    <div class="settings-item-info">
+                        <div class="settings-item-label">检查系统更新</div>
+                        <div class="settings-update-status" id="settings-updater-status">正在读取更新状态...</div>
+                    </div>
+                    <div class="settings-item-action">
+                        <button class="settings-btn-small settings-btn-primary" id="settings-updater-btn" type="button">检查</button>
                     </div>
                 </div>
             </div>

@@ -31,6 +31,7 @@ if sys.platform == "win32":
 
 LOG_MAX_BYTES = 50 * 1024 * 1024
 LOG_BACKUP_COUNT = 3
+SUPERVISOR_PORT = 7002
 
 _SUPERVISOR_DIR = Path(__file__).resolve().parent
 if str(_SUPERVISOR_DIR) not in sys.path:
@@ -223,8 +224,16 @@ class ProcessManager:
 
 
 class Supervisor:
+    HEALTH_FAILURE_THRESHOLD = 3
+    # Browser startup and disk contention can temporarily stall the API. A
+    # failed probe is not evidence that its live process tree should be killed.
+    HEALTH_RESTART_GRACE_SECONDS = 120.0
+    HEALTH_CONFIRM_TIMEOUT_SECONDS = 10.0
+
     def __init__(self) -> None:
         self.manager = ProcessManager()
+        self.lifecycle_lock = threading.RLock()
+        self._health_failure_started: Dict[str, Tuple[object, float]] = {}
         self.service_ports = {
             "backend": self._read_env_port(("BACKEND_PORT", "SYN_BACKEND_PORT"), 7000),
             "playwright-worker": self._read_env_port(("PLAYWRIGHT_WORKER_PORT", "SYN_PLAYWRIGHT_WORKER_PORT"), 7001),
@@ -432,7 +441,10 @@ class Supervisor:
     def _can_bind_port(self, port: int, host: str = "127.0.0.1") -> bool:
         try:
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                # SO_REUSEADDR can allow a second bind on Windows even though
+                # the real service cannot listen on this occupied address.
+                if sys.platform == "win32":
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
                 sock.bind((host, port))
             return True
         except OSError:
@@ -478,12 +490,12 @@ class Supervisor:
         return resolved_port
 
     def _refresh_dynamic_service_ports(self) -> None:
-        reserved_ports: set[int] = set()
+        reserved_ports: set[int] = {SUPERVISOR_PORT}
         for service_name in ("backend", "playwright-worker"):
             reserved_ports.add(self._resolve_dynamic_service_port(service_name, reserved_ports))
 
     def _get_reserved_dynamic_ports(self, current_name: str) -> set[int]:
-        reserved_ports: set[int] = set()
+        reserved_ports: set[int] = {SUPERVISOR_PORT}
         for service_name in ("backend", "playwright-worker"):
             if service_name == current_name:
                 continue
@@ -690,29 +702,50 @@ class Supervisor:
         env = dict(base_env or self.build_env())
         if name == "backend":
             env["PORT"] = str(self.service_ports["backend"])
-        elif name in {"playwright-worker", "celery-worker"}:
+            env["BACKEND_PORT"] = env["PORT"]
+            env["SYN_BACKEND_PORT"] = env["PORT"]
+        elif name == "playwright-worker":
+            env.pop("PORT", None)
+            env["PLAYWRIGHT_WORKER_PORT"] = str(self.service_ports[name])
+        elif name == "celery-worker":
             env.pop("PORT", None)
         return env
 
-    def _http_ok(self, url: str, timeout: float = 2.0) -> bool:
+    def _http_ok(self, url: str, timeout: float = 2.0, service: str = "") -> bool:
+        started = time.monotonic()
         try:
             request = urllib.request.Request(url, method="GET")
             with urllib.request.urlopen(request, timeout=timeout) as response:
-                return 200 <= getattr(response, "status", 0) < 500
-        except Exception:
+                if not 200 <= getattr(response, "status", 0) < 300:
+                    raise ValueError(f"unexpected HTTP status {response.status}")
+                payload = json.loads(response.read())
+                if service == "backend":
+                    valid = payload.get("status") == "healthy" and bool(payload.get("version"))
+                elif service == "playwright-worker":
+                    valid = payload.get("status") == "ok" and payload.get("service") == service
+                else:
+                    valid = True
+                if not valid:
+                    raise ValueError("unexpected health response identity")
+                return True
+        except Exception as exc:
+            logger.warning(
+                "%s health probe failed: url=%s elapsed=%.2fs timeout=%.1fs reason=%s: %s",
+                service or "HTTP", url, time.monotonic() - started, timeout,
+                type(exc).__name__, exc,
+            )
             return False
 
-    def _is_service_ready(self, name: str) -> bool:
+    def _is_service_ready(self, name: str, timeout: float = 2.0) -> bool:
         if not self.manager.is_running(name):
             return False
 
-        if name == "backend":
-            port = self.service_ports["backend"]
-            return self.is_port_in_use(port) and self._http_ok(f"http://127.0.0.1:{port}/health")
-
-        if name == "playwright-worker":
-            port = self.service_ports["playwright-worker"]
-            return self.is_port_in_use(port) and self._http_ok(f"http://127.0.0.1:{port}/health")
+        if name in {"backend", "playwright-worker"}:
+            port = self.service_ports[name]
+            if not self.is_port_in_use(port):
+                logger.warning("%s health probe failed: port=%s is not listening", name, port)
+                return False
+            return self._http_ok(f"http://127.0.0.1:{port}/health", timeout=timeout, service=name)
 
         return True
 
@@ -728,6 +761,10 @@ class Supervisor:
         return self._is_service_ready(name)
 
     def start_named_service(self, name: str, env: Optional[Dict[str, str]] = None) -> bool:
+        with self.lifecycle_lock:
+            return self._start_named_service_locked(name, env)
+
+    def _start_named_service_locked(self, name: str, env: Optional[Dict[str, str]] = None) -> bool:
         if not self.can_start_service(name):
             return False
         try:
@@ -810,17 +847,14 @@ class Supervisor:
         managed_running = self.manager.is_running(name)
         health_checked = name in {"backend", "playwright-worker"}
         managed_healthy = self._is_service_ready(name) if managed_running and health_checked else managed_running
-        external_running = self.is_external_running(name)
+        external_running = False
         service_port = self.service_ports.get(name)
 
         if not managed_running and service_port:
-            port_open = self.is_port_in_use(service_port)
-            if port_open and not external_running:
-                external_running = True
-                self.mark_external_service(name, True)
-            elif external_running and not port_open:
-                external_running = False
-                self.mark_external_service(name, False)
+            external_running = self.is_port_in_use(service_port) and self._http_ok(
+                f"http://127.0.0.1:{service_port}/health", service=name
+            )
+        self.mark_external_service(name, external_running)
 
         pid = proc.pid if managed_running and proc else None
 
@@ -913,6 +947,10 @@ class Supervisor:
         logger.warning("Redis did not open port 6379 within 2 seconds")
 
     def start_services(self) -> None:
+        with self.lifecycle_lock:
+            self._start_services_locked()
+
+    def _start_services_locked(self) -> None:
         logger.info("=" * 60)
         logger.info("   数智自动化平台 Supervisor Start")
         logger.info("=" * 60)
@@ -935,44 +973,88 @@ class Supervisor:
         logger.info("All services started")
         logger.info("=" * 60)
 
+    def stop_all(self) -> None:
+        with self.lifecycle_lock:
+            self.manager.stop_all()
+
+    def restart_service(self, name: str) -> bool:
+        with self.lifecycle_lock:
+            if self.manager.is_running(name):
+                self.manager.stop_process(name)
+            return self.start_named_service(name)
+
     def monitor_loop(self) -> None:
         logger.info("Starting supervisor monitor loop...")
         health_failures: Dict[str, int] = {"backend": 0, "playwright-worker": 0}
         try:
             while not self.manager.should_stop:
                 time.sleep(5)
-                for name, proc in list(self.manager.processes.items()):
-                    if proc.poll() is not None:
-                        logger.warning("%s exited with code %s", name, proc.returncode)
-                        self.manager.stop_process(name)
-                        if name in {"backend", "playwright-worker", "celery-worker"}:
-                            logger.info("Restarting exited service: %s", name)
-                            self.start_named_service(name)
-                        continue
-
-                    if name not in health_failures:
-                        continue
-                    if self._is_service_ready(name):
-                        health_failures[name] = 0
-                        continue
-
-                    health_failures[name] += 1
-                    logger.warning(
-                        "%s health check failed (%s/3)",
-                        name,
-                        health_failures[name],
-                    )
-                    if health_failures[name] < 3:
-                        continue
-
-                    logger.warning("Restarting unhealthy service: %s", name)
-                    self.manager.stop_process(name)
-                    self.start_named_service(name)
-                    health_failures[name] = 0
+                with self.lifecycle_lock:
+                    self._monitor_services_once(health_failures)
         except KeyboardInterrupt:
             logger.info("Supervisor interrupted.")
         finally:
-            self.manager.stop_all()
+            self.stop_all()
+
+    def _monitor_services_once(self, health_failures: Dict[str, int]) -> None:
+        for name, proc in list(self.manager.processes.items()):
+            previous = self._health_failure_started.get(name)
+            if previous is not None and previous[0] is not proc:
+                # An explicit restart must not transfer the old process's
+                # failure window to its replacement.
+                self._health_failure_started.pop(name, None)
+                health_failures[name] = 0
+            if proc.poll() is not None:
+                self._health_failure_started.pop(name, None)
+                health_failures[name] = 0
+                logger.warning("%s exited with code %s", name, proc.returncode)
+                self.manager.stop_process(name)
+                if name in {"backend", "playwright-worker", "celery-worker"}:
+                    logger.info("Restarting exited service: %s", name)
+                    self.start_named_service(name)
+                continue
+
+            if name not in health_failures:
+                continue
+            if self._is_service_ready(name):
+                if health_failures[name]:
+                    logger.info("%s health recovered; process preserved (PID: %s)", name, proc.pid)
+                health_failures[name] = 0
+                self._health_failure_started.pop(name, None)
+                continue
+
+            now = time.monotonic()
+            _, first_failure = self._health_failure_started.setdefault(name, (proc, now))
+            unhealthy_seconds = now - first_failure
+            health_failures[name] += 1
+            logger.warning(
+                "%s health check failed: consecutive=%s unhealthy=%.1fs grace=%.1fs PID=%s",
+                name, health_failures[name], unhealthy_seconds,
+                self.HEALTH_RESTART_GRACE_SECONDS, proc.pid,
+            )
+            if (
+                health_failures[name] < self.HEALTH_FAILURE_THRESHOLD
+                or unhealthy_seconds < self.HEALTH_RESTART_GRACE_SECONDS
+            ):
+                continue
+
+            # Before any destructive recovery, give a live but slow API one
+            # longer probe. Permanent hangs still recover after a bounded wait.
+            if self._is_service_ready(name, timeout=self.HEALTH_CONFIRM_TIMEOUT_SECONDS):
+                logger.info("%s health recovered on confirmation; process preserved (PID: %s)", name, proc.pid)
+                health_failures[name] = 0
+                self._health_failure_started.pop(name, None)
+                continue
+
+            logger.error(
+                "Restarting persistently unhealthy service: %s PID=%s after %.1fs; "
+                "confirmation failed, active browser tasks may be interrupted",
+                name, proc.pid, time.monotonic() - first_failure,
+            )
+            self.manager.stop_process(name)
+            self.start_named_service(name)
+            health_failures[name] = 0
+            self._health_failure_started.pop(name, None)
 
     def start_all(self) -> None:
         self.start_services()
@@ -981,8 +1063,9 @@ class Supervisor:
         try:
             from api_server import SupervisorHTTPServer
 
-            self.api_server = SupervisorHTTPServer(self, port=7002)
-            self.api_server.start()
+            self.api_server = SupervisorHTTPServer(self, port=SUPERVISOR_PORT)
+            if not self.api_server.start():
+                raise RuntimeError("Supervisor control port is unavailable")
             self.start_services()
             self.monitor_loop()
         except Exception as exc:
@@ -990,7 +1073,7 @@ class Supervisor:
         finally:
             if hasattr(self, "api_server"):
                 self.api_server.stop()
-            self.manager.stop_all()
+            self.stop_all()
 
 
 def main() -> None:

@@ -42,6 +42,104 @@ router = APIRouter(prefix="/auth", tags=["鐧诲綍璁よ瘉"])
 login_sessions: Dict[str, dict] = {}
 
 
+def _login_platform_key(platform: PlatformType | str) -> str:
+    """Map login aliases to the account/IP-pool platform keys."""
+    value = getattr(platform, "value", platform)
+    normalized = str(value or "").strip().lower()
+    return "channels" if normalized == "tencent" else normalized
+
+
+LOCAL_DIRECT_LOGIN_PROXY = "__local_direct__"
+
+
+async def _prepare_login_proxy(ip_id: Optional[str]) -> Optional[Dict[str, Any]]:
+    """Validate a user-selected proxy before any login browser is opened."""
+    selected_id = str(ip_id or "").strip()
+    if selected_id == LOCAL_DIRECT_LOGIN_PROXY:
+        logger.info("[Login] Local direct connection selected for login test; no IP binding will be created")
+        return None
+    if not selected_id:
+        return None
+
+    from fastapi_app.models.ip_pool import IPProtocol, IPStatus
+    from fastapi_app.services.ip_pool_service import get_ip_pool_service
+
+    service = get_ip_pool_service()
+    ip = service.get_ip(selected_id)
+    if not ip:
+        raise ValueError("所选登录代理不存在，请刷新后重试")
+
+    protocol = str(getattr(ip.protocol, "value", ip.protocol) or "").lower()
+    status = str(getattr(ip.status, "value", ip.status) or "").lower()
+    if protocol == IPProtocol.DIRECT.value:
+        raise ValueError("登录代理必须选择可用代理节点，不能选择本机直连")
+    if status not in {IPStatus.AVAILABLE.value, IPStatus.IN_USE.value}:
+        raise ValueError(f"所选登录代理当前状态为“{status}”，请先检测或更换代理")
+    if len(ip.bound_account_ids) >= ip.max_bindings:
+        raise ValueError(f"所选登录代理已达到绑定上限（{ip.max_bindings}）")
+
+    healthy = await service.check_ip_health(ip)
+    service.update_ip_status(ip.id, IPStatus.AVAILABLE if healthy else IPStatus.FAILED)
+    if not healthy:
+        raise ValueError("所选登录代理检测失败，未启动登录浏览器")
+
+    proxy = service.get_playwright_proxy_config(ip)
+    if not proxy or not str(proxy.get("server") or "").strip():
+        raise ValueError("所选登录代理配置不完整")
+    return {"id": ip.id, "proxy": proxy}
+
+
+def _resolve_persisted_account_id(session: Dict[str, Any], user_info: Dict[str, Any]) -> str:
+    """Find the final account id because duplicate-login handling may reuse one."""
+    requested_id = str(session.get("account_id") or "").strip()
+    user_id = str((user_info or {}).get("user_id") or "").strip()
+    platform = _login_platform_key(session.get("platform"))
+    try:
+        from myUtils.cookie_manager import cookie_manager
+
+        for account in cookie_manager.list_flat_accounts():
+            if (
+                str(account.get("platform") or "").strip().lower() == platform
+                and user_id
+                and str(account.get("user_id") or "").strip() == user_id
+            ):
+                return str(account.get("account_id") or account.get("id") or requested_id).strip()
+        if cookie_manager.get_account_by_id(requested_id):
+            return requested_id
+    except Exception as exc:
+        logger.warning(f"[Login] Resolve persisted account for proxy binding failed: {exc}")
+    return requested_id
+
+
+def _bind_login_proxy_after_success(session: Dict[str, Any], user_info: Dict[str, Any]) -> Optional[Dict[str, str]]:
+    """Bind the selected proxy only after the platform login has been persisted."""
+    ip_id = str(session.get("login_ip_id") or "").strip()
+    if not ip_id:
+        return None
+
+    account_id = _resolve_persisted_account_id(session, user_info)
+    if not account_id:
+        raise ValueError("登录成功但未找到已保存的账号，未绑定代理")
+
+    from fastapi_app.services.ip_pool_service import get_ip_pool_service
+
+    service = get_ip_pool_service()
+    bound = service.bind_account_to_ip(ip_id, account_id)
+    if bound is False:
+        raise ValueError("IP资源池未接受账号绑定")
+
+    # Do not report a successful binding until the in-memory record reflects it.
+    # This also catches service implementations that return a truthy value but
+    # fail to attach the requested account ID.
+    bound_ip = service.get_ip(ip_id)
+    bound_account_ids = getattr(bound_ip, "bound_account_ids", None) if bound_ip else None
+    if bound_ip is None or account_id not in (bound_account_ids or []):
+        raise ValueError("IP资源池绑定结果校验失败")
+    service.record_usage(ip_id, success=True)
+    logger.info(f"[Login] Bound selected proxy to account: account={account_id} ip_id={ip_id}")
+    return {"ip_id": ip_id, "account_id": account_id}
+
+
 def _safe_json_dict(value: Any) -> Dict[str, Any]:
     """Parse JSON-like values from storage_state/localStorage."""
     if isinstance(value, dict):
@@ -150,6 +248,23 @@ def _choose_name(user_info: Dict[str, Any], platform: str, account_id: str) -> s
     if existing:
         return existing
     return account_id
+
+
+def _prefer_tiktok_interface_identity(user_info: Dict[str, Any]) -> Dict[str, Any]:
+    """Promote the TikTok post-list API nickname before account persistence."""
+    if not isinstance(user_info, dict):
+        return user_info
+    extra = user_info.get("extra")
+    if not isinstance(extra, dict):
+        return user_info
+    nickname = str(extra.get("nickname") or "").strip()
+    unique_id = str(extra.get("unique_id") or "").strip()
+    visible_username = nickname or unique_id
+    if visible_username:
+        user_info["user_id"] = visible_username
+        user_info["name"] = visible_username
+        user_info["username"] = unique_id or nickname
+    return user_info
 
 
 def _merge_from_cookie_file(account_details: Dict[str, Any], file_path: Path, platform: str):
@@ -346,6 +461,7 @@ async def generate_qrcode(
     platform: PlatformType = Query(..., description="骞冲彴绫诲瀷"),
     account_id: str = Query(..., description="璐﹀彿ID"),
     note: str = Query(default="", max_length=500, description="璐﹀彿澶囨敞"),
+    ip_id: Optional[str] = Query(default=None, description="登录时使用并在成功后绑定的代理IP ID"),
 ):
     """
     鐢熸垚鐧诲綍浜岀淮鐮?
@@ -355,6 +471,7 @@ async def generate_qrcode(
     """
     try:
         logger.info(f"[Login] QR generation started: platform={platform.value} account={account_id}")
+        _prune_completed_login_sessions()
 
         # 浣跨敤 Playwright Worker 瀹㈡埛绔?
         from playwright_worker.client import get_worker_client
@@ -365,12 +482,16 @@ async def generate_qrcode(
         except Exception as _e:
             worker_health = {"status": "unreachable", "error": str(_e) or type(_e).__name__}
 
+        # 登录前先验证用户选择的代理；失败时不创建浏览器会话，避免回退到本机网络。
+        login_proxy = await _prepare_login_proxy(ip_id)
+
         # 璋冪敤 Worker 鐢熸垚浜岀淮鐮?
         from config.conf import PLAYWRIGHT_HEADLESS
         result = await worker.generate_qrcode(
             platform=platform.value.lower(),
             account_id=account_id,
-            headless=bool(PLAYWRIGHT_HEADLESS)
+            headless=bool(PLAYWRIGHT_HEADLESS),
+            proxy=login_proxy["proxy"] if login_proxy else None,
         )
 
         session_id = result["session_id"]
@@ -380,6 +501,7 @@ async def generate_qrcode(
             "platform": platform,
             "account_id": account_id,
             "note": note.strip(),
+            "login_ip_id": login_proxy["id"] if login_proxy else "",
             "worker_session_id": session_id,  # Worker 鐨?session ID
             "status": "waiting",
             "created_at": time.time()
@@ -412,17 +534,80 @@ async def generate_qrcode(
         raise HTTPException(status_code=500, detail=detail)
 
 
+LOGIN_RESULT_TTL_SECONDS = 600
+LOGIN_POLL_TIMEOUT_SECONDS = 120
+
+
+def _prune_completed_login_sessions() -> None:
+    now = time.time()
+    for key, session in list(login_sessions.items()):
+        finished = session.get("finished_at")
+        if finished is not None and now - finished > LOGIN_RESULT_TTL_SECONDS:
+            login_sessions.pop(key, None)
+
+
+async def _run_login_poll(session_id: str, session: dict) -> LoginStatusResponse:
+    """Keep one poll/save operation alive even after its HTTP request returns."""
+    try:
+        response = await asyncio.wait_for(
+            _poll_and_persist_login(session_id, session), timeout=LOGIN_POLL_TIMEOUT_SECONDS,
+        )
+    except asyncio.TimeoutError:
+        saving = session.get("status") == "saving"
+        response = LoginStatusResponse(
+            success=False, status="failed",
+            message=("账号保存超时，请先检查账号列表，勿重复登录" if saving else "登录状态查询超时，请检查登录浏览器和本地服务"),
+        )
+    except HTTPException:
+        # Transport failures remain retriable; do not cache them as completed logins.
+        raise
+    except Exception:
+        logger.exception("[Login] Unexpected login poll failure")
+        response = LoginStatusResponse(success=False, status="failed", message="登录处理失败，请检查服务日志")
+
+    session["status"] = response.status
+    session["message"] = response.message
+    if response.status in {"confirmed", "failed", "expired"}:
+        session["response"] = response
+        session["finished_at"] = time.time()
+    return response
+
+
 @router.get("/qrcode/poll", response_model=LoginStatusResponse, summary="Poll login status")
-async def poll_login_status(session_id: str = Query(..., description="鐧诲綍浼氳瘽ID")):
+async def poll_login_status(session_id: str = Query(..., description="登录会话ID")):
+    _prune_completed_login_sessions()
+    session = login_sessions.get(session_id)
+    if session is None:
+        raise HTTPException(status_code=404, detail="登录会话不存在或已过期")
+    if session.get("response") is not None:
+        return session["response"]
+
+    # Concurrent callers share the same task. A confirmed Worker session is
+    # consumed only once, and persistence cannot be duplicated by another poll.
+    task = session.get("poll_task")
+    if task is None:
+        task = asyncio.create_task(_run_login_poll(session_id, session))
+        session["poll_task"] = task
+        # Retrieve background exceptions even if the user closes the dialog.
+        task.add_done_callback(lambda done: done.exception() if not done.cancelled() else None)
+    done, _ = await asyncio.wait({task}, timeout=0.1)
+    if task in done:
+        if session.get("poll_task") is task:
+            session.pop("poll_task", None)
+        return task.result()
+    return LoginStatusResponse(
+        success=True,
+        status=session.get("status", "waiting"),
+        message=session.get("message", "正在检测登录状态"),
+    )
+
+
+async def _poll_and_persist_login(session_id: str, session: dict):
     """
     杞鐧诲綍鐘舵€?
 
     **NEW**: 閫氳繃 Playwright Worker 杞鐘舵€?
     """
-    if session_id not in login_sessions:
-        raise HTTPException(status_code=404, detail="登录会话不存在或已过期")
-
-    session = login_sessions[session_id]
     platform = session["platform"]
     worker_session_id = session.get("worker_session_id", session_id)
 
@@ -433,9 +618,14 @@ async def poll_login_status(session_id: str = Query(..., description="鐧诲綍�
 
         result = await worker.poll_status(worker_session_id)
         status = result["status"]
-        session["status"] = status
+        session["status"] = "saving" if status == "confirmed" else status
+        session["message"] = (
+            "登录已确认，正在保存账号，请稍候..." if status == "confirmed" else result.get("message", "")
+        )
 
         if status == "confirmed":
+            # Publish the real phase before identity enrichment / persistence.
+            await asyncio.sleep(0)
             logger.info(f"[Login] Login confirmed via Worker: platform={platform.value} session={session_id[:8]}")
 
             # 鏋勯€犳暟鎹粨鏋勪互鍏煎鍘熶繚瀛橀€昏緫
@@ -485,6 +675,7 @@ async def poll_login_status(session_id: str = Query(..., description="鐧诲綍�
                 )
 
                 if needs_enrich:
+                    session["message"] = "登录已确认，正在补全账号信息，请稍候..."
                     logger.info(f"[Login] 妫€娴嬪埌淇℃伅缂哄け锛屽噯澶囪皟鐢╡nrich_account琛ュ叏: user_id={user_info.get('user_id')}, name={user_info.get('name')}, avatar={'瀛樺湪' if user_info.get('avatar') else '缂哄け'}")
                     enriched = await worker.enrich_account(
                         platform.value.lower(),
@@ -581,6 +772,7 @@ async def poll_login_status(session_id: str = Query(..., description="鐧诲綍�
 
 
             # 淇濆瓨鐧诲綍淇℃伅
+            session["message"] = "登录已确认，正在保存登录状态和账号信息..."
             if platform == PlatformType.BILIBILI:
                 await _save_bilibili_login(session, data)
             elif platform == PlatformType.XIAOHONGSHU:
@@ -594,7 +786,18 @@ async def poll_login_status(session_id: str = Query(..., description="鐧诲綍�
             elif platform == PlatformType.TIKTOK:
                 await _save_tiktok_login(session, data)
 
-            del login_sessions[session_id]
+            try:
+                session["message"] = "账号信息已保存，正在关联所选代理..."
+                proxy_binding = _bind_login_proxy_after_success(session, user_info)
+                if proxy_binding:
+                    result["proxy_binding"] = {"bound": True, **proxy_binding}
+                    result["message"] = "登录成功，已自动绑定所选代理"
+            except Exception as bind_error:
+                # Platform login is already persisted at this point. Surface a clear
+                # warning without falsely reporting that the completed login failed.
+                logger.error(f"[Login] Proxy auto-binding failed: {bind_error}")
+                result["proxy_binding"] = {"bound": False, "error": str(bind_error)}
+                result["message"] = f"登录成功，但代理自动绑定失败：{bind_error}"
 
         return LoginStatusResponse(
             success=True,
@@ -604,8 +807,7 @@ async def poll_login_status(session_id: str = Query(..., description="鐧诲綍�
         )
     except Exception as e:
         logger.error(f"[Login] Poll failed: platform={platform.value} session={session_id[:8]} error={str(e)}")
-        if session.get("status") == "confirmed":
-            login_sessions.pop(session_id, None)
+        if session.get("status") == "saving":
             return LoginStatusResponse(
                 success=False,
                 status="failed",
@@ -945,6 +1147,7 @@ async def _save_tiktok_login(session: dict, login_data: dict):
             }
 
         user_info = _fill_user_info_from_cookie("tiktok", cookie_data, user_info)
+        user_info = _prefer_tiktok_interface_identity(user_info)
 
         final_user_id = user_info.get("user_id") or ""
         if final_user_id:
@@ -1058,9 +1261,29 @@ async def _save_tencent_login(session: dict, login_data: dict):
 @router.delete("/sessions/{session_id}", summary="Delete login session")
 async def delete_session(session_id: str):
     """Delete a login session."""
-    if session_id in login_sessions:
-        del login_sessions[session_id]
-        return {"success": True, "message": "登录会话已删除"}
+    session = login_sessions.get(session_id)
+    if session and session.get("status") == "saving":
+        # Closing the UI must not abort a confirmed login half-way through a
+        # cookie/DB/IP-binding write. Keep its task and terminal result available.
+        return {"success": True, "message": "登录已确认，账号将在后台继续保存，请检查账号列表"}
+    session = login_sessions.pop(session_id, None)
+    if session:
+        task = session.get("poll_task")
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+        try:
+            from playwright_worker.client import get_worker_client
+
+            await get_worker_client().cancel_session(session.get("worker_session_id", session_id))
+        except Exception as exc:
+            # The Worker also has TTL cleanup; the API session must still be
+            # removed even if a browser process has already exited on its own.
+            logger.warning(f"[Login] Failed to cancel Worker session {session_id[:8]}: {exc}")
+        return {"success": True, "message": "登录会话已取消"}
 
     raise HTTPException(status_code=404, detail="登录会话不存在或已过期")
 
@@ -1072,7 +1295,8 @@ async def cleanup_sessions(max_age: int = Query(default=600, description="Maximu
     expired_sessions = [
         session_id
         for session_id, session in login_sessions.items()
-        if current_time - session.get("created_at", 0) > max_age
+        if current_time - session.get("finished_at", session.get("created_at", 0)) > max_age
+        and not (session.get("poll_task") is not None and not session["poll_task"].done())
     ]
 
     for session_id in expired_sessions:

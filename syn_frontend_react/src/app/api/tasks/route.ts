@@ -87,6 +87,16 @@ type MaterialInfo = {
   imagePaths: string[]
 }
 
+type WarmupFailureAlert = {
+  id: string
+  title: string
+  platform: string
+  account: string
+  result: string
+  createdAt: string
+  source: "warmup"
+}
+
 const parseStringList = (value: unknown): string[] => {
   if (Array.isArray(value)) return value.map(String).filter(Boolean)
   if (typeof value !== "string" || !value.trim()) return []
@@ -367,6 +377,38 @@ const fetchPublishHistory = async (accountMap: Map<string, string>, materialMap:
   }
 }
 
+const fetchWarmupFailures = async (accountMap: Map<string, string>): Promise<WarmupFailureAlert[]> => {
+  try {
+    const response = await fetch(`${backendBaseUrl}/api/v1/account-warmup/records?status=failed`, { cache: "no-store" })
+    if (!response.ok) return []
+
+    const payload = await response.json().catch(() => ({}))
+    if (!payload.success || !Array.isArray(payload.data)) return []
+
+    return payload.data
+      .filter((record: any) => String(record?.status || "").toLowerCase() === "failed")
+      .map((record: any) => {
+        const accountId = String(record?.account_id ?? "")
+        const platform = resolvePlatformName(record?.platform || "douyin")
+        const account = String(record?.account_name || accountMap.get(accountId) || accountId || "-")
+        const reason = String(record?.content_note || record?.summary || "养号任务执行失败").trim()
+
+        return {
+          id: String(record?.id || crypto.randomUUID()),
+          title: `${platform} · ${account}`,
+          platform,
+          account,
+          result: reason || "养号任务执行失败",
+          createdAt: String(record?.finished_at || record?.updated_at || record?.created_at || new Date().toISOString()),
+          source: "warmup" as const,
+        }
+      })
+  } catch (error) {
+    console.error("Failed to load warmup failures", error)
+    return []
+  }
+}
+
 const isSameTaskRecord = (left: TaskRecord, right: TaskRecord) => {
   if (left.id === right.id) return true
 
@@ -398,9 +440,10 @@ export async function GET() {
     console.log("[/api/tasks] AccountMap size:", accountMap.size)
     console.log("[/api/tasks] MaterialMap size:", materialMap.size)
 
-    const [queueData, historyData] = await Promise.all([
+    const [queueData, historyData, warmupFailures] = await Promise.all([
       fetchTaskQueueRecords(accountMap, materialMap),
       fetchPublishHistory(accountMap, materialMap),
+      fetchWarmupFailures(accountMap),
     ])
     console.log("[/api/tasks] Queue data fetched:", queueData ? "success" : "failed")
     if (queueData) {
@@ -433,6 +476,7 @@ export async function GET() {
       data: tasks,
       total: tasks.length,
       summary: finalSummary,
+      warmupFailures,
       updatedAt: Date.now(),
     })
   } catch (error) {

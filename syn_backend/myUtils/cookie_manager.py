@@ -612,11 +612,14 @@ class CookieManager:
             if network.get("proxy"):
                 payload["proxy"] = network["proxy"]
                 payload["disable_proxy"] = False
+            else:
+                payload["disable_proxy"] = True
 
             resp = httpx.post(
                 f"{worker_base_url}/account/enrich",
                 json=payload,
                 timeout=30.0,
+                trust_env=False,
             )
             if resp.status_code >= 400:
                 return

@@ -562,10 +562,18 @@ class FastCookieValidator:
                         file_path,
                         account_id=account_id,
                         proxy=proxy,
+                        disable_proxy=not bool(proxy),
                     )
                 )
             else:
-                result = await run_playwright_task(handler(file_path))
+                result = await run_playwright_task(
+                    handler(
+                        file_path,
+                        account_id=account_id,
+                        proxy=proxy,
+                        disable_proxy=not bool(proxy),
+                    )
+                )
             if isinstance(result, dict):
                 return result
             return None

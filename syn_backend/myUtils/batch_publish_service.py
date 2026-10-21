@@ -35,41 +35,20 @@ class BatchPublishService:
             logger.warning("[BatchPublish] task_manager 参数已弃用，任务已迁移到 Celery")
         self.task_manager = task_manager
 
+    def _resolve_account_network(self, account_id: str) -> Dict[str, object]:
+        """Resolve publishing network without allowing a bound proxy to fall back to local traffic."""
+        from myUtils.account_network import resolve_account_network
+
+        network = resolve_account_network(str(account_id))
+        logger.info(
+            f"[Publish Proxy] account={account_id} mode={network.get('mode')} "
+            f"proxy={(network.get('proxy') or {}).get('server') or '-'}"
+        )
+        return network
+
     def _resolve_account_proxy(self, account_id: str) -> Optional[Dict[str, str]]:
-        """Return Playwright proxy config for an account bound in the IP pool."""
-        try:
-            from fastapi_app.models.ip_pool import IPProtocol, IPStatus
-            from fastapi_app.services.ip_pool_service import get_ip_pool_service
-
-            service = get_ip_pool_service()
-            ip_obj = service.get_ip_for_account(str(account_id))
-            if not ip_obj:
-                logger.info(f"[Publish Proxy] 账号 {account_id} 未绑定代理IP，使用默认网络")
-                return None
-
-            protocol = str(getattr(ip_obj.protocol, "value", ip_obj.protocol)).lower()
-            status = str(getattr(ip_obj.status, "value", ip_obj.status)).lower()
-            if protocol == IPProtocol.DIRECT.value:
-                logger.info(f"[Publish Proxy] 账号 {account_id} 绑定本机直连，不使用代理")
-                return None
-
-            if status != IPStatus.AVAILABLE.value:
-                raise ValueError(
-                    f"账号 {account_id} 绑定的代理 {ip_obj.ip}:{ip_obj.port} 当前状态为 {ip_obj.status}，"
-                    "请先在 IP 资源池检测通过后再发布"
-                )
-
-            # HTTP/SOCKS5 直接返回远端代理；VMess 在这里启动 Xray 并返回本机 SOCKS5。
-            proxy = service.get_playwright_proxy_config(ip_obj)
-            server = proxy["server"]
-
-            logger.info(f"[Publish Proxy] 账号 {account_id} 使用代理: {server}")
-            return proxy
-        except ValueError:
-            raise
-        except Exception as e:
-            logger.warning(f"[Publish Proxy] 解析账号 {account_id} 代理失败，使用默认网络: {e}")
-            return None
+        """Backward-compatible proxy accessor backed by the strict network resolver."""
+        return self._resolve_account_network(account_id).get("proxy")
 
     async def handle_single_publish(self, data: Dict) -> Dict:
         """处理单个发布任务"""
@@ -145,7 +124,8 @@ class BatchPublishService:
                 or account_info.get("name")
                 or account_id
             )
-            proxy = self._resolve_account_proxy(account_id)
+            network = self._resolve_account_network(account_id)
+            proxy = network.get("proxy")
 
             # 图文/多图发布：解析图片路径；视频发布：解析视频路径
             upload_kwargs = {
@@ -163,6 +143,7 @@ class BatchPublishService:
                 "account_name": account_name,
                 "user_id": account_info.get("user_id") or "",
                 "proxy": proxy,
+                "disable_proxy": bool(network.get("disable_proxy", True)),
             }
 
             if content_type == "image":

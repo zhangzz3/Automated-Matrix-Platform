@@ -34,7 +34,15 @@ def _prepare_publish_service(monkeypatch, tmp_path, uploader_result):
     monkeypatch.setattr(batch_publish_module.cookie_manager, "update_account", lambda *args, **kwargs: None)
 
     service = BatchPublishService()
-    monkeypatch.setattr(service, "_resolve_account_proxy", lambda _account_id: None)
+    monkeypatch.setattr(
+        service,
+        "_resolve_account_network",
+        lambda _account_id: {
+            "mode": "unbound_direct",
+            "proxy": None,
+            "disable_proxy": True,
+        },
+    )
     task_data = {
         "platform": 6,
         "account_id": "tiktok-a",

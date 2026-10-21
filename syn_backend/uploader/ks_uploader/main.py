@@ -579,6 +579,7 @@ class KSVideo(object):
         content_type="video",
         image_paths=None,
         description="",
+        disable_proxy=True,
     ):
         self.title = title  # 视频标题
         self.file_path = file_path
@@ -591,6 +592,7 @@ class KSVideo(object):
         self.content_type = content_type or "video"
         self.image_paths = image_paths or []
         self.description = description or ""
+        self.disable_proxy = bool(disable_proxy)
 
     async def handle_upload_error(self, page):
         kuaishou_logger.error("视频出错了，重新上传中")
@@ -607,6 +609,13 @@ class KSVideo(object):
         if self.proxy:
             launch_kwargs["proxy"] = self.proxy
             kuaishou_logger.info(f"Using Proxy: {self.proxy.get('server')}")
+        elif self.disable_proxy and not self.proxy:
+            launch_kwargs["env"] = {
+                str(name): str(value)
+                for name, value in os.environ.items()
+                if str(name).lower() not in {"http_proxy", "https_proxy", "all_proxy"}
+            }
+            launch_kwargs.setdefault("args", []).extend(["--no-proxy-server", "--proxy-bypass-list=*"])
 
         browser = await playwright.chromium.launch(**launch_kwargs)
         context = await browser.new_context(**build_context_options(storage_state=f"{self.account_file}"))

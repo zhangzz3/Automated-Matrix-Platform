@@ -25,6 +25,7 @@ class TencentAdapter(PlatformAdapter):
         self.platform_name = "tencent"  # channels
         self.headless = config.get("headless", True) if config else True
         self.account_id = config.get("account_id") if config else None
+        self.proxy = config.get("proxy") if config else None
 
     async def _element_to_data_url(self, element) -> str:
         png = await element.screenshot(type="png")
@@ -140,16 +141,21 @@ class TencentAdapter(PlatformAdapter):
         try:
             # 创建浏览器会话
             playwright = await async_playwright().start()
+            launch_kwargs = {"args": ["--no-sandbox", "--disable-blink-features=AutomationControlled"]}
+            if self.proxy:
+                launch_kwargs["proxy"] = self.proxy
             browser, context, _, _ = await create_context_with_policy(
                 playwright,
                 platform="channels",
                 account_id=self.account_id,
                 headless=self.headless,
                 force_ephemeral=True,
+                disable_proxy=not bool(self.proxy),
+                ignore_policy_proxy=True,
                 enable_fingerprint_init_script=False,
                 enable_stealth_init_script=False,
                 base_context_opts={"viewport": {"width": 1280, "height": 800}},
-                launch_kwargs={"args": ["--no-sandbox", "--disable-blink-features=AutomationControlled"]},
+                launch_kwargs=launch_kwargs,
             )
             page = await context.new_page()
 

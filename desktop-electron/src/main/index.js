@@ -5,6 +5,7 @@ const { spawn, spawnSync, execSync } = require('child_process');
 const net = require('net');
 const log = require('electron-log');
 const fs = require('fs');
+const { AppUpdater } = require('./updater');
 
 app.setName('数智自动化平台');
 
@@ -36,6 +37,7 @@ class SynapseApp {
     this.redisProcess = null;
     this.playwrightWorkerProcess = null;
     this.frontendProcess = null;
+    this.frontendBackendUrl = null;
     this.supervisorProcess = null;
     this.playwrightBrowserPath = null;
     this.visualBrowserWindows = new Map();
@@ -46,6 +48,7 @@ class SynapseApp {
     this.isQuitting = false;
     this.isRestarting = false;
     this.isPackagedRuntime = false;
+    this.updater = null;
     this.frontendPort = 3000;
     this.backendPort = null;
     this.playwrightWorkerPort = null;
@@ -79,6 +82,12 @@ class SynapseApp {
     process.env.SYNAPSE_PLAYWRIGHT_RUNTIME = this.runtimeSettings.automationRuntime;
     this.applyPlatformBrowserPreferenceEnv(process.env, this.runtimeSettings.platformBrowserPreferences || {});
     this.setupTray();
+    this.updater = new AppUpdater({
+      getWindows: () => [this.mainWindow, this.launcherWindow, this.settingsWindow],
+      stopApplication: () => this.prepareApplicationForUpdate(),
+      resumeApplication: () => this.restoreApplicationAfterUpdateFailure()
+    });
+    this.refreshTrayMenu();
 
     console.log('App ready. isDev:', this.isDev, 'isPackaged:', app.isPackaged, 'isPackagedRuntime:', this.isPackagedRuntime);
     console.log('resourcesPath:', process.resourcesPath);
@@ -123,6 +132,11 @@ class SynapseApp {
 
     // 5. 璁剧疆搴旂敤浜嬩欢
     this.setupAppEvents();
+
+    // 后台检查不阻塞主界面；开发模式和非 Windows 环境会被更新器自动跳过。
+    setTimeout(() => {
+      void this.updater?.check({ manual: false });
+    }, 10000);
 
     log.info('数智自动化平台 startup complete');
   }
@@ -215,6 +229,9 @@ class SynapseApp {
       const url = new URL(candidate);
       if (url.hostname === 'localhost') {
         url.hostname = '127.0.0.1';
+      }
+      if (url.hostname === '127.0.0.1') {
+        url.port = String(fallbackPort);
       }
       return url.toString().replace(/\/+$/, '');
     } catch (error) {
@@ -1257,6 +1274,12 @@ class SynapseApp {
         click: () => this.createSettingsWindow()
       },
       {
+        label: '检查更新',
+        click: () => {
+          void this.updater?.check({ manual: true });
+        }
+      },
+      {
         label: '重启应用和全部服务',
         click: () => {
           void this.restartApplication();
@@ -1398,7 +1421,7 @@ class SynapseApp {
     const workerStatus = status.playwright_worker || status.worker || {};
     const parsePort = (value) => {
       const parsed = Number.parseInt(String(value || ''), 10);
-      return Number.isInteger(parsed) && parsed > 0 ? parsed : null;
+      return Number.isInteger(parsed) && parsed > 0 && parsed <= 65535 && parsed !== 7002 ? parsed : null;
     };
 
     const nextBackendPort = parsePort(backendStatus.port);
@@ -1438,6 +1461,9 @@ class SynapseApp {
   async getSupervisorStatus(timeoutMs = 5000) {
     const statusPayload = await this.requestSupervisor('/api/status', 'GET', timeoutMs);
     this.syncManagedServicePortsFromStatus(statusPayload);
+    if (statusPayload?.data?.backend?.running) {
+      await this.refreshFrontendBackendUrl();
+    }
     return statusPayload;
   }
 
@@ -1509,7 +1535,9 @@ class SynapseApp {
           backendReady &&
           workerReady &&
           celeryReady &&
-          !restartInProgress
+          !restartInProgress &&
+          await this.isSynapseBackendOnPort(this.getBackendPort()) &&
+          await this.isPlaywrightWorkerOnPort(this.getPlaywrightWorkerPort())
         ) {
           return true;
         }
@@ -1567,6 +1595,35 @@ class SynapseApp {
       log.error('Failed to quit application cleanly:', error);
       return { success: false, error: error.message };
     }
+  }
+
+  async prepareApplicationForUpdate() {
+    if (this.isQuitting) {
+      return { success: true };
+    }
+
+    this.isQuitting = true;
+    this.isRestarting = false;
+    log.info('Preparing application for verified update installation...');
+    await this.stopManagedServices();
+    if (this.tray) {
+      this.tray.destroy();
+      this.tray = null;
+    }
+    return { success: true };
+  }
+
+  async restoreApplicationAfterUpdateFailure() {
+    this.isQuitting = false;
+    this.isRestarting = false;
+    this.setupTray();
+    this.refreshTrayMenu();
+    if (!this.useExternalStack()) {
+      await this.startServices({ waitForReady: false });
+    }
+    this.showMainWindow();
+    log.info('Application restored after update installer launch failure');
+    return { success: true };
   }
 
   scheduleAppRestart() {
@@ -1833,7 +1890,7 @@ class SynapseApp {
   async prepareManagedServicePorts() {
     const configuredWorkerPort = this.getConfiguredPlaywrightWorkerPort();
     const configuredBackendPort = this.getConfiguredBackendPort();
-    const reservedPorts = new Set();
+    const reservedPorts = new Set([7002]);
 
     this.backendPort = await this.resolveManagedPort(
       configuredBackendPort,
@@ -2174,6 +2231,7 @@ class SynapseApp {
       log.info('Using supervisor to manage backend services...');
       this.startSupervisor({ cleanupStale: false });
       await this.waitForSupervisorServices(180000, 750);
+      await this.refreshFrontendBackendUrl();
       console.log('Managed backend services are ready');
       log.info('Managed backend services are ready');
     })();
@@ -2413,6 +2471,41 @@ class SynapseApp {
     });
   }
 
+  async refreshFrontendBackendUrl() {
+    if (this.frontendBackendRefresh) {
+      return this.frontendBackendRefresh;
+    }
+    if (!this.frontendProcess || this.frontendBackendUrl === this.getBackendBaseUrl()) {
+      return;
+    }
+    this.frontendBackendRefresh = (async () => {
+      log.info('Backend address changed; restarting frontend with the confirmed service address');
+      const previous = this.frontendProcess;
+      if (process.platform === 'win32' && previous.pid) {
+        execSync(`taskkill /F /T /PID ${previous.pid}`, { stdio: 'ignore' });
+      } else {
+        previous.kill();
+      }
+      if (previous.exitCode === null && previous.signalCode === null) {
+        await new Promise((resolve, reject) => {
+          const onExit = () => { clearTimeout(timer); resolve(); };
+          const timer = setTimeout(() => {
+            previous.removeListener('exit', onExit);
+            reject(new Error('Frontend stop timed out'));
+          }, 10000);
+          previous.once('exit', onExit);
+        });
+      }
+      this.frontendProcess = null;
+      await this.startFrontend();
+    })();
+    try {
+      await this.frontendBackendRefresh;
+    } finally {
+      this.frontendBackendRefresh = null;
+    }
+  }
+
   async startFrontend(env) {
     log.info('Starting frontend...');
     log.info(`  - this.frontendProcess: ${this.frontendProcess ? 'exists' : 'null'}`);
@@ -2466,6 +2559,7 @@ class SynapseApp {
         cwd: frontendDir,
         windowsHide: true
       });
+      this.frontendBackendUrl = backendUrl;
       this.frontendProcess.stdout?.on('data', (data) => log.info('[Frontend]', data.toString()));
       this.frontendProcess.stderr?.on('data', (data) => log.error('[Frontend Error]', data.toString()));
       this.frontendProcess.on('exit', (code) => {
@@ -2506,6 +2600,7 @@ class SynapseApp {
       cwd: frontendDir,
       windowsHide: true
     });
+    this.frontendBackendUrl = backendUrl;
     this.frontendProcess.stdout?.on('data', (data) => log.info('[Frontend]', data.toString()));
     this.frontendProcess.stderr?.on('data', (data) => log.error('[Frontend Error]', data.toString()));
     this.frontendProcess.on('exit', (code) => {
@@ -2810,8 +2905,25 @@ class SynapseApp {
         backendPort: this.getBackendPort(),
         frontendUrl: this.getFrontendBaseUrl(),
         frontendPort: this.getFrontendPort(),
-        systemApiBaseUrl: this.getSystemApiBaseUrl()
+        systemApiBaseUrl: this.getSystemApiBaseUrl(),
+        updater: this.updater?.getStatus() || { state: 'unavailable', supported: false }
       };
+    });
+
+    ipcMain.handle('updater:get-status', () => {
+      return this.updater?.getStatus() || { state: 'unavailable', supported: false };
+    });
+
+    ipcMain.handle('updater:check', async () => {
+      return this.updater?.check({ manual: true }) || { success: false, error: '更新器尚未初始化' };
+    });
+
+    ipcMain.handle('updater:download', async () => {
+      return this.updater?.download() || { success: false, error: '更新器尚未初始化' };
+    });
+
+    ipcMain.handle('updater:install', async () => {
+      return this.updater?.install() || { success: false, error: '更新器尚未初始化' };
     });
 
     ipcMain.handle('settings:get', () => {
@@ -2975,7 +3087,9 @@ class SynapseApp {
           await this.startBackend(this.buildServiceEnv());
         } else {
           await this.recoverSupervisorApi(20000);
-          await this.requestSupervisor('/api/restart/backend', 'POST', 30000);
+          await this.requestSupervisor('/api/restart/backend', 'POST', 180000);
+          await this.getSupervisorStatus();
+          await this.refreshFrontendBackendUrl();
           await this.waitForSupervisorServices(90000, 750);
         }
         log.info('Backend service restarted successfully');

@@ -83,6 +83,9 @@ class BilibiliUpload(BasePlatform):
 
         cookie_raw = read_cookie_json_file(Path(account_file))
         cookie_data = extract_keys_from_json(cookie_raw)
+        proxy = kwargs.get("proxy")
+        if proxy:
+            raise RuntimeError("当前 B 站分片上传器不支持将绑定代理传递到全部上传请求，已停止以防止本机直连")
 
         uploader = BilibiliUploader(
             cookie_data=cookie_data,
@@ -92,6 +95,7 @@ class BilibiliUpload(BasePlatform):
             tid=category_id,
             tags=tags or [],
             dtime=dtime,
+            proxy=proxy,
         )
 
         loop = asyncio.get_running_loop()

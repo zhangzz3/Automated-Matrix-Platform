@@ -145,6 +145,10 @@ class AddIPRequest(BaseModel):
     vmess_allow_insecure: bool = False
 
 
+class UpdateIPNoteRequest(BaseModel):
+    note: Optional[str] = Field(default=None, max_length=200)
+
+
 class BindAccountRequest(BaseModel):
     """绑定账号请求"""
     ip_id: str

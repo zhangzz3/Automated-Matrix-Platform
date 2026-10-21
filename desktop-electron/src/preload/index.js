@@ -39,6 +39,19 @@ contextBridge.exposeInMainWorld('electronAPI', {
     getInfo: () => invoke('app:getInfo')
   },
 
+  updater: {
+    getStatus: () => invoke('updater:get-status'),
+    check: () => invoke('updater:check'),
+    download: () => invoke('updater:download'),
+    install: () => invoke('updater:install'),
+    onStatus: (callback) => {
+      if (typeof callback !== 'function') return () => {};
+      const listener = (_event, status) => callback(status);
+      ipcRenderer.on('updater:status', listener);
+      return () => ipcRenderer.removeListener('updater:status', listener);
+    }
+  },
+
   settings: {
     get: () => invoke('settings:get'),
     update: (settings) => invoke('settings:update', settings)

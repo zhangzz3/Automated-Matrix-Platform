@@ -25,43 +25,19 @@ from uploader.xiaohongshu_uploader.main import XiaoHongShuVideo
 from utils.constant import TencentZoneTypes
 from utils.files_times import generate_schedule_time_next_day
 from myUtils.cookie_manager import cookie_manager
+from myUtils.account_network import resolve_account_network
 
-# IP Pool Integration
-try:
-    from fastapi_app.services.ip_pool_service import get_ip_pool_service
-    IP_POOL_AVAILABLE = True
-except ImportError:
-    IP_POOL_AVAILABLE = False
-    print("Warning: IP Pool Service unavailable in postVideo.py")
+def get_network_for_account(account_file_path: Path) -> dict:
+    """Resolve the same account network policy used by the current publish service."""
+    network = resolve_account_network(account_file=str(account_file_path))
+    if network.get("mode") == "bound_proxy":
+        return network
+    return network
+
 
 def get_proxy_for_account(account_file_path: Path) -> dict:
-    """Helper to resolve proxy for a given account cookie file."""
-    if not IP_POOL_AVAILABLE:
-        return None
-    try:
-        service = get_ip_pool_service()
-        # Filename stem is usually "douyin_12345" or "12345"
-        stem = account_file_path.stem
-        
-        # 1. Try exact match
-        ip_obj = service.get_ip_for_account(stem)
-        
-        # 2. Try stripping platform prefix (e.g. "douyin_123" -> "123")
-        if not ip_obj and "_" in stem:
-             _, core_id = stem.split("_", 1)
-             ip_obj = service.get_ip_for_account(core_id)
-        
-        if ip_obj:
-            protocol = str(getattr(ip_obj.protocol, "value", ip_obj.protocol)).lower()
-            if protocol == "direct":
-                return None
-            proxy = service.get_playwright_proxy_config(ip_obj)
-            if proxy.get("server"):
-                print(f"[Proxy] Account {stem} bound to IP {ip_obj.ip}:{ip_obj.port}")
-                return proxy
-    except Exception as e:
-        print(f"[Proxy] Lookup failed for {account_file_path}: {e}")
-    return None
+    """Backward-compatible proxy accessor; bound-proxy failures are never swallowed."""
+    return get_network_for_account(account_file_path).get("proxy")
 
 
 def _parse_publish_datetime(value):
@@ -118,7 +94,11 @@ def post_video_tencent(title,files,tags,account_file,category=TencentZoneTypes.L
             # Resolve Proxy
             proxy = get_proxy_for_account(cookie)
             
-            app = TencentVideo(title, str(file), tags, publish_datetimes[index], cookie, category, proxy=proxy)
+            network = get_network_for_account(cookie)
+            app = TencentVideo(
+                title, str(file), tags, publish_datetimes[index], cookie, category,
+                proxy=proxy, disable_proxy=bool(network.get("disable_proxy", not proxy)),
+            )
             asyncio.run(app.main(), debug=False)
 
 
@@ -191,7 +171,11 @@ def post_video_ks(title,files,tags,account_file,category=TencentZoneTypes.LIFEST
 
             # Resolve Proxy
             proxy = get_proxy_for_account(cookie)
-            app = KSVideo(final_title, str(file), tags, publish_datetimes[index], cookie, proxy=proxy)
+            network = get_network_for_account(cookie)
+            app = KSVideo(
+                final_title, str(file), tags, publish_datetimes[index], cookie,
+                proxy=proxy, disable_proxy=bool(network.get("disable_proxy", not proxy)),
+            )
             asyncio.run(app.main(), debug=False)
 
 def post_video_xhs(title,files,tags,account_file,category=TencentZoneTypes.LIFESTYLE.value,enableTimer=False,videos_per_day = 1, daily_times=None,start_days = 0, description=''):
@@ -233,7 +217,11 @@ def post_video_xhs(title,files,tags,account_file,category=TencentZoneTypes.LIFES
             # Resolve Proxy
             proxy = get_proxy_for_account(cookie)
             
-            app = XiaoHongShuVideo(title, file, tags, publish_date, cookie, proxy=proxy)
+            network = get_network_for_account(cookie)
+            app = XiaoHongShuVideo(
+                title, file, tags, publish_date, cookie, proxy=proxy,
+                disable_proxy=bool(network.get("disable_proxy", not proxy)),
+            )
             # 注意：如果 XiaoHongShuVideo 没有 description 参数，这里无法传递。
             # 必须修改 XiaoHongShuVideo。
             asyncio.run(app.main(), debug=False)

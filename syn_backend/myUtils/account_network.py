@@ -40,6 +40,9 @@ def resolve_account_network(
     *,
     account_file: Optional[str] = None,
     platform: Optional[str] = None,
+    target_host: Optional[str] = None,
+    target_port: int = 443,
+    ip_service: Any = None,
 ) -> Dict[str, Any]:
     """
     Resolve the account-bound network policy.
@@ -66,10 +69,12 @@ def resolve_account_network(
             "mode": "unbound_direct",
             "ip_id": "",
             "proxy": None,
+            "disable_proxy": True,
+            "expected_outbound_ip": "",
             "description": "账号未绑定代理，使用本机直连",
         }
 
-    ip_service = get_ip_pool_service()
+    ip_service = ip_service or get_ip_pool_service()
     bound_ip = ip_service.get_ip_for_account(resolved_account_id)
     if not bound_ip:
         return {
@@ -77,6 +82,8 @@ def resolve_account_network(
             "mode": "unbound_direct",
             "ip_id": "",
             "proxy": None,
+            "disable_proxy": True,
+            "expected_outbound_ip": "",
             "description": "账号未绑定代理，使用本机直连",
         }
 
@@ -85,25 +92,39 @@ def resolve_account_network(
         return {
             "account_id": resolved_account_id,
             "mode": "bound_direct",
-            "ip_id": str(bound_ip.id),
+            "ip_id": str(getattr(bound_ip, "id", "") or ""),
             "proxy": None,
+            "disable_proxy": True,
+            "expected_outbound_ip": "",
             "description": "该账号已明确绑定本机直连",
         }
 
     status = str(getattr(bound_ip.status, "value", bound_ip.status) or "").strip().lower()
     if status not in {"available", "in_use"}:
-        raise RuntimeError(f"账号绑定的IP资源当前状态为{status}，已停止以防止改用本机直连")
+        raise RuntimeError(f"账号绑定的代理状态为{status}，已停止以防止改用本机直连")
 
-    proxy = ip_service.get_playwright_proxy_config(bound_ip)
+    if target_host:
+        proxy = ip_service.get_playwright_proxy_config(
+            bound_ip,
+            target_host=target_host,
+            target_port=target_port,
+        )
+    else:
+        proxy = ip_service.get_playwright_proxy_config(bound_ip)
     if not proxy or not str(proxy.get("server") or "").strip():
         raise RuntimeError("账号绑定的代理配置不完整，已停止以防止改用本机直连")
 
     return {
         "account_id": resolved_account_id,
         "mode": "bound_proxy",
-        "ip_id": str(bound_ip.id),
+        "ip_id": str(getattr(bound_ip, "id", "") or ""),
         "proxy": proxy,
-        "description": f"该账号已绑定代理 {protocol}://{bound_ip.ip}:{bound_ip.port}",
+        "disable_proxy": False,
+        "expected_outbound_ip": str(getattr(bound_ip, "outbound_ip", "") or "").strip(),
+        "description": (
+            f"该账号已绑定代理 {protocol}://"
+            f"{getattr(bound_ip, 'ip', '')}:{getattr(bound_ip, 'port', '')}"
+        ),
     }
 
 

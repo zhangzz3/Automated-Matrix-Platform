@@ -34,7 +34,6 @@ import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { useToast } from "@/components/ui/use-toast"
 import { DataTable } from "@/components/ui/data-table"
 import { fetcher } from "@/lib/api"
-import { backendBaseUrl } from "@/lib/env"
 import { type Account, type PlatformKey } from "@/lib/mock-data"
 import { accountsResponseSchema } from "@/lib/schemas"
 import { type ColumnDef } from "@tanstack/react-table"
@@ -61,6 +60,10 @@ const platformLabelMap: Record<PlatformKey, string> = {
   bilibili: "B站",
   tiktok: "TikTok",
 }
+
+// Explicit sentinel so the backend can distinguish a user-requested local test
+// from an omitted proxy selection.
+const LOCAL_DIRECT_LOGIN_PROXY = "__local_direct__"
 
 export default function AccountPage() {
   return (
@@ -106,6 +109,20 @@ interface LoginStatusDetail {
   error?: string | null
 }
 
+interface LoginProxy {
+  id: string
+  ip: string
+  port: number
+  protocol: string
+  status: string
+  note?: string | null
+  country?: string
+  region?: string
+  outbound_ip?: string
+  bound_account_ids: string[]
+  max_bindings: number
+}
+
 const chunkArray = <T,>(items: T[], size: number) => {
   const chunks: T[][] = []
   for (let index = 0; index < items.length; index += size) {
@@ -139,9 +156,10 @@ function AccountPageContent() {
   const [isStatusChecking, setIsStatusChecking] = useState(false)
   const [dialogOpen, setDialogOpen] = useState(false)
   const [formState, setFormState] = useState<AccountFormState>({ name: "", note: "", platform: "kuaishou" })
-  const [bindingStatus, setBindingStatus] = useState<"idle" | "pending" | "code" | "success" | "error">("idle")
+  const [bindingStatus, setBindingStatus] = useState<"idle" | "pending" | "code" | "confirming" | "saving" | "success" | "error">("idle")
   const [qrImage, setQrImage] = useState<string | null>(null)
   const [loginMessage, setLoginMessage] = useState("")
+  const [selectedLoginProxyId, setSelectedLoginProxyId] = useState("")
   const [brokenAvatarIds, setBrokenAvatarIds] = useState<Set<string>>(() => new Set())
   const { toast } = useToast()
   const keywordInputRef = useRef<HTMLInputElement | null>(null)
@@ -161,11 +179,44 @@ function AccountPageContent() {
     activeSessionRef.current = null
   }, [])
 
-  useEffect(() => {
-    return () => {
-      stopPolling()
+  const cancelActiveLoginSession = useCallback(async () => {
+    const sessionId = activeSessionRef.current
+    stopPolling()
+    if (!sessionId) return
+    try {
+      await fetch(`/api/v1/auth/sessions/${encodeURIComponent(sessionId)}`, { method: "DELETE" })
+    } catch (error) {
+      console.warn("Failed to cancel login session", error)
     }
   }, [stopPolling])
+
+  const { data: loginProxyResponse, isFetching: isLoginProxyFetching } = useQuery<{ result?: { items?: LoginProxy[] } }>({
+    queryKey: ["ip-pool", "login-proxies"],
+    queryFn: async () => {
+      const response = await fetch("/api/v1/ip-pool/list")
+      if (!response.ok) throw new Error("加载代理列表失败")
+      return response.json()
+    },
+    enabled: dialogOpen && !formState.id,
+    staleTime: 5000,
+  })
+
+  const loginProxies = useMemo(() => {
+    const items = loginProxyResponse?.result?.items ?? []
+    return items.filter((ip) => {
+      const status = String(ip.status || "").toLowerCase()
+      const protocol = String(ip.protocol || "").toLowerCase()
+      return protocol !== "direct"
+        && (status === "available" || status === "in_use")
+        && (ip.bound_account_ids?.length ?? 0) < ip.max_bindings
+    })
+  }, [loginProxyResponse])
+
+  useEffect(() => {
+    return () => {
+      void cancelActiveLoginSession()
+    }
+  }, [cancelActiveLoginSession])
 
   useEffect(() => {
     if (!accountResponse?.data || !Array.isArray(accountResponse.data)) return
@@ -246,6 +297,7 @@ function AccountPageContent() {
     setBindingStatus("idle")
     setQrImage(null)
     setLoginMessage("")
+    setSelectedLoginProxyId("")
   }
 
   const openEditDialog = (account: Account) => {
@@ -260,7 +312,17 @@ function AccountPageContent() {
   }
 
   const startBinding = async () => {
-      setBindingStatus("pending")
+    if (!selectedLoginProxyId) {
+      toast({
+        variant: "destructive",
+        title: "请选择登录网络",
+        description: "请选择代理，或选择“本地直连（仅测试）”。",
+      })
+      return
+    }
+
+    await cancelActiveLoginSession()
+    setBindingStatus("pending")
       setQrImage(null)
       setLoginMessage("")
 
@@ -279,7 +341,7 @@ function AccountPageContent() {
       }
 
       const platform = platformMap[formState.platform]
-      const unifiedUrl = `${backendBaseUrl}/api/v1/auth/login/unified?platform=${platform}&account_id=${encodeURIComponent(currentLoginId)}`
+      const unifiedUrl = `/api/v1/auth/login/unified?platform=${platform}&account_id=${encodeURIComponent(currentLoginId)}`
 
       const unifiedRes = await fetch(unifiedUrl)
       const unifiedData = await unifiedRes.json()
@@ -310,8 +372,11 @@ function AccountPageContent() {
       }
 
       const platform = platformMap[formState.platform]
+      const loginNetworkQuery = selectedLoginProxyId === LOCAL_DIRECT_LOGIN_PROXY
+        ? ""
+        : `&ip_id=${encodeURIComponent(selectedLoginProxyId)}`
       const qrRes = await fetch(
-        `/api/v1/auth/qrcode/generate?platform=${platform}&account_id=${encodeURIComponent(loginId)}&note=${encodeURIComponent(formState.note)}`,
+        `/api/v1/auth/qrcode/generate?platform=${platform}&account_id=${encodeURIComponent(loginId)}&note=${encodeURIComponent(formState.note)}${loginNetworkQuery}`,
         {
         method: 'POST'
         },
@@ -350,34 +415,57 @@ function AccountPageContent() {
       const sessionId = qrData.qr_id
       stopPolling()
       activeSessionRef.current = sessionId
+      let pollInFlight = false
+      let lastPhase = "waiting"
       const pollLoginStatus = async () => {
+        // Do not overlap requests. The backend closes the browser as soon as
+        // one poll confirms login; a second request during account persistence
+        // can otherwise observe the already-cleaned worker session and make
+        // the UI fall back to a misleading waiting state.
+        if (pollInFlight || activeSessionRef.current !== sessionId) return
+        pollInFlight = true
         try {
           if (activeSessionRef.current !== sessionId) return
-          const statusRes = await fetch(`/api/v1/auth/qrcode/poll?session_id=${sessionId}`)
+          const statusRes = await fetch(`/api/v1/auth/qrcode/poll?session_id=${encodeURIComponent(sessionId)}`, {
+            cache: "no-store", signal: AbortSignal.timeout(15000),
+          })
+          if (activeSessionRef.current !== sessionId) return
           if (!statusRes.ok) {
             if (statusRes.status === 404) {
               stopPolling()
+              setBindingStatus("error")
+              setLoginMessage("登录会话已结束或失效，请检查账号列表后再重试。")
               return
             }
             throw new Error(`请求失败（状态码 ${statusRes.status}）`)
           }
           const statusData = await statusRes.json()
-          if (statusData.message) {
-            setLoginMessage(statusData.message)
-          }
+          if (activeSessionRef.current !== sessionId) return
 
           if (statusData.status === 'confirmed') {
             stopPolling()
             setBindingStatus("success")
+            setLoginMessage("账号已保存，正在刷新账号列表，无需重复扫码。")
+            const proxyBinding = statusData.data?.proxy_binding
             toast({
-              variant: "success",
-              title: "扫码已确认",
-              description: "账号已绑定，正在同步数据...",
+              variant: proxyBinding?.bound === false ? "destructive" : "success",
+              title: proxyBinding?.bound === false ? "账号已登录，代理绑定失败" : "扫码已确认",
+              description: proxyBinding?.bound === false
+                ? (proxyBinding.error || "请到 IP 资源池手动核对绑定关系。")
+                : "账号已绑定，登录代理已自动关联。",
             })
 
             // Refresh account list right away.
-            await queryClient.invalidateQueries({ queryKey: ["accounts"] })
-            await refetch()
+            await queryClient.invalidateQueries({ queryKey: ["accounts"], refetchType: "none" })
+            // The login also changes the IP pool binding counts. Refresh both
+            // the pool page and the login-proxy selector so the UI cannot keep
+            // showing the old 0/N binding state after a confirmed login.
+            await queryClient.invalidateQueries({ queryKey: ["ip-pool"] })
+            const refreshed = await refetch()
+            if (refreshed.isError) {
+              setLoginMessage("账号已保存，但列表刷新失败，请关闭弹窗后刷新账号列表，无需重复扫码。")
+              return
+            }
 
             setTimeout(() => {
               setDialogOpen(false)
@@ -386,19 +474,29 @@ function AccountPageContent() {
               toast({
                 variant: "success",
                 title: "账号已添加",
-                description: "账号信息已同步。",
+                description: proxyBinding?.bound === false ? "账号信息已同步，请处理代理绑定提示。" : "账号信息与登录代理已同步。",
               })
             }, 500)
           } else if (statusData.status === 'scanned') {
-            toast({
-              title: "已扫码",
-              description: "请在手机端确认登录。",
-            })
-          } else if (statusData.status === 'waiting' && statusData.message?.includes("小红书主站")) {
-            setLoginMessage(statusData.message)
+            // The QR was scanned. Keep polling, but stop showing the QR as if
+            // the user still needed to scan it.
+            if (lastPhase !== "saving") {
+              lastPhase = "scanned"
+              setBindingStatus("confirming")
+              setLoginMessage("已扫码，等待平台确认；如果手机仍有确认提示，请先完成确认。")
+            }
+          } else if (statusData.status === 'saving') {
+            lastPhase = "saving"
+            setQrImage(null)
+            setBindingStatus("saving")
+            setLoginMessage(statusData.message || "登录已确认，正在保存账号，请稍候...")
+          } else if (statusData.status === 'waiting' && lastPhase === 'waiting') {
+            setLoginMessage(statusData.message?.includes("小红书主站")
+              ? statusData.message : "正在等待平台检测登录，请在打开的浏览器中完成登录。")
           } else if (statusData.status === 'expired') {
             stopPolling()
             setBindingStatus("error")
+            setLoginMessage("二维码已过期，请重新获取二维码。")
             toast({
               variant: "destructive",
               title: "二维码已过期",
@@ -407,6 +505,7 @@ function AccountPageContent() {
           } else if (statusData.status === 'failed') {
             stopPolling()
             setBindingStatus("error")
+            setLoginMessage(statusData.message || "登录处理失败，请检查账号列表后再重试。")
             toast({
               variant: "destructive",
               title: "登录失败",
@@ -414,7 +513,11 @@ function AccountPageContent() {
             })
           }
         } catch (error) {
+          if (activeSessionRef.current !== sessionId) return
+          setLoginMessage("登录状态查询暂时失败，正在重试；这不代表账号保存失败，请勿重复扫码。")
           console.error('Poll error:', error)
+        } finally {
+          pollInFlight = false
         }
       }
 
@@ -424,22 +527,27 @@ function AccountPageContent() {
       // 5 minute timeout
       pollTimeoutRef.current = setTimeout(() => {
         if (activeSessionRef.current !== sessionId) return
-        stopPolling()
+        void cancelActiveLoginSession()
         setBindingStatus("error")
+        setLoginMessage(lastPhase === "saving"
+          ? "等待保存结果超时，后台可能仍在处理，请先检查账号列表，勿重复登录。"
+          : "登录等待超时，请检查登录浏览器后重试。")
         toast({
           variant: "destructive",
           title: "登录超时",
-          description: "请重新获取二维码。",
+          description: lastPhase === "saving" ? "请先检查账号列表，不要重复登录。" : "请检查浏览器中的登录状态。",
         })
       }, 300000)
 
     } catch (error) {
       console.error('API login error:', error)
+      const message = error instanceof Error ? error.message : "登录请求失败，请重新获取二维码。"
+      setLoginMessage(message)
       setBindingStatus("error")
       toast({
         variant: "destructive",
         title: "登录失败",
-        description: "请重试或联系管理员",
+        description: message,
       })
     }
   }
@@ -447,7 +555,7 @@ function AccountPageContent() {
   const handleSaveAccount = async () => {
     if (formState.id) {
       try {
-        const response = await fetch(`${backendBaseUrl}/api/v1/accounts/${formState.id}`, {
+        const response = await fetch(`/api/v1/accounts/${formState.id}`, {
           method: "PATCH",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
@@ -481,7 +589,7 @@ function AccountPageContent() {
 
   const handleDelete = async (id: string) => {
     try {
-      const response = await fetch(`${backendBaseUrl}/api/v1/accounts/${encodeURIComponent(id)}`, {
+      const response = await fetch(`/api/v1/accounts/${encodeURIComponent(id)}`, {
         method: "DELETE"
       })
       if (!response.ok) throw new Error("删除账号失败")
@@ -497,7 +605,7 @@ function AccountPageContent() {
     const accountId = account.id
     try {
       const openResponse = await fetch(
-        `${backendBaseUrl}/api/v1/accounts/${encodeURIComponent(accountId)}/creator-center/open`,
+        `/api/v1/accounts/${encodeURIComponent(accountId)}/creator-center/open`,
         { method: "POST" }
       )
       const openResult = await openResponse.json().catch(() => ({}))
@@ -520,7 +628,7 @@ function AccountPageContent() {
     if (account.platform !== "tiktok" || !brokenAvatarIds.has(account.id)) return false
 
     const response = await fetch(
-      `${backendBaseUrl}/api/v1/accounts/${encodeURIComponent(account.id)}/tiktok-avatar/refresh`,
+      `/api/v1/accounts/${encodeURIComponent(account.id)}/tiktok-avatar/refresh`,
       { method: "POST" },
     )
     const result = await response.json().catch(() => ({}))
@@ -816,7 +924,7 @@ function AccountPageContent() {
               onOpenChange={(open) => {
                 setDialogOpen(open)
                 if (!open) {
-                  stopPolling()
+                  void cancelActiveLoginSession()
                   resetDialogState()
                 }
               }}
@@ -842,7 +950,7 @@ function AccountPageContent() {
                         setQrImage(null)
                         setFormState((prev) => ({ ...prev, platform: value }))
                       }}
-                      disabled={!!formState.id}
+                      disabled={!!formState.id || bindingStatus === "pending" || bindingStatus === "code" || bindingStatus === "confirming" || bindingStatus === "saving" || bindingStatus === "success"}
                     >
                       <SelectTrigger>
                         <SelectValue placeholder="选择平台" />
@@ -857,6 +965,37 @@ function AccountPageContent() {
                       </SelectContent>
                     </Select>
                   </div>
+                  {!formState.id && (
+                    <div className="space-y-2">
+                      <Label>登录代理 IP</Label>
+                      <Select
+                        value={selectedLoginProxyId}
+                        onValueChange={setSelectedLoginProxyId}
+                        disabled={bindingStatus === "pending" || bindingStatus === "code" || bindingStatus === "confirming" || bindingStatus === "saving" || bindingStatus === "success"}
+                      >
+                        <SelectTrigger>
+                          <SelectValue placeholder={isLoginProxyFetching ? "正在加载可用代理..." : "选择用于本次登录的代理"} />
+                        </SelectTrigger>
+                      <SelectContent>
+                          <SelectItem value={LOCAL_DIRECT_LOGIN_PROXY}>
+                            本地直连（仅测试，不绑定 IP）
+                          </SelectItem>
+                          {loginProxies.map((proxy) => (
+                            <SelectItem key={proxy.id} value={proxy.id}>
+                              <span className="block truncate">
+                                {proxy.ip}:{proxy.port} · {String(proxy.protocol).toUpperCase()} · {proxy.country || "待定位"} · {proxy.bound_account_ids.length}/{proxy.max_bindings}
+                                {proxy.note ? ` · 备注：${proxy.note}` : ""}
+                              </span>
+                            </SelectItem>
+                          ))}
+                          {!isLoginProxyFetching && loginProxies.length === 0 && (
+                            <SelectItem value="no-login-proxy" disabled>暂无可用于登录的代理</SelectItem>
+                          )}
+                        </SelectContent>
+                      </Select>
+                      <p className="text-xs text-white/50">选择代理时，扫码、确认与账号信息读取全程使用该代理，成功后自动绑定；本地直连仅用于测试，不绑定 IP。</p>
+                    </div>
+                  )}
                   <div className="space-y-2">
                     <Label>备注（可选）</Label>
                     <Input
@@ -871,7 +1010,11 @@ function AccountPageContent() {
                         {formState.platform === "kuaishou" ? "浏览器登录" : "二维码登录"}
                       </p>
                       <p className="text-xs text-white/60">
-                        {formState.platform === "kuaishou" ? "点击按钮打开快手有头浏览器" : "点击按钮获取二维码"}
+                        {bindingStatus === "saving" || bindingStatus === "success"
+                          ? "平台登录已确认，无需再次扫码"
+                          : bindingStatus === "confirming"
+                            ? "扫码已完成，等待平台确认"
+                            : formState.platform === "kuaishou" ? "点击按钮打开快手有头浏览器" : "点击按钮获取二维码"}
                       </p>
                       <div className="mt-4 flex flex-col items-center justify-center gap-3 py-4">
                         {bindingStatus === "idle" && (
@@ -918,14 +1061,30 @@ function AccountPageContent() {
                             </Button>
                           </div>
                         )}
+                        {bindingStatus === "confirming" && (
+                          <div className="flex w-full flex-col items-center gap-3 rounded-2xl border border-amber-500/30 bg-amber-500/10 p-5 text-center">
+                            <Loader2 className="h-7 w-7 animate-spin text-amber-200" />
+                            <p className="text-sm font-semibold text-amber-100">已扫码，等待平台确认登录</p>
+                            <p className="text-xs text-amber-100/70">{loginMessage}</p>
+                          </div>
+                        )}
+                        {bindingStatus === "saving" && (
+                          <div role="status" className="flex w-full flex-col items-center gap-3 rounded-2xl border border-emerald-500/30 bg-emerald-500/10 p-5 text-center">
+                            <Loader2 className="h-7 w-7 animate-spin text-emerald-200" />
+                            <p className="text-sm font-semibold text-emerald-100">登录已确认，正在保存账号</p>
+                            <p className="text-xs text-emerald-100/70">{loginMessage}</p>
+                            <p className="text-xs text-emerald-100/70">浏览器自动关闭属于正常流程，无需再次扫码，完成后自动刷新账号列表。</p>
+                          </div>
+                        )}
                         {bindingStatus === "success" && (
                           <div className="flex flex-col items-center gap-2 rounded-2xl border border-emerald-500/30 bg-emerald-500/10 p-3 text-sm text-emerald-100">
-                            <span>已完成扫码，可点击下一步完成绑定</span>
+                            <span>账号已保存，正在刷新列表</span>
+                            {loginMessage && <p className="text-xs">{loginMessage}</p>}
                           </div>
                         )}
                         {bindingStatus === "error" && (
                           <div className="flex flex-col items-center gap-2 rounded-2xl border border-red-500/30 bg-red-500/10 p-3 text-sm text-red-100">
-                            <span>连接出错，请重新获取二维码</span>
+                            <span>{loginMessage || "连接出错，请重新获取二维码"}</span>
                             <Button size="sm" variant="ghost" className="rounded-xl bg-white/10" onClick={startBinding}>
                               重新获取
                             </Button>
@@ -939,8 +1098,20 @@ function AccountPageContent() {
                   <Button variant="ghost" className="rounded-2xl border border-white/10 bg-white/5" onClick={() => setDialogOpen(false)}>
                     取消
                   </Button>
-                  <Button className="rounded-2xl" onClick={handleSaveAccount}>
-                    {formState.id ? "保存修改" : bindingStatus === "success" ? "完成绑定" : "下一步"}
+                  <Button
+                    className="rounded-2xl"
+                    onClick={handleSaveAccount}
+                    disabled={bindingStatus === "pending" || bindingStatus === "code" || bindingStatus === "confirming" || bindingStatus === "saving"}
+                  >
+                    {formState.id
+                      ? "保存修改"
+                      : bindingStatus === "saving"
+                        ? "正在保存..."
+                        : bindingStatus === "confirming"
+                          ? "等待确认..."
+                        : bindingStatus === "success"
+                          ? "完成绑定"
+                          : "下一步"}
                   </Button>
                 </DialogFooter>
               </DialogContent>
@@ -998,6 +1169,11 @@ function AccountPageContent() {
                     }
                   }
 
+                  // Worker persists every completed check before responding. Fetch the
+                  // persisted rows now, rather than letting the next 10-second poll
+                  // replace the just-rendered local results with an older snapshot.
+                  await refetch()
+
                   const errorCount = allDetails.filter((item) => item.login_status === "error").length
                   const loggedInCount = allDetails.filter((item) => item.login_status === "logged_in").length
                   const expiredCount = allDetails.filter((item) => item.login_status === "session_expired").length
@@ -1038,7 +1214,7 @@ function AccountPageContent() {
               className="rounded-2xl"
               onClick={async () => {
                 try {
-                  const res = await fetch(`${backendBaseUrl}/api/v1/accounts/invalid`, { method: "DELETE" })
+                  const res = await fetch(`/api/v1/accounts/invalid`, { method: "DELETE" })
                   const json = await res.json()
                   if (json.success) {
                     toast({

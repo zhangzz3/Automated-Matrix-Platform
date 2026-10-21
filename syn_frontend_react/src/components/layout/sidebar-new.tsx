@@ -21,7 +21,6 @@ import {
   Play,
   Search,
   Settings,
-  Send,
   SlidersHorizontal,
   TrendingUp,
   UsersRound,
@@ -137,7 +136,6 @@ const navSections: NavSection[] = [
       label: "智能",
       items: [
         { label: "评论回复", href: "/comment-replies", icon: MessageCircleReply },
-        { label: "引流评论", href: "/douyin-traffic", icon: Send },
         { label: "搜索引流", href: "/douyin-search-outreach", icon: Search },
       ],
     },

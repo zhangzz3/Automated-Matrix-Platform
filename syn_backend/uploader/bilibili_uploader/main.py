@@ -123,6 +123,11 @@ class BilibiliUploader(object):
         import os
         from contextlib import redirect_stdout, redirect_stderr
 
+        if self.proxy:
+            raise RuntimeError(
+                "B站分片上传器当前无法为全部 requests/aiohttp 请求注入绑定代理，已停止以防止本机直连"
+            )
+
         # 先通过浏览器刷新 Cookie（获取最完整的认证信息）
         bilibili_logger.info('[+] 准备刷新 Bilibili Cookie...')
         try:

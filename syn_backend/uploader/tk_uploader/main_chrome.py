@@ -83,6 +83,7 @@ class TiktokVideo(object):
         proxy=None,
         account_id=None,
         user_id=None,
+        disable_proxy=True,
     ):
         self.title = title
         self.file_path = file_path
@@ -92,6 +93,7 @@ class TiktokVideo(object):
         self.proxy = proxy
         self.account_id = str(account_id or "").strip()
         self.user_id = str(user_id or "").strip()
+        self.disable_proxy = bool(disable_proxy)
         self.fingerprint = None
         self.account_file = account_file
         self.local_executable_path = LOCAL_CHROME_PATH
@@ -1186,6 +1188,13 @@ class TiktokVideo(object):
         if self.proxy and self.proxy.get("server"):
             launch_options["proxy"] = self.proxy
             tiktok_logger.info(f"[Proxy] TikTok browser using {self.proxy.get('server')}")
+        elif self.disable_proxy and not self.proxy:
+            launch_options["env"] = {
+                str(name): str(value)
+                for name, value in os.environ.items()
+                if str(name).lower() not in {"http_proxy", "https_proxy", "all_proxy"}
+            }
+            launch_options.setdefault("args", []).extend(["--no-proxy-server", "--proxy-bypass-list=*"])
         else:
             tiktok_logger.info("[Proxy] TikTok browser using default network")
 

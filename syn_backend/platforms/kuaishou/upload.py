@@ -94,6 +94,7 @@ class KuaishouUpload(BasePlatform):
             image_paths=image_paths,
             description=description or "",
             proxy=kwargs.get("proxy"),
+            disable_proxy=bool(kwargs.get("disable_proxy", not kwargs.get("proxy"))),
         )
         await uploader.main()
 

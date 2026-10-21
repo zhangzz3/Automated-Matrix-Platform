@@ -104,6 +104,7 @@ class TikTokUpload(BasePlatform):
             account_file,
             thumbnail_path=thumbnail_path,
             proxy=kwargs.get("proxy"),
+            disable_proxy=bool(kwargs.get("disable_proxy", not kwargs.get("proxy"))),
             account_id=kwargs.get("account_id"),
             user_id=kwargs.get("user_id"),
         )

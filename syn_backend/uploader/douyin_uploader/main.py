@@ -333,6 +333,13 @@ class DouYinVideo(object):
         if self.proxy:
             launch_kwargs["proxy"] = self.proxy
             douyin_logger.info(f"Using Proxy: {self.proxy.get('server')}")
+        else:
+            launch_kwargs["env"] = {
+                str(name): str(value)
+                for name, value in os.environ.items()
+                if str(name).lower() not in {"http_proxy", "https_proxy", "all_proxy"}
+            }
+            launch_kwargs.setdefault("args", []).extend(["--no-proxy-server", "--proxy-bypass-list=*"])
 
         browser = await playwright.chromium.launch(**launch_kwargs)
         # 创建一个浏览器上下文，使用指定的 cookie 文件

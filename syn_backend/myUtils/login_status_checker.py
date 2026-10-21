@@ -55,21 +55,29 @@ class LoginStatusChecker:
         except Exception as e:
             logger.error(f"[LoginStatusChecker] 添加 login_status 字段失败: {e}")
 
-    def update_login_status(self, account_id: str, platform: str, login_status: str):
-        """更新账号登录状态（仅更新 login_status 字段）"""
+    def update_login_status(self, account_id: str, platform: str, login_status: str) -> bool:
+        """更新账号登录状态，并确认结果已写入当前账号记录。"""
         try:
-            with sqlite3.connect(self.db_path) as conn:
-                conn.execute(
+            with sqlite3.connect(self.db_path, timeout=5) as conn:
+                conn.execute("PRAGMA busy_timeout = 5000")
+                cursor = conn.execute(
                     """
                     UPDATE cookie_accounts
-                    SET login_status = ?
+                    SET login_status = ?, last_checked = ?
                     WHERE account_id = ? AND platform = ?
                     """,
-                    (login_status, account_id, platform),
+                    (login_status, datetime.now().isoformat(), account_id, platform),
                 )
+                if cursor.rowcount != 1:
+                    logger.warning(
+                        f"[LoginStatusChecker] 未找到账号 {account_id} ({platform})，登录状态未写入"
+                    )
+                    return False
                 logger.info(f"[LoginStatusChecker] 更新账号 {account_id} ({platform}) 登录状态: {login_status}")
+                return True
         except Exception as e:
             logger.error(f"[LoginStatusChecker] 更新登录状态失败 {account_id}: {e}")
+            return False
 
     async def check_single_account_login_status(
         self, account_id: str, platform: str, cookie_file: str
@@ -93,16 +101,6 @@ class LoginStatusChecker:
             "final_url": None,
             "error": None,
         }
-
-        # B站账号默认在线(使用不同登录机制)
-        if platform == "bilibili":
-            result["login_status"] = "logged_in"
-            result["error"] = "B站账号使用不同登录机制,默认标记为在线"
-            logger.info(f"[LoginStatusChecker] {account_id} (bilibili) 默认标记为在线")
-
-            # 更新数据库状态为在线
-            self.update_login_status(account_id, platform, "logged_in")
-            return result
 
         # 获取创作者中心URL
         creator_url = PLATFORM_CREATOR_URLS.get(platform)
@@ -132,7 +130,7 @@ class LoginStatusChecker:
         # 调用 Playwright Worker 的 /creator/open 接口
         try:
             network = resolve_account_network(account_id, account_file=cookie_file, platform=platform)
-            async with httpx.AsyncClient(timeout=60.0) as client:
+            async with httpx.AsyncClient(timeout=60.0, trust_env=False) as client:
                 payload = {
                     "platform": platform,
                     "account_id": account_id,
@@ -140,9 +138,8 @@ class LoginStatusChecker:
                     "headless": True,  # 无头模式
                     "keep_alive": False,  # 检查完立即关闭
                 }
-                if network.get("proxy"):
-                    payload["proxy"] = network["proxy"]
-                    payload["disable_proxy"] = False
+                payload["proxy"] = network.get("proxy")
+                payload["disable_proxy"] = bool(network.get("disable_proxy", True))
 
                 logger.info(f"[LoginStatusChecker] 调用 Playwright Worker 检查 {platform} 账号: {account_id}")
 
@@ -224,10 +221,10 @@ class LoginStatusChecker:
         """
         all_accounts = cookie_manager.list_flat_accounts()
 
-        # 只检查状态为 'valid' 的账号,且排除B站账号
+        # 只检查状态为 'valid' 的账号；所有平台均由 Worker 统一校验。
         valid_accounts = [
             acc for acc in all_accounts
-            if acc.get("status") == "valid" and acc.get("platform") != "bilibili"
+            if acc.get("status") == "valid"
         ]
 
         if not valid_accounts:
@@ -249,7 +246,7 @@ class LoginStatusChecker:
         self.rotation_index = end_index
 
         logger.info(
-            f"[LoginStatusChecker] 获取第 {self.rotation_index}/{total_accounts} 批账号 (本批 {len(batch)} 个, 已排除B站账号)"
+            f"[LoginStatusChecker] 获取第 {self.rotation_index}/{total_accounts} 批账号 (本批 {len(batch)} 个)"
         )
 
         return batch

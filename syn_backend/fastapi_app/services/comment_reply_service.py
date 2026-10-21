@@ -304,6 +304,8 @@ class CommentReplyService:
             config = {}
         if not isinstance(config, dict):
             config = {}
+        # Older configurations never explicitly opted in to automatic deletion.
+        config["auto_delete"] = config.get("auto_delete") is True
         config["enabled"] = bool(row["enabled"])
         self._auto_config = config
 
@@ -1960,6 +1962,7 @@ class CommentReplyService:
         limit: int = 20,
         auto_reply: bool = False,
         ai_reply: bool = False,
+        auto_delete: bool = False,
     ) -> Dict[str, Any]:
         # AI mode owns the send decision. Do not let the legacy keyword path
         # send before the AI risk gate has completed.
@@ -1982,6 +1985,7 @@ class CommentReplyService:
                         limit=limit,
                         auto_reply=auto_reply,
                         ai_reply=ai_reply,
+                        auto_delete=auto_delete,
                     )
                     account_results.append(
                         {
@@ -2001,6 +2005,14 @@ class CommentReplyService:
                     errors.append({"account_id": current_id, "error": error})
                     logger.warning(f"[CommentReply] sync failed for {current_id}: {error}")
 
+            success_count = len(account_results)
+            failed_count = len(errors)
+            sync_status = "partial" if success_count and failed_count else "failed" if failed_count else "success"
+            error_summary = None
+            if errors:
+                prefix = "部分账号同步失败" if success_count else "全部账号同步失败"
+                details = "；".join(str(item["error"]) for item in errors[:3])
+                error_summary = f"{prefix}（成功 {success_count} 个，失败 {failed_count} 个）：{details}"
             return {
                 "account_id": "all",
                 "account_ids": [str(account.get("account_id") or "") for account in accounts],
@@ -2016,6 +2028,10 @@ class CommentReplyService:
                 "items": synced_items,
                 "accounts": account_results,
                 "errors": errors,
+                "sync_status": sync_status,
+                "success_count": success_count,
+                "failed_count": failed_count,
+                "error_summary": error_summary,
             }
 
         return await self._sync_single_douyin_account(
@@ -2024,6 +2040,7 @@ class CommentReplyService:
             limit=limit,
             auto_reply=auto_reply,
             ai_reply=ai_reply,
+            auto_delete=auto_delete,
         )
 
     async def _sync_single_douyin_account(
@@ -2034,6 +2051,7 @@ class CommentReplyService:
         limit: int = 20,
         auto_reply: bool = False,
         ai_reply: bool = False,
+        auto_delete: bool = False,
     ) -> Dict[str, Any]:
         account = self._find_account(account_id, "douyin")
         cookie_header = self._cookie_header_for_account(account)
@@ -2079,6 +2097,7 @@ class CommentReplyService:
                     normalized,
                     auto_reply=auto_reply,
                     ai_reply=ai_reply,
+                    auto_delete=auto_delete,
                 )
                 synced.append(saved)
                 level1_count += 1
@@ -2114,6 +2133,7 @@ class CommentReplyService:
                         normalized_reply,
                         auto_reply=False,
                         ai_reply=False,
+                        auto_delete=auto_delete,
                     )
                     synced.append(saved_reply)
                     level2_count += 1
@@ -2139,6 +2159,7 @@ class CommentReplyService:
         *,
         auto_reply: bool,
         ai_reply: bool = False,
+        auto_delete: bool = False,
     ) -> tuple[Dict[str, Any], int, int]:
         delete_rule: Optional[Dict[str, Any]] = None
         rule: Optional[Dict[str, Any]] = None
@@ -2163,7 +2184,8 @@ class CommentReplyService:
                 normalized["status"] = "suggested"
 
         saved = self._upsert_comment(normalized)
-        if delete_rule and delete_rule.get("auto_delete") and saved.get("status") != "deleted":
+        # Matching a rule can suggest deletion; executing it requires both opt-ins.
+        if auto_delete and delete_rule and delete_rule.get("auto_delete") and saved.get("status") != "deleted":
             try:
                 delete_result = await self.delete_comment(saved["id"])
                 if delete_result.get("deleted"):
@@ -2206,6 +2228,7 @@ class CommentReplyService:
         limit: int = 20,
         interval_seconds: int = 300,
         ai_reply: bool = False,
+        auto_delete: bool = False,
     ) -> Dict[str, Any]:
         all_accounts = self._is_all_accounts_target(account_id)
         account_ids: List[str] = []
@@ -2229,6 +2252,7 @@ class CommentReplyService:
             "limit": limit,
             "interval_seconds": interval_seconds,
             "ai_reply": bool(ai_reply),
+            "auto_delete": bool(auto_delete),
             "started_at": now_beijing_iso(),
             "enabled": True,
         }
@@ -2274,6 +2298,7 @@ class CommentReplyService:
         running = bool(self._auto_task and not self._auto_task.done())
         return {
             "running": running,
+            "supports_auto_delete_gate": True,
             "config": self._auto_config if running else self._auto_config,
             "last_result": self._auto_last_result,
             "last_error": self._auto_last_error,
@@ -2335,6 +2360,7 @@ class CommentReplyService:
                     limit=config.get("limit", 20),
                     auto_reply=not bool(config.get("ai_reply")),
                     ai_reply=bool(config.get("ai_reply")),
+                    auto_delete=config.get("auto_delete") is True,
                 )
                 if config.get("ai_reply"):
                     self._auto_last_result["ai_job_result"] = await self.process_ai_reply_jobs(
@@ -2344,7 +2370,7 @@ class CommentReplyService:
                     self._auto_last_result["ai_job_stats"] = self.get_ai_reply_job_stats(
                         account_id=config["account_id"],
                     )
-                self._auto_last_error = None
+                self._auto_last_error = self._auto_last_result.get("error_summary")
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001
@@ -3785,30 +3811,15 @@ class CommentReplyService:
         return kwargs
 
     def _resolve_account_proxy_config(self, account_id: str) -> Optional[Dict[str, str]]:
-        from fastapi_app.models.ip_pool import IPProtocol
+        from myUtils.account_network import resolve_account_network
         from fastapi_app.services.ip_pool_service import get_ip_pool_service
 
-        ip_service = get_ip_pool_service()
-        bound_ip = ip_service.get_ip_for_account(str(account_id or "").strip())
-        if not bound_ip:
-            return None
-
-        protocol = str(getattr(bound_ip.protocol, "value", bound_ip.protocol)).strip().lower()
-        if protocol == IPProtocol.DIRECT.value:
-            return None
-
-        status_value = str(getattr(bound_ip.status, "value", bound_ip.status)).strip().lower()
-        if status_value not in {"available", "in_use"}:
-            raise RuntimeError(f"账号绑定代理状态为 {status_value}，已停止评论操作")
-
-        proxy = ip_service.get_playwright_proxy_config(bound_ip)
-        if not isinstance(proxy, dict) or not str(proxy.get("server") or "").strip():
-            raise RuntimeError("账号绑定代理配置不完整，已停止评论操作")
-        return {
-            "server": str(proxy.get("server") or "").strip(),
-            "username": str(proxy.get("username") or ""),
-            "password": str(proxy.get("password") or ""),
-        }
+        network = resolve_account_network(
+            str(account_id or "").strip(),
+            platform="douyin",
+            ip_service=get_ip_pool_service(),
+        )
+        return network.get("proxy")
 
     async def _create_douyin_account_context(
         self,
@@ -3824,8 +3835,16 @@ class CommentReplyService:
             raise ValueError("account_id is missing")
 
         launch_kwargs = self._douyin_creator_launch_kwargs()
-        proxy = self._resolve_account_proxy_config(account_id)
-        disable_proxy = proxy is None
+        from myUtils.account_network import resolve_account_network
+        from fastapi_app.services.ip_pool_service import get_ip_pool_service
+
+        network = resolve_account_network(
+            account_id,
+            platform="douyin",
+            ip_service=get_ip_pool_service(),
+        )
+        proxy = network.get("proxy")
+        disable_proxy = bool(network.get("disable_proxy", not proxy))
         if proxy:
             launch_kwargs["proxy"] = proxy
 

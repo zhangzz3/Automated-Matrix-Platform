@@ -13,14 +13,18 @@ const AUTH_STORAGE_KEY = "shuzhi:user-auth"
 const SAVED_LOGIN_STORAGE_KEY = "shuzhi:saved-login"
 const AUTH_EXPIRED_EVENT = "shuzhi-auth-expired"
 const AUTH_FETCH_INTERCEPTOR_FLAG = "__shuzhiAuthFetchInterceptorInstalled"
-const TOKEN_EXPIRED_CODES = new Set([401, 403, 900009, 900010, 900011, 900012, 900013])
+const TOKEN_EXPIRED_CODES = new Set([401, 403, 900009, 900010, 900011, 900012, 900013, 900014])
 
 type AuthUser = {
   token: string
   id?: number
   account?: string
   deptId?: number
+  deptName?: string
   userId?: number
+  userName?: string
+  platType?: number
+  platform?: number
 }
 
 type AuthResponse = {
@@ -123,6 +127,36 @@ function createAuthExpiredResponse(reason: string) {
   })
 }
 
+async function validateStoredToken(
+  fetcher: typeof fetch,
+  storedAuth: AuthUser,
+): Promise<{ valid: boolean; user?: AuthUser; reason?: string; serviceUnavailable?: boolean }> {
+  try {
+    const response = await fetcher("/api/user-account/checkToken", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ token: storedAuth.token }),
+      cache: "no-store",
+    })
+    const payload = (await response.json().catch(() => null)) as AuthResponse | null
+    const serviceUnavailable =
+      response.status === 502 && getResponseMessage(payload, "").startsWith("登录服务连接失败")
+    if (serviceUnavailable) {
+      return { valid: true, user: storedAuth, serviceUnavailable: true }
+    }
+    if (!response.ok || payload?.code !== 0 || !payload.data?.token) {
+      return { valid: false, reason: getResponseMessage(payload, "登录已失效，请重新登录") }
+    }
+    return {
+      valid: true,
+      user: { ...storedAuth, ...payload.data, account: payload.data.account || storedAuth.account },
+    }
+  } catch (error) {
+    console.warn("[Auth] 登录状态校验请求失败，保留当前本地登录态", error)
+    return { valid: true, user: storedAuth, serviceUnavailable: true }
+  }
+}
+
 function installAuthFetchInterceptor() {
   const authWindow = window as Window & { [AUTH_FETCH_INTERCEPTOR_FLAG]?: boolean }
   if (authWindow[AUTH_FETCH_INTERCEPTOR_FLAG]) return
@@ -130,32 +164,26 @@ function installAuthFetchInterceptor() {
 
   const originalFetch = window.fetch.bind(window)
   let pendingTokenCheck: Promise<{ valid: boolean; reason?: string }> | null = null
+  let pendingFailureCheck: Promise<{ valid: boolean; reason?: string }> | null = null
+  let validatedToken = ""
+  let tokenValidUntil = 0
 
-  const checkCurrentToken = async () => {
+  const checkCurrentToken = async (force = false) => {
     const storedAuth = readStoredAuth()
     if (!storedAuth?.token) return { valid: false, reason: "登录已失效，请重新登录" }
-
-    try {
-      const response = await originalFetch("/api/user-account/checkToken", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ token: storedAuth.token }),
-        cache: "no-store",
-      })
-      const payload = (await response.json().catch(() => null)) as AuthResponse | null
-      if (response.status >= 500) {
-        console.warn("[Auth] 登录校验服务暂时不可用，保留当前本地登录态", payload)
-        return { valid: true }
-      }
-      if (response.status === 401 || response.status === 403 || payload?.code !== 0 || !payload.data?.token) {
-        return { valid: false, reason: getResponseMessage(payload, "登录已失效，请重新登录") }
-      }
-      saveStoredAuth({ ...storedAuth, ...payload.data, account: payload.data.account || storedAuth.account })
-      return { valid: true }
-    } catch (error) {
-      console.warn("[Auth] 登录状态校验请求失败，保留当前本地登录态", error)
+    if (!force && storedAuth.token === validatedToken && Date.now() < tokenValidUntil) {
       return { valid: true }
     }
+    const result = await validateStoredToken(originalFetch, storedAuth)
+    if (result.valid) {
+      validatedToken = storedAuth.token
+      tokenValidUntil = Date.now() + (result.serviceUnavailable ? 30_000 : 5 * 60_000)
+    } else {
+      validatedToken = ""
+      tokenValidUntil = 0
+    }
+    if (result.user && !result.serviceUnavailable) saveStoredAuth(result.user)
+    return { valid: result.valid, reason: result.reason }
   }
 
   window.fetch = async (input: FetchInput, init?: FetchInit) => {
@@ -175,13 +203,24 @@ function installAuthFetchInterceptor() {
 
     const response = await originalFetch(input, init)
     const contentType = response.headers.get("content-type") || ""
-    if (response.status === 401 || response.status === 403) {
-      dispatchAuthExpired(getResponseMessage(await readJsonSafely(response), "登录已失效，请重新登录"))
-    } else if (contentType.includes("application/json")) {
+    let authFailure = response.status === 401 || response.status === 403
+    if (!authFailure && contentType.includes("application/json")) {
       const payload = await readJsonSafely(response)
       const code = Number(payload?.subCode ?? payload?.code ?? response.status)
-      if (TOKEN_EXPIRED_CODES.has(code)) {
-        dispatchAuthExpired(getResponseMessage(payload, "登录已失效，请重新登录"))
+      authFailure = TOKEN_EXPIRED_CODES.has(code)
+    }
+    if (authFailure) {
+      // Business APIs can forward third-party 401/403 (e.g. a model API key).
+      // Only the system login service can confirm that our session expired.
+      // Bypass the preflight cache and share concurrent failure rechecks.
+      if (!pendingFailureCheck) {
+        pendingFailureCheck = checkCurrentToken(true).finally(() => {
+          pendingFailureCheck = null
+        })
+      }
+      const result = await pendingFailureCheck
+      if (!result.valid) {
+        dispatchAuthExpired(result.reason || "登录已失效，请重新登录")
       }
     }
     return response
@@ -211,6 +250,7 @@ export function AuthGate({ children }: { children: ReactNode }) {
     }
 
     window.addEventListener(AUTH_EXPIRED_EVENT, handleAuthExpired)
+    let cancelled = false
     const currentUrl = new URL(window.location.href)
     if (currentUrl.searchParams.has("_logout")) {
       window.localStorage.removeItem(AUTH_STORAGE_KEY)
@@ -219,10 +259,30 @@ export function AuthGate({ children }: { children: ReactNode }) {
       setError("已退出当前账号，请重新登录")
       currentUrl.searchParams.delete("_logout")
       window.history.replaceState(null, "", `${currentUrl.pathname}${currentUrl.search}${currentUrl.hash}`)
+      setAuthReady(true)
     } else {
       const storedUser = readStoredAuth()
-      setUser(storedUser)
-      notifyDesktopShellAuthState(Boolean(storedUser?.token))
+      if (!storedUser?.token) {
+        notifyDesktopShellAuthState(false)
+        setAuthReady(true)
+      } else {
+        void validateStoredToken(window.fetch.bind(window), storedUser).then((result) => {
+          if (cancelled) return
+          if (!result.valid) {
+            window.localStorage.removeItem(AUTH_STORAGE_KEY)
+            window.sessionStorage.removeItem(AUTH_STORAGE_KEY)
+            setUser(null)
+            setError(result.reason || "登录已失效，请重新登录")
+            notifyDesktopShellAuthState(false)
+          } else {
+            const nextUser = result.user || storedUser
+            if (!result.serviceUnavailable) saveStoredAuth(nextUser)
+            setUser(nextUser)
+            notifyDesktopShellAuthState(true)
+          }
+          setAuthReady(true)
+        })
+      }
     }
 
     const savedLogin = readSavedLogin()
@@ -231,9 +291,31 @@ export function AuthGate({ children }: { children: ReactNode }) {
       setPassword(savedLogin.password)
       setRememberLogin(true)
     }
-    setAuthReady(true)
-    return () => window.removeEventListener(AUTH_EXPIRED_EVENT, handleAuthExpired)
+    return () => {
+      cancelled = true
+      window.removeEventListener(AUTH_EXPIRED_EVENT, handleAuthExpired)
+    }
   }, [])
+
+  useEffect(() => {
+    if (!user?.token) return
+    const timer = window.setInterval(() => {
+      const current = readStoredAuth()
+      if (!current?.token) return
+      void validateStoredToken(window.fetch.bind(window), current).then((result) => {
+        if (!result.valid) {
+          dispatchAuthExpired(result.reason || "登录已失效，请重新登录")
+          return
+        }
+        const nextUser = result.user || current
+        if (!result.serviceUnavailable) {
+          saveStoredAuth(nextUser)
+          setUser(nextUser)
+        }
+      })
+    }, 15 * 60_000)
+    return () => window.clearInterval(timer)
+  }, [user?.token])
 
   const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()

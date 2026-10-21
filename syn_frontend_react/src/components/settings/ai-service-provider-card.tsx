@@ -91,9 +91,9 @@ const DEFAULT_BASE_URLS: Record<ServiceType, Partial<Record<string, string>>> = 
   },
 }
 
-function buildDefaultForm(providerOptions: ProviderOption[]): ServiceFormState {
+function buildDefaultForm(defaultProvider: string): ServiceFormState {
   return {
-    provider: providerOptions[0]?.value || "openai_compatible",
+    provider: defaultProvider,
     modelName: "",
     baseUrl: "",
     apiKey: "",
@@ -109,8 +109,11 @@ export function AIServiceProviderCard({
   defaultOpen = false,
 }: AIServiceProviderCardProps) {
   const { toast } = useToast()
+  // Parent toast updates recreate providerOptions; array identity must not
+  // trigger hydration and overwrite the user's unsaved form.
+  const defaultProvider = providerOptions[0]?.value || "openai_compatible"
   const [open, setOpen] = useState(defaultOpen)
-  const [form, setForm] = useState<ServiceFormState>(() => buildDefaultForm(providerOptions))
+  const [form, setForm] = useState<ServiceFormState>(() => buildDefaultForm(defaultProvider))
   const [savedConfig, setSavedConfig] = useState<AIModelConfigResponse | null>(null)
   const [loading, setLoading] = useState({
     hydrate: false,
@@ -137,13 +140,13 @@ export function AIServiceProviderCard({
 
       if (data) {
         setForm({
-          provider: data.provider || providerOptions[0]?.value || "openai_compatible",
+          provider: data.provider || defaultProvider,
           modelName: data.model_name || "",
           baseUrl: data.base_url || "",
           apiKey: data.api_key || "",
         })
       } else {
-        setForm(buildDefaultForm(providerOptions))
+        setForm(buildDefaultForm(defaultProvider))
       }
     } catch (error) {
       console.error(`Failed to load ${serviceType} config:`, error)
@@ -155,7 +158,7 @@ export function AIServiceProviderCard({
     } finally {
       setLoading((prev) => ({ ...prev, hydrate: false }))
     }
-  }, [providerOptions, serviceType, title, toast])
+  }, [defaultProvider, serviceType, title, toast])
 
   useEffect(() => {
     void hydrate()
@@ -267,7 +270,7 @@ export function AIServiceProviderCard({
 
       toast({
         title: `${title}连接正常`,
-        description: payload?.message || "提供商与模型接口已经连通。",
+        description: `${payload?.message || "提供商与模型接口已经连通。"} 测试不会自动保存，修改后请点击“保存配置”。`,
       })
     } catch (error) {
       toast({
@@ -292,7 +295,7 @@ export function AIServiceProviderCard({
       }
 
       setSavedConfig(null)
-      setForm(buildDefaultForm(providerOptions))
+      setForm(buildDefaultForm(defaultProvider))
       toast({
         title: `${title}已清除`,
         description: "当前服务的模型提供商配置已经删除。",
@@ -306,7 +309,7 @@ export function AIServiceProviderCard({
     } finally {
       setLoading((prev) => ({ ...prev, clear: false }))
     }
-  }, [providerOptions, serviceType, title, toast])
+  }, [defaultProvider, serviceType, title, toast])
 
   return (
     <Collapsible open={open} onOpenChange={setOpen}>

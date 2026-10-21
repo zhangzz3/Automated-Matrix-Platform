@@ -76,7 +76,9 @@ class VideoDataCollector:
     def _is_synthetic_video_id(self, video_id: Any) -> bool:
         return str(video_id or "").startswith(("dy_dom_", "ks_dom_", "xhs_dom_", "channels_dom_", "tk_dom_"))
 
-    async def _download_tiktok_oembed_cover(self, video: Dict[str, Any], cover_dir: Path) -> str:
+    async def _download_tiktok_oembed_cover(
+        self, video: Dict[str, Any], cover_dir: Path, network: Optional[Dict[str, Any]] = None
+    ) -> str:
         """Download TikTok's own oEmbed thumbnail for a public video URL."""
         video_id = str(video.get("video_id") or "").strip()
         video_url = str(video.get("video_url") or "").strip()
@@ -88,6 +90,8 @@ class VideoDataCollector:
                 timeout=20,
                 headers={"User-Agent": DEFAULT_UA},
                 follow_redirects=True,
+                proxy=self._httpx_proxy_url((network or {}).get("proxy")),
+                trust_env=False,
             ) as client:
                 embed_resp = await client.get("https://www.tiktok.com/oembed", params={"url": video_url})
                 if embed_resp.status_code != 200:
@@ -806,6 +810,53 @@ class VideoDataCollector:
             pass
         return args
 
+    @staticmethod
+    def _proxy_free_env(environment: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+        source = environment if isinstance(environment, dict) else os.environ
+        proxy_names = {"http_proxy", "https_proxy", "all_proxy"}
+        return {
+            str(name): str(value)
+            for name, value in source.items()
+            if str(name).lower() not in proxy_names
+        }
+
+    def _build_network_launch_args(self, network: Dict[str, Any]) -> Dict[str, Any]:
+        """Build browser args from the account policy and remove environment proxy leakage."""
+        launch_args = self._build_launch_args()
+        launch_args["env"] = self._proxy_free_env(launch_args.get("env"))
+        proxy = network.get("proxy")
+        if proxy:
+            launch_args["proxy"] = proxy
+        else:
+            launch_args.setdefault("args", [])
+            launch_args["args"].extend(["--no-proxy-server", "--proxy-bypass-list=*"])
+        return launch_args
+
+    @staticmethod
+    def _httpx_proxy_url(proxy: Any) -> Optional[str]:
+        if not isinstance(proxy, dict):
+            return None
+        server = str(proxy.get("server") or "").strip()
+        if not server:
+            return None
+        username = str(proxy.get("username") or "").strip()
+        password = str(proxy.get("password") or "").strip()
+        if username and password and "://" in server:
+            scheme, rest = server.split("://", 1)
+            from urllib.parse import quote
+            server = f"{scheme}://{quote(username)}:{quote(password)}@{rest}"
+        return server
+
+    def _resolve_collection_network(self, account_id: str, platform: str) -> Dict[str, Any]:
+        from myUtils.account_network import resolve_account_network
+
+        network = resolve_account_network(account_id, platform=platform)
+        logger.info(
+            f"[{platform} Collector] account={account_id} network={network.get('mode')} "
+            f"proxy={(network.get('proxy') or {}).get('server') or '-'}"
+        )
+        return network
+
     def _normalize_proxy(self, proxy: Any) -> Optional[Dict[str, str]]:
         if not proxy:
             return None
@@ -848,28 +899,7 @@ class VideoDataCollector:
 
     def _resolve_tiktok_collection_network(self, account_id: str) -> Dict[str, Any]:
         """Resolve TikTok collection networking from the account IP binding."""
-        from fastapi_app.services.ip_pool_service import get_ip_pool_service
-
-        ip_service = get_ip_pool_service()
-        bound_ip = ip_service.get_ip_for_account(str(account_id or ""))
-        if not bound_ip:
-            raise RuntimeError(
-                "该TikTok账号未绑定IP资源；为保证采集IP与发布、养号一致，"
-                "已停止采集且不会使用VPN或系统代理"
-            )
-
-        protocol = self._enum_value(bound_ip.protocol)
-        if protocol == "direct":
-            return {"mode": "bound_direct", "ip_id": str(bound_ip.id), "proxy": None}
-
-        status = self._enum_value(bound_ip.status)
-        if status in {"failed", "banned", "checking"}:
-            raise RuntimeError(f"TikTok账号绑定的IP资源当前状态为{status}，已停止数据采集")
-
-        proxy = ip_service.get_playwright_proxy_config(bound_ip)
-        if not proxy.get("server"):
-            raise RuntimeError("TikTok账号绑定的代理配置不完整，已停止数据采集")
-        return {"mode": "bound_proxy", "ip_id": str(bound_ip.id), "proxy": proxy}
+        return self._resolve_collection_network(account_id, "tiktok")
 
     @staticmethod
     def _extract_public_ip(text: str) -> str:
@@ -1213,7 +1243,18 @@ class VideoDataCollector:
         videos: List[Dict[str, Any]] = []
         rounds = 0
 
-        async with httpx.AsyncClient(headers=headers, timeout=30.0) as client:
+        try:
+            network = self._resolve_collection_network(account_id, "douyin")
+        except Exception as exc:
+            logger.error(f"[Douyin Collector] account={account_id} network resolution failed: {exc}")
+            return {"success": False, "error": str(exc), "network_mode": "network_error"}
+
+        async with httpx.AsyncClient(
+            headers=headers,
+            timeout=30.0,
+            proxy=self._httpx_proxy_url(network.get("proxy")),
+            trust_env=False,
+        ) as client:
             while has_more and rounds < 200:
                 rounds += 1
                 try:
@@ -1447,12 +1488,14 @@ class VideoDataCollector:
         if not cookie_path.exists():
             return {"success": False, "error": "Cookie file not found"}
 
+        try:
+            network = self._resolve_collection_network(account_id, "kuaishou")
+        except Exception as exc:
+            logger.error(f"[Kuaishou Collector] account={account_id} network resolution failed: {exc}")
+            return {"success": False, "error": str(exc), "network_mode": "network_error"}
+
         async with async_playwright() as p:
-            launch_args = self._build_launch_args()
-            proxy = self._detect_local_proxy("kuaishou")
-            if proxy:
-                launch_args["proxy"] = proxy
-                logger.info(f"[Kuaishou] Using proxy for collection: {proxy.get('server')}")
+            launch_args = self._build_network_launch_args(network)
 
             browser = await p.chromium.launch(**launch_args)
             context = await browser.new_context(
@@ -1648,12 +1691,14 @@ class VideoDataCollector:
         if not cookie_path.exists():
             return {"success": False, "error": "Cookie file not found"}
 
+        try:
+            network = self._resolve_collection_network(account_id, "xiaohongshu")
+        except Exception as exc:
+            logger.error(f"[XHS Collector] account={account_id} network resolution failed: {exc}")
+            return {"success": False, "error": str(exc), "network_mode": "network_error"}
+
         async with async_playwright() as p:
-            launch_args = self._build_launch_args()
-            proxy = self._detect_xhs_proxy()
-            if proxy:
-                launch_args["proxy"] = proxy
-                logger.info(f"[XHS] Using proxy for collection: {proxy.get('server')}")
+            launch_args = self._build_network_launch_args(network)
 
             browser = await p.chromium.launch(**launch_args)
             context = await browser.new_context(
@@ -1874,7 +1919,12 @@ class VideoDataCollector:
             print(f"[Douyin] API collect failed, fallback to page: {api_result.get('error')}")
 
         async with async_playwright() as p:
-            browser = await p.chromium.launch(**self._build_launch_args())
+            try:
+                network = self._resolve_collection_network(account_id, "douyin")
+            except Exception as exc:
+                logger.error(f"[Douyin Collector] account={account_id} network resolution failed: {exc}")
+                return {"success": False, "error": str(exc), "network_mode": "network_error"}
+            browser = await p.chromium.launch(**self._build_network_launch_args(network))
             context = await browser.new_context(
                 storage_state=cookie_path,
                 user_agent=DEFAULT_UA,
@@ -2318,11 +2368,14 @@ class VideoDataCollector:
         if not cookie_path.exists():
             return {"success": False, "error": "Cookie file not found"}
 
+        try:
+            network = self._resolve_collection_network(account_id, "channels")
+        except Exception as exc:
+            logger.error(f"[Channels Collector] account={account_id} network resolution failed: {exc}")
+            return {"success": False, "error": str(exc), "network_mode": "network_error"}
+
         async with async_playwright() as p:
-            launch_args = self._build_launch_args()
-            proxy = self._detect_local_proxy("channels")
-            if proxy:
-                launch_args["proxy"] = proxy
+            launch_args = self._build_network_launch_args(network)
             browser = await p.chromium.launch(**launch_args)
             context = await browser.new_context(
                 storage_state=cookie_path,
@@ -3228,7 +3281,7 @@ class VideoDataCollector:
                         and "/video/" not in video_url_for_cover
                     ):
                         video["video_url"] = f"https://www.tiktok.com/@{account_handle}/video/{video_id_for_url}"
-                    oembed_cover = await self._download_tiktok_oembed_cover(video, cover_dir)
+                    oembed_cover = await self._download_tiktok_oembed_cover(video, cover_dir, network)
                     if oembed_cover:
                         video["cover_url"] = oembed_cover
                         continue

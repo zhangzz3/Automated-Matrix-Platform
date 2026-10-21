@@ -524,6 +524,13 @@ async def open_creator_center(account_id: str):
                 )
 
         from playwright_worker.client import get_worker_client
+        from myUtils.account_network import resolve_account_network
+
+        network = resolve_account_network(account_id, platform=platform)
+        logger.info(
+            f"[Account Creator] account={account_id} network={network.get('mode')} "
+            f"proxy={(network.get('proxy') or {}).get('server') or '-'}"
+        )
         client = get_worker_client()
         try:
             data = await client.open_creator_center(
@@ -532,12 +539,16 @@ async def open_creator_center(account_id: str):
                 account_id=account_id,
                 apply_fingerprint=True,
                 headless=False,
+                proxy=network.get("proxy"),
+                disable_proxy=bool(network.get("disable_proxy", True)),
+                verify_outbound_ip=network.get("mode") == "bound_proxy",
+                expected_outbound_ip=network.get("expected_outbound_ip") or None,
                 enable_fingerprint_init_script=False,
                 enable_stealth_init_script=False,
             )
-            return Response(success=True, data=data)
+            return Response(success=True, data={**data, "network_mode": network.get("mode")})
         except Exception as e:
-            if platform != "bilibili":
+            if platform != "bilibili" or network.get("mode") == "bound_proxy":
                 raise
             logger.warning(f"B站打开创作中心失败，尝试 biliup 登录: {e}")
             data = await _open_bilibili_creator_center_with_biliup(account_id, p)
@@ -585,35 +596,27 @@ async def open_account_video(account_id: str, payload: OpenAccountVideoRequest):
         if not _has_platform_auth_cookie(storage_state, platform):
             raise BadRequestException("该账号缺少有效的平台登录 Cookie，请重新登录")
 
-        from fastapi_app.models.ip_pool import IPProtocol
-        from fastapi_app.services.ip_pool_service import get_ip_pool_service
-        ip_service = get_ip_pool_service()
-        bound_ip = ip_service.get_ip_for_account(account_id)
-        proxy = None
-        disable_proxy = True
-        verify_outbound_ip = False
-        network_mode = "unbound_direct"
-        if bound_ip:
-            protocol = str(getattr(bound_ip.protocol, "value", bound_ip.protocol)).strip().lower()
-            if protocol == IPProtocol.DIRECT.value:
-                network_mode = "bound_direct"
-            else:
-                status_value = str(getattr(bound_ip.status, "value", bound_ip.status)).strip().lower()
-                if status_value not in {"available", "in_use"}:
-                    raise BadRequestException(f"该账号绑定的代理状态为 {status_value}，已停止打开")
-                proxy = ip_service.get_playwright_proxy_config(bound_ip)
-                if not isinstance(proxy, dict) or not str(proxy.get("server") or "").strip():
-                    raise BadRequestException("该账号绑定的代理配置不完整，已停止打开")
-                disable_proxy = False
-                verify_outbound_ip = True
-                network_mode = "bound_proxy"
-
         target_url = _build_account_video_url(
             platform,
             account,
             payload.video_id or "",
             payload.video_url or "",
         )
+        from fastapi_app.services.ip_pool_service import get_ip_pool_service
+        from myUtils.account_network import resolve_account_network
+        try:
+            network = resolve_account_network(
+                account_id,
+                platform=platform,
+                target_host=urlparse(target_url).hostname if target_url else None,
+                ip_service=get_ip_pool_service(),
+            )
+        except RuntimeError as exc:
+            raise BadRequestException(str(exc)) from exc
+        proxy = network.get("proxy")
+        disable_proxy = bool(network.get("disable_proxy", True))
+        verify_outbound_ip = network.get("mode") == "bound_proxy"
+        network_mode = network.get("mode")
         from playwright_worker.client import get_worker_client
         client = get_worker_client()
         data = await client.open_creator_center(
@@ -786,6 +789,11 @@ async def open_creator_center_biliup(account_id: str):
         cookie_file = account.get("cookie_file") or account.get("cookieFile")
         if not cookie_file:
             raise BadRequestException("该账号缺少 cookie_file，无法打开创作中心")
+
+        from myUtils.account_network import resolve_account_network
+        network = resolve_account_network(account_id, platform=platform)
+        if network.get("mode") == "bound_proxy":
+            raise BadRequestException("该账号绑定了代理，biliup 兜底不支持传递账号代理，已停止以防止使用本机网络")
 
         cookie_path = resolve_cookie_file(cookie_file)
         p = Path(cookie_path)

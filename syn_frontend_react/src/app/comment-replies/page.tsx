@@ -22,6 +22,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { Textarea } from "@/components/ui/textarea"
 import { useToast } from "@/components/ui/use-toast"
 import { cn } from "@/lib/utils"
+import { commentSyncFeedback, type CommentSyncResult } from "@/lib/comment-sync-result"
 
 type Account = {
   account_id?: string
@@ -152,6 +153,7 @@ type DeleteRuleItem = {
 
 type AutoReplyStatus = {
   running: boolean
+  supports_auto_delete_gate?: boolean
   config?: {
     account_id?: string
     account_ids?: string[]
@@ -160,6 +162,7 @@ type AutoReplyStatus = {
     limit?: number
     interval_seconds?: number
     ai_reply?: boolean
+    auto_delete?: boolean
     started_at?: string
   }
   last_result?: {
@@ -492,8 +495,11 @@ export default function CommentRepliesPage() {
   const [ruleScopeAccountId, setRuleScopeAccountId] = useState("all")
   const [deleteRuleName, setDeleteRuleName] = useState("")
   const [deleteRuleKeywords, setDeleteRuleKeywords] = useState("")
-  const [deleteRuleAutoDelete, setDeleteRuleAutoDelete] = useState(true)
+  const [deleteRuleAutoDelete, setDeleteRuleAutoDelete] = useState(false)
   const [deleteRuleScopeAccountId, setDeleteRuleScopeAccountId] = useState("all")
+  const [autoDeleteOnSync, setAutoDeleteOnSync] = useState(false)
+  const [pendingDeleteOperation, setPendingDeleteOperation] = useState<"sync" | "start" | null>(null)
+  const [lastSyncError, setLastSyncError] = useState<string | null>(null)
   const [autoReplyOnSync, setAutoReplyOnSync] = useState(() => {
     if (typeof window === "undefined") return false
     try {
@@ -633,20 +639,24 @@ export default function CommentRepliesPage() {
     return () => window.clearInterval(timer)
   }, [autoStatus?.running, refreshRuntimeData])
 
-  const syncComments = async () => {
+  const syncComments = async (deleteConfirmed = false) => {
     if (!selectedAccountId) {
       toast({ title: "请选择账号", variant: "destructive" })
       return
     }
+    if (syncing) return
+    if (!autoStatus?.supports_auto_delete_gate) {
+      toast({ title: "请先更新或重启后端", description: "当前后端未确认支持独立删除开关，已阻止同步，避免误删评论。", variant: "destructive" })
+      return
+    }
+    if (autoDeleteOnSync && !deleteConfirmed) {
+      setPendingDeleteOperation("sync")
+      return
+    }
     setSyncing(true)
+    setLastSyncError(null)
     try {
-      const result = await apiFetch<{
-        synced_count: number
-        level1_count?: number
-        level2_count?: number
-        auto_reply_count?: number
-        auto_delete_count?: number
-      }>(
+      const result = await apiFetch<CommentSyncResult>(
         "/api/comment-replies/douyin/sync",
         {
         method: "POST",
@@ -656,21 +666,24 @@ export default function CommentRepliesPage() {
           limit,
           auto_reply: autoReplyOnSync,
           ai_reply: aiReplyOnSync,
+          auto_delete: autoDeleteOnSync && deleteConfirmed,
         }),
       },
       )
-      toast({
-        title: "同步完成",
-        description: `一级 ${result.level1_count || 0} 条，回复 ${result.level2_count || 0} 条，规则自动回复 ${result.auto_reply_count || 0} 条，自动删除 ${result.auto_delete_count || 0} 条`,
-      })
-      await loadData()
+      const feedback = commentSyncFeedback(result)
+      if (feedback.variant === "destructive") setLastSyncError(feedback.description)
+      toast(feedback)
     } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      setLastSyncError(message)
       toast({
         title: "同步失败",
-        description: error instanceof Error ? error.message : String(error),
+        description: message,
         variant: "destructive",
       })
     } finally {
+      // A failed/partial sync may still have saved comments before the error.
+      await loadData()
       setSyncing(false)
     }
   }
@@ -756,7 +769,7 @@ export default function CommentRepliesPage() {
       })
       setDeleteRuleName("")
       setDeleteRuleKeywords("")
-      setDeleteRuleAutoDelete(true)
+      setDeleteRuleAutoDelete(false)
       setDeleteRuleScopeAccountId("all")
       toast({ title: "删除规则已创建" })
       await loadData()
@@ -843,9 +856,18 @@ export default function CommentRepliesPage() {
     }
   }
 
-  const startAutoReply = async () => {
+  const startAutoReply = async (deleteConfirmed = false) => {
     if (!selectedAccountId) {
       toast({ title: "请选择账号", variant: "destructive" })
+      return
+    }
+    if (autoBusy) return
+    if (!autoStatus?.supports_auto_delete_gate) {
+      toast({ title: "请先更新或重启后端", description: "当前后端未确认支持独立删除开关，已阻止启动任务，避免误删评论。", variant: "destructive" })
+      return
+    }
+    if (autoDeleteOnSync && !deleteConfirmed) {
+      setPendingDeleteOperation("start")
       return
     }
     setAutoBusy(true)
@@ -858,12 +880,14 @@ export default function CommentRepliesPage() {
           limit,
           interval_seconds: 300,
           ai_reply: aiReplyOnSync,
+          auto_delete: autoDeleteOnSync && deleteConfirmed,
         }),
       })
       setAutoStatus(result)
       toast({
         title: "自动回复已启动",
-        description: aiReplyOnSync ? "系统会每 5 分钟分析一级评论，并只发送低风险结果" : "系统会每 5 分钟同步并回复命中规则的新评论",
+        description: (aiReplyOnSync ? "系统会每 5 分钟分析一级评论，并只发送低风险结果" : "系统会每 5 分钟同步并回复命中规则的新评论")
+          + (result.config?.auto_delete ? "；已开启规则自动删除" : "；自动删除已关闭"),
       })
     } catch (error) {
       toast({
@@ -1445,7 +1469,7 @@ export default function CommentRepliesPage() {
             />
           </div>
           <div className="flex items-end gap-2">
-            <Button onClick={syncComments} disabled={syncing || !selectedAccountId} className="flex-1">
+            <Button onClick={() => void syncComments()} disabled={syncing || autoBusy || !selectedAccountId} className="flex-1">
               <RefreshCw className={cn("h-4 w-4", syncing && "animate-spin")} />
               同步评论
             </Button>
@@ -1455,7 +1479,7 @@ export default function CommentRepliesPage() {
                 停止
               </Button>
             ) : (
-              <Button variant="outline" onClick={startAutoReply} disabled={autoBusy || !selectedAccountId} title="启动后台自动化">
+              <Button variant="outline" onClick={() => void startAutoReply()} disabled={autoBusy || syncing || !selectedAccountId} title="启动后台自动化">
                 <Play className="h-4 w-4" />
                 启动
               </Button>
@@ -1485,8 +1509,22 @@ export default function CommentRepliesPage() {
             />
             同步后使用 AI 分析一级评论并自动发送低风险回复
           </label>
+          <label className="flex items-center gap-2 text-red-300">
+            <input
+              type="checkbox"
+              checked={autoDeleteOnSync}
+              disabled={syncing || autoBusy}
+              onChange={(event) => setAutoDeleteOnSync(event.target.checked)}
+            />
+            允许本次同步 / 新启动任务按规则自动删除（执行前需确认）
+          </label>
+          <span className="text-xs text-white/45">默认只标记命中的删除规则，不删除平台评论；自动删除独立于自动回复开关。</span>
+          {autoStatus && !autoStatus.supports_auto_delete_gate && (
+            <span className="text-red-300" role="alert">当前后端尚未支持独立删除开关，请更新或重启后端后再同步、启动任务；已有旧任务请先停止。</span>
+          )}
           <span>
             后台自动：{autoStatus?.running ? "运行中" : "已停止"}
+            {autoStatus?.running ? `，任务自动删除：${autoStatus.config?.auto_delete ? "已开启（停止任务后关闭）" : "已关闭"}` : ""}
             {autoStatus?.last_result
               ? `，上次同步 一级 ${autoStatus.last_result.level1_count || 0} 条、回复 ${autoStatus.last_result.level2_count || 0} 条，自动回复 ${autoStatus.last_result.auto_reply_count || 0} 条，删除 ${autoStatus.last_result.auto_delete_count || 0} 条${autoStatus.last_result.last_sync_at ? `，时间 ${autoStatus.last_result.last_sync_at}` : ""}`
               : ""}
@@ -1498,6 +1536,7 @@ export default function CommentRepliesPage() {
               : ""}
           </span>
           {autoStatus?.last_error && <span className="text-red-300">错误：{autoStatus.last_error}</span>}
+          {lastSyncError && <span className="text-red-300" role="alert">上次手动同步异常：{lastSyncError}</span>}
         </div>
       </PageSection>
 
@@ -1880,6 +1919,7 @@ export default function CommentRepliesPage() {
                     />
                     命中后自动删除
                   </label>
+                  <p className="text-xs text-white/45">仅设置此规则的删除权限。执行时还需开启同步 / 任务的自动删除并确认；关键词按包含匹配。</p>
                   <Button className="w-full" onClick={createDeleteRule}>
                     <Plus className="h-4 w-4" />
                     添加删除规则
@@ -1917,6 +1957,32 @@ export default function CommentRepliesPage() {
           </PageSection>
         </TabsContent>
       </Tabs>
+
+      <AlertDialog open={pendingDeleteOperation !== null} onOpenChange={(open) => { if (!open) setPendingDeleteOperation(null) }}>
+        <AlertDialogContent className="rounded-md">
+          <AlertDialogHeader>
+            <AlertDialogTitle>确认允许自动删除评论？</AlertDialogTitle>
+            <AlertDialogDescription>
+              {pendingDeleteOperation === "start" ? "新启动的后台任务将在每轮同步时" : "本次同步将"}
+              删除选中范围内命中“自动删除”规则的访客评论（包含二级评论），且平台删除不可恢复。
+              关键词按包含匹配，不是整句相等。取消后不会执行此操作。
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <p className="text-sm text-white/80">
+            账号范围：{selectedAccountId === "all" ? "所有抖音账号" : accountNameOf(douyinAccounts.find((account) => accountIdOf(account) === selectedAccountId) || { account_id: selectedAccountId })}
+            ；作品范围：{videoId.trim() || "本地最近作品"}
+          </p>
+          <AlertDialogFooter>
+            <AlertDialogCancel>取消</AlertDialogCancel>
+            <AlertDialogAction className="bg-red-600 hover:bg-red-500" onClick={() => {
+              const operation = pendingDeleteOperation
+              setPendingDeleteOperation(null)
+              if (operation === "sync") void syncComments(true)
+              if (operation === "start") void startAutoReply(true)
+            }}>确认执行（含自动删除）</AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
 
       <AlertDialog
         open={Boolean(pendingOutboundDelete)}

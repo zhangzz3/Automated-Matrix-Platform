@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from "next/server"
 
 const DEFAULT_USER_ACCOUNT_API_BASE = "https://erp.zzhglm.cn/prod-api/auto/autoUserAccount"
+const AUTOMATION_ACCOUNT_PLAT_TYPE = 0
+const WINDOWS_PLATFORM = 1
 
 function getUserAccountApiBase() {
   const raw =
@@ -20,9 +22,17 @@ export async function POST(request: NextRequest, context: { params: Promise<{ ac
     return NextResponse.json({ code: 404, msg: "接口不存在", data: null }, { status: 404 })
   }
 
-  let payload: unknown
+  let payload: Record<string, unknown>
   try {
-    payload = await request.json()
+    const rawPayload = await request.json()
+    if (!rawPayload || typeof rawPayload !== "object" || Array.isArray(rawPayload)) {
+      throw new Error("invalid payload")
+    }
+    payload = {
+      ...(rawPayload as Record<string, unknown>),
+      platType: AUTOMATION_ACCOUNT_PLAT_TYPE,
+      platform: WINDOWS_PLATFORM,
+    }
   } catch {
     return NextResponse.json({ code: 400, msg: "请求参数错误", data: null }, { status: 400 })
   }

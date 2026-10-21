@@ -199,8 +199,14 @@ foreach ($ownerPid in $redisOwner) {
 }
 Start-Sleep -Seconds 1
 
-if ($env:SYNAPSE_DATA_DIR -eq $appDataDir) {
+if ($env:SYNAPSE_DATA_DIR -eq $appDataDir -and $env:SYNAPSE_MIGRATE_PROJECT_DATA -eq "1") {
+  # Project-local runtime data may be a historical development snapshot.  It
+  # must never be merged into a user's AppData automatically, especially after
+  # that user has intentionally cleared their application data.  Operators who
+  # are performing a deliberate legacy migration can opt in for one launch.
   Initialize-SynapseDataDir $backend $env:SYNAPSE_DATA_DIR
+} elseif ($env:SYNAPSE_DATA_DIR -eq $appDataDir) {
+  Write-Host "[INFO] Using AppData data only. Set SYNAPSE_MIGRATE_PROJECT_DATA=1 to run a deliberate legacy migration."
 }
 
 if (-not (Test-ListeningPort 6379)) {

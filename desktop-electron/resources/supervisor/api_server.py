@@ -10,7 +10,6 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import logging
 import threading
-import time
 
 logger = logging.getLogger(__name__)
 
@@ -64,7 +63,7 @@ class SupervisorAPIHandler(BaseHTTPRequestHandler):
             return self._run_action(self.supervisor.start_all, "All services started")
 
         if self.path == "/api/stop":
-            return self._run_action(self.supervisor.manager.stop_all, "All services stopped")
+            return self._run_action(self.supervisor.stop_all, "All services stopped")
 
         if self.path == "/api/restart":
             with self.__class__.restart_lock:
@@ -75,8 +74,9 @@ class SupervisorAPIHandler(BaseHTTPRequestHandler):
 
             def _restart_all_async():
                 try:
-                    self.supervisor.manager.stop_all()
-                    self.supervisor.start_all()
+                    with self.supervisor.lifecycle_lock:
+                        self.supervisor.stop_all()
+                        self.supervisor.start_all()
                     logger.info("All services restarted successfully")
                 except Exception as exc:
                     logger.error("Restart all services failed: %s", exc, exc_info=True)
@@ -106,11 +106,7 @@ class SupervisorAPIHandler(BaseHTTPRequestHandler):
                 return
 
             try:
-                if self.supervisor.manager.is_running(service):
-                    self.supervisor.manager.stop_process(service)
-                    time.sleep(1)
-
-                started = self.supervisor.start_named_service(service)
+                started = self.supervisor.restart_service(service)
                 service_status = self.supervisor.get_service_status(service)
                 if not started and not service_status.get("running"):
                     self._send_json(

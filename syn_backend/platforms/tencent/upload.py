@@ -71,6 +71,7 @@ class TencentUpload(BasePlatform):
             category=category or TencentZoneTypes.LIFESTYLE.value,
             thumbnail_path=thumbnail_path,
             proxy=kwargs.get("proxy"),
+            disable_proxy=bool(kwargs.get("disable_proxy", not kwargs.get("proxy"))),
             account_id=kwargs.get("account_id"),
             description=description or "",
         )

@@ -95,6 +95,7 @@ interface ProxyIP {
     fail_count: number
     total_used: number
     provider?: string
+    note?: string | null
     vmess_uuid?: string
     vmess_alter_id?: number
     vmess_security?: string
@@ -152,6 +153,9 @@ export default function IPPoolPage() {
     const [isAddDialogOpen, setIsAddDialogOpen] = useState(false)
     const [bindDialogIP, setBindDialogIP] = useState<ProxyIP | null>(null)
     const [replaceTargetIP, setReplaceTargetIP] = useState<ProxyIP | null>(null)
+    const [editingNoteId, setEditingNoteId] = useState<string | null>(null)
+    const [noteDraft, setNoteDraft] = useState("")
+    const [savingNoteId, setSavingNoteId] = useState<string | null>(null)
     const [addMode, setAddMode] = useState<'qingguo' | 'manual'>('qingguo')
 
     // Queries
@@ -309,6 +313,30 @@ export default function IPPoolPage() {
         }
     })
 
+    const saveIPNote = async (ip: ProxyIP) => {
+        const note = noteDraft.trim()
+        setSavingNoteId(ip.id)
+        try {
+            const res = await fetch(`/api/v1/ip-pool/${ip.id}/note`, {
+                method: "PATCH",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ note }),
+            })
+            if (!res.ok) throw new Error(await res.text())
+            queryClient.invalidateQueries({ queryKey: ["ip-pool", "list"] })
+            setEditingNoteId(null)
+            toast({ title: "备注已保存" })
+        } catch (error) {
+            toast({
+                variant: "destructive",
+                title: "保存备注失败",
+                description: error instanceof Error ? error.message : String(error),
+            })
+        } finally {
+            setSavingNoteId(null)
+        }
+    }
+
     const ips: ProxyIP[] = ipListResponse?.result?.items || []
     const accounts: Account[] = accountsResponse?.result?.items || accountsResponse?.items || []
     const isDirectIP = (ip: ProxyIP) => ip.protocol === "direct"
@@ -338,7 +366,8 @@ export default function IPPoolPage() {
         vmess_path: "",
         vmess_tls: false,
         vmess_sni: "",
-        vmess_allow_insecure: false
+        vmess_allow_insecure: false,
+        note: "",
     })
 
     const [qgLink, setQgLink] = useState("")
@@ -414,6 +443,7 @@ export default function IPPoolPage() {
                                 <TableHead>健康度</TableHead>
                                 <TableHead>绑定数</TableHead>
                                 <TableHead>最后检测</TableHead>
+                                <TableHead>备注</TableHead>
                                 <TableHead className="text-right">操作</TableHead>
                             </TableRow>
                         </TableHeader>
@@ -494,6 +524,36 @@ export default function IPPoolPage() {
                                             return Number.isNaN(date.getTime()) ? '-' : date.toLocaleString()
                                         })()}
                                     </TableCell>
+                                    <TableCell className="min-w-[190px]">
+                                        {editingNoteId === ip.id ? (
+                                            <div className="flex items-center gap-2">
+                                                <Input
+                                                    value={noteDraft}
+                                                    maxLength={200}
+                                                    aria-label={`${ip.ip}备注`}
+                                                    onChange={(event) => setNoteDraft(event.target.value)}
+                                                    onKeyDown={(event) => {
+                                                        if (event.key === "Enter") { event.preventDefault(); void saveIPNote(ip) }
+                                                        if (event.key === "Escape") setEditingNoteId(null)
+                                                    }}
+                                                    autoFocus
+                                                />
+                                                <Button size="sm" onClick={() => void saveIPNote(ip)} disabled={savingNoteId === ip.id}>
+                                                    {savingNoteId === ip.id ? "..." : "保存"}
+                                                </Button>
+                                                <Button size="sm" variant="ghost" onClick={() => setEditingNoteId(null)} disabled={savingNoteId === ip.id}>取消</Button>
+                                            </div>
+                                        ) : (
+                                            <button
+                                                type="button"
+                                                className="max-w-[260px] truncate text-left text-sm hover:text-primary"
+                                                title={ip.note || "点击填写备注"}
+                                                onClick={() => { setEditingNoteId(ip.id); setNoteDraft(ip.note || "") }}
+                                            >
+                                                {ip.note || <span className="text-muted-foreground">添加备注</span>}
+                                            </button>
+                                        )}
+                                    </TableCell>
                                     <TableCell className="text-right">
                                         <DropdownMenu>
                                             <DropdownMenuTrigger asChild>
@@ -547,7 +607,7 @@ export default function IPPoolPage() {
                             ))}
                             {ips.length === 0 && (
                                 <TableRow>
-                                    <TableCell colSpan={8} className="h-24 text-center text-muted-foreground">
+                                    <TableCell colSpan={9} className="h-24 text-center text-muted-foreground">
                                         暂无IP资源，请先添加
                                     </TableCell>
                                 </TableRow>
@@ -601,7 +661,8 @@ export default function IPPoolPage() {
                                     vmess_path: "",
                                     vmess_tls: false,
                                     vmess_sni: "",
-                                    vmess_allow_insecure: false
+                                    vmess_allow_insecure: false,
+                                    note: ""
                                 })
                                 setAddMode('manual')
                             }}
@@ -812,6 +873,15 @@ export default function IPPoolPage() {
                                     type="number"
                                     value={addForm.max_bindings}
                                     onChange={e => setAddForm(prev => ({ ...prev, max_bindings: parseInt(e.target.value) }))}
+                                />
+                            </div>
+                            <div className="space-y-2">
+                                <Label>备注</Label>
+                                <Input
+                                    value={addForm.note}
+                                    maxLength={200}
+                                    onChange={e => setAddForm(prev => ({ ...prev, note: e.target.value }))}
+                                    placeholder="例如：地区、线路、供应商说明"
                                 />
                             </div>
                         </div>

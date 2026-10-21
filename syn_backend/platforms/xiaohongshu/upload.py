@@ -105,6 +105,7 @@ class XiaohongshuUpload(BasePlatform):
                 account_file=account_file,
                 description=description or "",
                 proxy=kwargs.get("proxy"),
+                disable_proxy=bool(kwargs.get("disable_proxy", not kwargs.get("proxy"))),
             )
         else:
             uploader = XiaoHongShuVideo(
@@ -115,6 +116,7 @@ class XiaohongshuUpload(BasePlatform):
                 account_file=account_file,
                 thumbnail_path=thumbnail_path,
                 proxy=kwargs.get("proxy"),
+                disable_proxy=bool(kwargs.get("disable_proxy", not kwargs.get("proxy"))),
                 description=description or "",
             )
         await uploader.main()

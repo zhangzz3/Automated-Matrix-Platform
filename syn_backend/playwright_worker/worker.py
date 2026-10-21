@@ -757,6 +757,176 @@ async def _classify_tiktok_login_state(
     return "logged_in", "TikTok账号登录态已确认"
 
 
+async def _classify_bilibili_creator_login_state(
+    page,
+    context,
+    navigation_status: int,
+) -> tuple[str, str]:
+    """Confirm Bilibili login state with its authenticated navigation API."""
+    final_url = str(page.url or "")
+    parsed = urlparse(final_url)
+    host = (parsed.hostname or "").lower()
+    if not _account_video_host_matches("bilibili", host):
+        return "error", "B站创作中心页面跳转到了站外地址"
+    if "login" in parsed.path.lower() or "passport.bilibili.com" in host:
+        return "session_expired", "B站创作中心跳转到了登录入口"
+    if navigation_status and not 200 <= navigation_status < 400:
+        return "error", f"B站创作中心页面返回HTTP {navigation_status}"
+
+    try:
+        cookies = await context.cookies()
+    except Exception:
+        cookies = []
+    if not _account_video_has_auth_cookie(cookies, "bilibili"):
+        return "session_expired", "B站登录Cookie已失效或未加载"
+
+    try:
+        payload = await page.evaluate(
+            """async () => {
+                const response = await fetch('https://api.bilibili.com/x/web-interface/nav', {
+                    credentials: 'include',
+                    headers: { 'Accept': 'application/json, text/plain, */*' }
+                });
+                let body = null;
+                try { body = await response.json(); } catch (_) {}
+                return { http_status: response.status, body };
+            }"""
+        )
+    except Exception as exc:
+        return "error", f"B站登录态接口检测失败: {exc}"
+
+    http_status = int((payload or {}).get("http_status") or 0)
+    body = (payload or {}).get("body") or {}
+    if http_status and not 200 <= http_status < 400:
+        return "error", f"B站登录态接口返回HTTP {http_status}"
+    if not isinstance(body, dict):
+        return "error", "B站登录态接口未返回有效数据"
+    is_logged_in = bool((body.get("data") or {}).get("isLogin"))
+    if int(body.get("code") or 0) == 0 and is_logged_in:
+        return "logged_in", "B站登录态接口已确认"
+    if int(body.get("code") or 0) in {-101, -111} or not is_logged_in:
+        return "session_expired", "B站登录态接口表明账号未登录"
+    return "error", f"B站登录态接口返回异常: {body.get('message') or body.get('code') or 'unknown'}"
+
+
+def _normalize_bilibili_storage_state(storage_state: Any) -> Dict[str, Any]:
+    """Convert biliup's saved cookie schema into Playwright storage state.
+
+    Bilibili logins are saved by biliup as ``cookie_info.cookies`` rather than
+    Playwright's top-level ``cookies`` list.  Supplying that raw structure to a
+    browser context silently creates an empty cookie jar, which used to turn a
+    valid account into a false "session expired" result during status checks.
+    """
+    if not isinstance(storage_state, dict):
+        return {}
+    if isinstance(storage_state.get("cookies"), list):
+        return storage_state
+    if not isinstance(storage_state.get("cookie_info"), dict):
+        return storage_state
+
+    from uploader.bilibili_uploader.cookie_refresher import to_biliup_cookie_format
+
+    normalized = to_biliup_cookie_format(storage_state)
+    cookies = (normalized.get("cookie_info") or {}).get("cookies") or []
+    return {"cookies": cookies, "origins": []}
+
+
+_CREATOR_LOGIN_TEXT = {
+    "kuaishou": (
+        "登录即可享受", "登录后查看更多", "扫码登录", "验证码登录", "请先登录", "快手号登录",
+    ),
+    "xiaohongshu": (
+        "登录后查看", "手机号登录", "输入手机号", "获取验证码", "扫码登录", "请先登录",
+    ),
+}
+
+_CREATOR_LOGGED_IN_TEXT = {
+    "kuaishou": ("作品管理", "数据中心", "发布作品", "创作者服务"),
+    "xiaohongshu": ("发布笔记", "笔记管理", "数据中心", "创作中心", "账号管理"),
+}
+
+
+async def _classify_creator_login_state(
+    platform: str, page, context, target_url: str, navigation_status: int,
+) -> tuple[str, str]:
+    """Confirm creator-console login state with positive page evidence.
+
+    Creator sites may keep their console URL while showing a login modal, so a
+    URL-only check can mark expired cookies as logged in.
+    """
+    platform = _normalize_account_video_platform(platform)
+    final_url = str(page.url or "")
+    parsed = urlparse(final_url)
+    final_path = parsed.path or "/"
+
+    if platform not in _CREATOR_LOGIN_TEXT:
+        return "error", f"当前平台不支持创作中心登录态校验: {platform}"
+    if not _account_video_host_matches(platform, parsed.hostname or ""):
+        return "error", "创作中心页面跳转到了所属平台之外的地址"
+    if navigation_status and not 200 <= navigation_status < 400:
+        return "error", f"创作中心页面返回HTTP {navigation_status}"
+    if "login" in final_path.lower() or "passport" in final_url.lower():
+        return "session_expired", "创作中心跳转到了登录入口"
+
+    try:
+        cookies = await context.cookies()
+    except Exception:
+        cookies = []
+    if not _account_video_has_auth_cookie(cookies, platform):
+        return "session_expired", "创作中心登录Cookie已失效或未加载"
+
+    try:
+        dom_state: Dict[str, Any] = {}
+        for attempt in range(12):
+            dom_state = await page.evaluate(
+                r"""([loginTexts, loggedInTexts]) => {
+                    const visible = (el) => {
+                        if (!el) return false;
+                        const style = window.getComputedStyle(el);
+                        const rect = el.getBoundingClientRect();
+                        return style.display !== 'none' && style.visibility !== 'hidden' &&
+                            Number(style.opacity || 1) > 0 && rect.width > 4 && rect.height > 4 &&
+                            rect.bottom > 0 && rect.right > 0;
+                    };
+                    const firstVisible = (selectors) => selectors.some((selector) =>
+                        Array.from(document.querySelectorAll(selector)).some(visible)
+                    );
+                    const bodyText = (document.body?.innerText || '').replace(/\s+/g, ' ').trim();
+                    const loginByText = loginTexts.some((marker) => bodyText.includes(marker));
+                    const loginByDom = firstVisible([
+                        'form[action*="login" i]', 'iframe[src*="login" i]',
+                        '[role="dialog"] input[type="password"]', 'input[placeholder*="手机号"]',
+                        '[class*="login" i] input', '[class*="login" i] canvas'
+                    ]);
+                    const verification = firstVisible([
+                        'iframe[src*="captcha" i]', '[id*="captcha" i]', '[class*="captcha" i]'
+                    ]) || ['安全验证', '请完成验证', '操作过于频繁'].some((marker) => bodyText.includes(marker));
+                    const loggedInByText = loggedInTexts.some((marker) => bodyText.includes(marker));
+                    const loggedInByDom = firstVisible([
+                        '[class*="avatar" i] img', '[class*="user-info" i]',
+                        '[class*="account-info" i]', '[class*="creator" i] [class*="name" i]'
+                    ]);
+                    return { login: loginByText || loginByDom, verification,
+                        logged_in: loggedInByText || loggedInByDom, body_length: bodyText.length };
+                }""",
+                [list(_CREATOR_LOGIN_TEXT[platform]), list(_CREATOR_LOGGED_IN_TEXT[platform])],
+            )
+            if dom_state.get("verification") or dom_state.get("login") or dom_state.get("logged_in"):
+                break
+            if attempt < 11 and hasattr(page, "wait_for_timeout"):
+                await page.wait_for_timeout(750)
+    except Exception as exc:
+        return "error", f"创作中心登录DOM检测失败: {exc}"
+
+    if dom_state.get("verification"):
+        return "error", "平台触发了安全验证，需要人工处理"
+    if dom_state.get("login"):
+        return "session_expired", "创作中心页面显示登录入口，账号登录态已失效"
+    if dom_state.get("logged_in"):
+        return "logged_in", "创作中心登录态已确认"
+    return "error", "创作中心未找到可确认的登录账号标识"
+
+
 async def _classify_account_video_state(
     platform: str,
     page,
@@ -995,16 +1165,31 @@ async def open_creator_center(req: OpenCreatorCenterRequest):
         if not profile_url:
             return JSONResponse(status_code=400, content={"success": False, "error": f"Unsupported platform: {req.platform}"})
 
-        if req.validate_account_video:
-            has_proxy = bool(
-                isinstance(req.proxy, dict)
-                and str(req.proxy.get("server") or "").strip()
-            )
-            if has_proxy == bool(req.disable_proxy):
-                return JSONResponse(status_code=400, content={
-                    "success": False,
-                    "error": "账号视频浏览器网络模式无效：必须且只能选择绑定代理或本机直连",
-                })
+        caller_has_proxy = bool(
+            isinstance(req.proxy, dict)
+            and str(req.proxy.get("server") or "").strip()
+        )
+        if req.validate_account_video and caller_has_proxy == bool(req.disable_proxy):
+            return JSONResponse(status_code=400, content={
+                "success": False,
+                "error": "账号视频浏览器网络模式无效：必须且只能选择绑定代理或本机直连",
+            })
+
+        if req.account_id:
+            from myUtils.account_network import resolve_account_network
+
+            account_network = resolve_account_network(req.account_id, platform=platform_code)
+            account_proxy = account_network.get("proxy")
+            if req.proxy and req.proxy != account_proxy:
+                logger.warning(
+                    f"[Worker] Ignoring caller-supplied proxy for account={req.account_id}; "
+                    "using the account-bound network policy"
+                )
+            req.proxy = account_proxy
+            req.disable_proxy = bool(account_network.get("disable_proxy", not account_proxy))
+            if account_network.get("mode") == "bound_proxy":
+                req.verify_outbound_ip = True
+                req.expected_outbound_ip = account_network.get("expected_outbound_ip") or None
 
         headless = req.headless
         if headless is None:
@@ -1521,17 +1706,13 @@ async def _check_single_account_login_worker(account_id: str, platform: str, coo
         "error": None,
     }
 
-    if platform == "bilibili":
-        result["login_status"] = "skipped"
-        result["error"] = "Bilibili login status is skipped"
-        return result
-
     creator_urls = {
         "douyin": "https://creator.douyin.com/creator-micro/home",
         "xiaohongshu": "https://creator.xiaohongshu.com/new/home",
         "kuaishou": "https://cp.kuaishou.com/profile",
         "channels": "https://channels.weixin.qq.com/platform/home",
         "tencent": "https://channels.weixin.qq.com/platform/home",
+        "bilibili": "https://member.bilibili.com/platform/home",
         "tiktok": "https://www.tiktok.com/tiktokstudio/content",
         "tk": "https://www.tiktok.com/tiktokstudio/content",
     }
@@ -1551,6 +1732,8 @@ async def _check_single_account_login_worker(account_id: str, platform: str, coo
     try:
         with open(cookie_file_path, "r", encoding="utf-8") as f:
             storage_state = json.load(f)
+        if platform == "bilibili":
+            storage_state = _normalize_bilibili_storage_state(storage_state)
     except Exception as e:
         result["login_status"] = "error"
         result["error"] = f"Failed to read cookie file: {e}"
@@ -1583,10 +1766,11 @@ async def _check_single_account_login_worker(account_id: str, platform: str, coo
 
         page = await context.new_page()
         logger.info(f"[Worker] Checking {platform} account: {account_id}")
-        await page.goto(creator_url, wait_until="domcontentloaded", timeout=30000)
+        response = await page.goto(creator_url, wait_until="domcontentloaded", timeout=30000)
 
         await asyncio.sleep(random.uniform(1, 2))
         final_url = page.url
+        navigation_status = int(getattr(response, "status", 0) or 0)
         result["final_url"] = final_url
 
         if platform == "douyin":
@@ -1597,10 +1781,23 @@ async def _check_single_account_login_worker(account_id: str, platform: str, coo
             login_state, reason = await _classify_channels_login_state(page)
             result["login_status"] = "logged_in" if login_state == "logged_in" else "session_expired" if login_state == "session_expired" else "error"
             result["error"] = None if result["login_status"] == "logged_in" else reason
-        elif "login" in final_url.lower():
-            result["login_status"] = "session_expired"
+        elif platform == "bilibili":
+            login_state, reason = await _classify_bilibili_creator_login_state(
+                page, context, navigation_status
+            )
+            result["login_status"] = "logged_in" if login_state == "logged_in" else "session_expired" if login_state == "session_expired" else "error"
+            result["error"] = None if result["login_status"] == "logged_in" else reason
         else:
-            result["login_status"] = "logged_in"
+            if platform in {"tiktok", "tk"}:
+                login_state, reason = await _classify_tiktok_login_state(
+                    page, context, creator_url, navigation_status
+                )
+            else:
+                login_state, reason = await _classify_creator_login_state(
+                    platform, page, context, creator_url, navigation_status
+                )
+            result["login_status"] = "logged_in" if login_state == "logged_in" else "session_expired" if login_state == "session_expired" else "error"
+            result["error"] = None if result["login_status"] == "logged_in" else reason
 
         if result["login_status"] == "logged_in":
             logger.info(f"[Worker] Account {account_id} ({platform}) is logged in")
@@ -1630,8 +1827,12 @@ async def _check_single_account_login_worker(account_id: str, platform: str, coo
         try:
             from myUtils.login_status_checker import login_status_checker
 
-            login_status_checker.update_login_status(account_id, platform, result["login_status"])
+            if not login_status_checker.update_login_status(account_id, platform, result["login_status"]):
+                result["login_status"] = "error"
+                result["error"] = "登录状态写入失败，未使用可能过期的检测结果"
         except Exception as e:
+            result["login_status"] = "error"
+            result["error"] = f"登录状态写入失败: {e}"
             logger.warning(f"[Worker] Failed to persist login status for {account_id}: {e}")
 
     return result
@@ -1645,7 +1846,7 @@ async def _check_specific_accounts_status(account_ids: list[str]) -> dict:
     all_accounts = cookie_manager.list_flat_accounts()
     target_accounts = [
         acc for acc in all_accounts
-        if acc.get("account_id") in account_ids and acc.get("platform") != "bilibili"
+        if acc.get("account_id") in account_ids
     ]
 
     if not target_accounts:
@@ -1776,7 +1977,12 @@ async def enrich_account(req: EnrichAccountRequest):
         headless = req.headless if req.headless is not None else _env_bool("PLAYWRIGHT_HEADLESS", True)
         adapter = adapter_class(config={"headless": headless, "account_id": req.account_id})
         network = resolve_account_network(req.account_id, platform=platform_code)
-        proxy = req.proxy or network.get("proxy")
+        proxy = network.get("proxy")
+        if req.proxy and req.proxy != proxy:
+            logger.warning(
+                f"[Worker] Ignoring caller-supplied proxy for account={req.account_id}; "
+                "using the account-bound network policy"
+            )
 
         pw = await async_playwright().start()
         browser = None
@@ -1800,6 +2006,13 @@ async def enrich_account(req: EnrichAccountRequest):
                     launch_kwargs["executable_path"] = chrome_executable
                 if proxy:
                     launch_kwargs["proxy"] = proxy
+                else:
+                    launch_kwargs["env"] = {
+                        str(name): str(value)
+                        for name, value in os.environ.items()
+                        if str(name).lower() not in {"http_proxy", "https_proxy", "all_proxy"}
+                    }
+                    launch_kwargs["args"].extend(["--no-proxy-server", "--proxy-bypass-list=*"])
                 browser = await pw.chromium.launch(**launch_kwargs)
                 context = await browser.new_context(
                     storage_state=req.storage_state,
@@ -1817,12 +2030,16 @@ async def enrich_account(req: EnrichAccountRequest):
                     headless=headless,
                     storage_state=req.storage_state,
                     force_ephemeral=bool(req.storage_state),
-                    disable_proxy=req.disable_proxy and not proxy,
+                    disable_proxy=bool(network.get("disable_proxy", not proxy)) and not proxy,
                     ignore_policy_proxy=bool(proxy),
                     launch_kwargs=launch_kwargs,
                 )
 
             page = await context.new_page()
+            if platform_code in {"tiktok", "tk"}:
+                attach_identity_listener = getattr(adapter, "_attach_identity_response_listener", None)
+                if attach_identity_listener:
+                    attach_identity_listener(page)
             await page.goto(profile_url, timeout=req.timeout_ms, wait_until="domcontentloaded")
             await asyncio.sleep(2)
 
@@ -1869,7 +2086,12 @@ async def enrich_account(req: EnrichAccountRequest):
         return JSONResponse(status_code=500, content={"success": False, "error": err})
 
 @app.post("/qrcode/generate")
-async def generate_qrcode(platform: str, account_id: str, headless: bool | None = None):
+async def generate_qrcode(
+    platform: str,
+    account_id: str,
+    headless: bool | None = None,
+    proxy_json: str | None = None,
+):
     """
     生成登录二维码
 
@@ -1895,8 +2117,19 @@ async def generate_qrcode(platform: str, account_id: str, headless: bool | None 
             logger.info(f"[Worker] Forcing visible browser for {platform} QR login")
             headless = False
 
+        proxy = None
+        if proxy_json:
+            parsed_proxy = json.loads(proxy_json)
+            if not isinstance(parsed_proxy, dict) or not str(parsed_proxy.get("server") or "").strip():
+                raise ValueError("登录代理配置无效")
+            proxy = {
+                "server": str(parsed_proxy["server"]).strip(),
+                "username": str(parsed_proxy.get("username") or ""),
+                "password": str(parsed_proxy.get("password") or ""),
+            }
+
         # 创建适配器实例
-        adapter = adapter_class(config={"headless": headless, "account_id": account_id})
+        adapter = adapter_class(config={"headless": headless, "account_id": account_id, "proxy": proxy})
 
         # 生成二维码
         qr_data = await adapter.get_qrcode()

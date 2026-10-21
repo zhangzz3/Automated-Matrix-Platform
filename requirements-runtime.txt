@@ -42,7 +42,9 @@ tenacity
 
 # Platform integrations and media collection
 bilibili-api-python
-biliup
+# 1.2.8+ lacks a Windows wheel for the bundled Python 3.11 runtime and falls
+# back to a Rust build. Keep the version proven in the previous desktop release.
+biliup==1.2.7
 xhs
 yt-dlp
 beautifulsoup4

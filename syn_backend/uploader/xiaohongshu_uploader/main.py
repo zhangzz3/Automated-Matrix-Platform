@@ -725,7 +725,7 @@ async def xiaohongshu_cookie_gen(account_file):
 
 
 class XiaoHongShuVideo(object):
-    def __init__(self, title, file_path, tags, publish_date: datetime, account_file, thumbnail_path=None, proxy=None, description=""):
+    def __init__(self, title, file_path, tags, publish_date: datetime, account_file, thumbnail_path=None, proxy=None, description="", disable_proxy=True):
         self.title = title  # 视频标题
         self.file_path = file_path
         self.tags = tags
@@ -736,6 +736,7 @@ class XiaoHongShuVideo(object):
         self.thumbnail_path = thumbnail_path
         self.proxy = proxy
         self.description = description or ""
+        self.disable_proxy = bool(disable_proxy)
 
     def _clean_video_description(self) -> str:
         value = str(self.description or "").strip()
@@ -934,7 +935,14 @@ class XiaoHongShuVideo(object):
         if self.local_executable_path:
             launch_kwargs["executable_path"] = self.local_executable_path
         
-        proxy_config = _normalize_proxy(self.proxy) or detect_xhs_proxy()
+        proxy_config = _normalize_proxy(self.proxy)
+        if self.disable_proxy and not self.proxy:
+            launch_kwargs["env"] = {
+                str(name): str(value)
+                for name, value in os.environ.items()
+                if str(name).lower() not in {"http_proxy", "https_proxy", "all_proxy"}
+            }
+            launch_kwargs.setdefault("args", []).extend(["--no-proxy-server", "--proxy-bypass-list=*"])
         if proxy_config:
             launch_kwargs["proxy"] = proxy_config
             xiaohongshu_logger.info(f"Using Proxy: {proxy_config.get('server')}")
@@ -1275,6 +1283,7 @@ class XiaoHongShuImage(object):
         account_file,
         description: str = "",
         proxy=None,
+        disable_proxy=True,
     ):
         self.title = title or ""
         self.image_paths = image_paths or []
@@ -1285,6 +1294,7 @@ class XiaoHongShuImage(object):
         self.date_format = '%Y年%m月%d日 %H:%M'
         self.local_executable_path = LOCAL_CHROME_PATH
         self.proxy = proxy
+        self.disable_proxy = bool(disable_proxy)
 
     async def _click_first_topic_suggestion(self, page: Page, timeout_ms: int = 3000) -> bool:
         selectors = (
@@ -1549,7 +1559,14 @@ class XiaoHongShuImage(object):
         if self.local_executable_path:
             launch_kwargs["executable_path"] = self.local_executable_path
 
-        proxy_config = _normalize_proxy(self.proxy) or detect_xhs_proxy()
+        proxy_config = _normalize_proxy(self.proxy)
+        if self.disable_proxy and not self.proxy:
+            launch_kwargs["env"] = {
+                str(name): str(value)
+                for name, value in os.environ.items()
+                if str(name).lower() not in {"http_proxy", "https_proxy", "all_proxy"}
+            }
+            launch_kwargs.setdefault("args", []).extend(["--no-proxy-server", "--proxy-bypass-list=*"])
         if proxy_config:
             launch_kwargs["proxy"] = proxy_config
             xiaohongshu_logger.info(f"Using Proxy: {proxy_config.get('server')}")

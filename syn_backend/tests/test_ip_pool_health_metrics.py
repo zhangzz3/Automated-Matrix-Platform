@@ -168,6 +168,19 @@ class IPPoolHealthMetricsTests(unittest.IsolatedAsyncioTestCase):
         save_ips.assert_called_once_with()
         self.assertFalse(self.service.mark_ip_failed("missing-ip", "unavailable"))
 
+    def test_update_ip_note_trims_and_persists(self):
+        proxy = ProxyIP(ip="192.0.2.20", port=8080, note="旧备注")
+        self.service.ips[proxy.id] = proxy
+
+        with patch.object(self.service, "_save_ips") as save_ips:
+            updated = self.service.update_ip_note(proxy.id, "  东京住宅线路  ")
+
+        self.assertIs(updated, proxy)
+        self.assertEqual(proxy.note, "东京住宅线路")
+        self.assertIsNotNone(proxy.updated_at)
+        save_ips.assert_called_once_with()
+        self.assertIsNone(self.service.update_ip_note("missing-ip", "备注"))
+
     async def test_direct_connection_is_not_included_in_proxy_health_metrics(self):
         direct = ProxyIP(ip="127.0.0.1", port=0, protocol=IPProtocol.DIRECT)
         self.service.ips[direct.id] = direct

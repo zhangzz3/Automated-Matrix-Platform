@@ -2,6 +2,7 @@
 Playwright Worker 客户端
 FastAPI 使用此客户端与 Playwright Worker 通信
 """
+import json
 import httpx
 from typing import Dict, Any, Optional
 from loguru import logger
@@ -28,7 +29,8 @@ class PlaywrightWorkerClient:
         self,
         platform: str,
         account_id: str,
-        headless: bool = True
+        headless: bool = True,
+        proxy: Optional[Dict[str, str]] = None,
     ) -> Dict[str, Any]:
         """
         请求 Worker 生成二维码
@@ -46,8 +48,12 @@ class PlaywrightWorkerClient:
             params = {
                 "platform": platform,
                 "account_id": account_id,
-                "headless": headless
+                "headless": headless,
             }
+            if proxy:
+                # Only the Worker receives the connection settings; callers never
+                # receive proxy credentials in a response.
+                params["proxy_json"] = json.dumps(proxy, separators=(",", ":"))
 
             logger.info(f"[WorkerClient] Requesting QR: {platform} {account_id}")
 

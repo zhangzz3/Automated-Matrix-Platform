@@ -14,7 +14,8 @@ function normalizeBackendBaseUrl(raw: string): string {
 }
 
 export const backendBaseUrl = normalizeBackendBaseUrl(
-  process.env.NEXT_PUBLIC_BACKEND_URL ?? process.env.NEXT_PUBLIC_API_BASE ?? "http://127.0.0.1:7000"
+  (typeof window === "undefined" ? process.env.SYN_BACKEND_URL : undefined) ??
+    process.env.NEXT_PUBLIC_BACKEND_URL ?? process.env.NEXT_PUBLIC_API_BASE ?? "http://127.0.0.1:7000"
 )
 
 export const API_ENDPOINTS = {
