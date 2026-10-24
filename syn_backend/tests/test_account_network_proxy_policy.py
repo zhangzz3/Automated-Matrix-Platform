@@ -1,6 +1,9 @@
 from types import SimpleNamespace
+import json
 
 import myUtils.account_network as account_network
+from fastapi_app.services.ip_pool_service import IPPoolService
+from fastapi_app.models.ip_pool import ProxyIP
 
 
 class _FakeCookieManager:
@@ -118,3 +121,39 @@ def test_resolve_account_network_never_falls_back_when_bound_proxy_resolution_fa
 
     with pytest.raises(RuntimeError, match="adapter unavailable"):
         account_network.resolve_account_network("acc-4", platform="douyin")
+
+
+def test_ip_pool_service_reloads_external_binding_changes(tmp_path):
+    """Worker 单例必须看到后端进程写入的解绑结果。"""
+    service = object.__new__(IPPoolService)
+    service.ip_pool_file = tmp_path / "ip_pool.json"
+    service.ips = {}
+    service._ip_pool_signature = None
+
+    item = {
+        "id": "ip-1",
+        "ip": "10.0.0.8",
+        "port": 1080,
+        "protocol": "socks5",
+        "status": "available",
+        "bound_account_ids": ["acc-1"],
+    }
+    service.ip_pool_file.write_text(json.dumps([item]), encoding="utf-8")
+    service._load_ips()
+    assert service.get_ip_for_account("acc-1") is not None
+
+    # 模拟后端解绑后原子替换共享文件。
+    service.ip_pool_file.write_text(json.dumps([{**item, "bound_account_ids": []}]), encoding="utf-8")
+    assert service.get_ip_for_account("acc-1") is None
+
+
+def test_set_ip_account_bindings_removes_unselected_accounts(tmp_path):
+    service = IPPoolService.__new__(IPPoolService)
+    service.ip_pool_file = tmp_path / "ip_pool.json"
+    ip = ProxyIP(ip="10.0.0.8", port=1080, protocol="socks5", bound_account_ids=["acc-1"])
+    service.ips = {ip.id: ip}
+    service._ip_pool_signature = None
+
+    assert service.set_ip_account_bindings(ip.id, []) == 0
+    assert ip.bound_account_ids == []
+    assert json.loads(service.ip_pool_file.read_text(encoding="utf-8"))[0]["bound_account_ids"] == []

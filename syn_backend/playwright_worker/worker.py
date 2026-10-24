@@ -1197,6 +1197,18 @@ async def open_creator_center(req: OpenCreatorCenterRequest):
             if account_network.get("mode") == "bound_proxy":
                 req.verify_outbound_ip = True
                 req.expected_outbound_ip = account_network.get("expected_outbound_ip") or None
+            else:
+                # 账号解绑/删除代理后，不能沿用调用方或旧会话携带的出口校验参数。
+                req.proxy = None
+                req.disable_proxy = True
+                req.verify_outbound_ip = False
+                req.expected_outbound_ip = None
+            logger.info(
+                f"[Worker] Account network resolved: account={req.account_id} "
+                f"mode={account_network.get('mode')} "
+                f"proxy={(req.proxy or {}).get('server') or '-'} "
+                f"verify_outbound_ip={req.verify_outbound_ip}"
+            )
 
         headless = req.headless
         if headless is None:

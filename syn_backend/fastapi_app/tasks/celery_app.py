@@ -58,3 +58,10 @@ celery_app.conf.update(
     worker_prefetch_multiplier=1,  # Keep prefetch low to avoid task hoarding
     worker_max_tasks_per_child=1000,  # Restart worker after 1000 tasks to prevent memory leaks
 )
+
+# Celery's current app is thread-local. On Windows, task proxies may resolve
+# against the current thread's app even when declared with @celery_app.task.
+# If a sync API handler imports this module first, the async publishing thread
+# otherwise falls back to Celery's unconfigured AMQP app (localhost:5672).
+# This process owns one queue app: use its configured broker on all fresh threads.
+celery_app.set_default()

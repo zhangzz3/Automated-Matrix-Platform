@@ -158,13 +158,21 @@ export default function TasksPage() {
       const res = await fetch(`${backendBaseUrl}/api/v1/manual-tasks/${taskId}/retry`, {
         method: "POST"
       })
-      if (!res.ok) throw new Error("重试任务失败")
-      return res.json()
+      const payload = await res.json()
+      if (!res.ok || payload.success !== true || !payload.new_task_id) {
+        throw new Error(payload.detail || payload.message || "重试任务失败，未确认入队")
+      }
+      return payload
     },
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["manual-tasks"] })
-      queryClient.invalidateQueries({ queryKey: ["manual-tasks-stats"] })
-      toast({ title: "任务已重新加入队列" })
+    onSuccess: async (payload) => {
+      setStatusFilter("all")
+      setActiveTab("auto")
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["manual-tasks"] }),
+        queryClient.invalidateQueries({ queryKey: ["manual-tasks-stats"] }),
+        queryClient.invalidateQueries({ queryKey: ["tasks"] }),
+      ])
+      toast({ title: payload.already_queued ? "任务已提交，请勿重复重试" : "任务已重新加入队列" })
     },
     onError: (error: any) => {
       toast({ variant: "destructive", title: error.message || "重试失败" })

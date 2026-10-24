@@ -4,6 +4,8 @@
 """
 import sqlite3
 import json
+from contextlib import closing
+from uuid import uuid4
 from datetime import datetime
 from pathlib import Path
 from typing import List, Dict, Optional, Any
@@ -12,6 +14,13 @@ from fastapi_app.core.logger import logger
 from fastapi_app.core.timezone_utils import now_beijing_iso
 
 DB_PATH = Path(settings.DATA_DIR) / "db" / "task_queue.db"
+
+
+class ManualTaskRetryError(ValueError):
+    def __init__(self, message: str, status_code: int = 400):
+        super().__init__(message)
+        self.status_code = status_code
+
 
 class ManualTaskManager:
     """人工任务管理器"""
@@ -215,54 +224,84 @@ class ManualTaskManager:
             logger.error(f"❌ 更新任务状态失败: {e}")
             return False
     
-    def retry_task(self, task_id: str) -> bool:
-        """重试任务"""
-        try:
-            conn = self._get_conn()
-            cursor = conn.cursor()
-            
-            # 检查重试次数
-            cursor.execute("""
-                SELECT retry_count, max_retries FROM manual_tasks 
-                WHERE task_id = ?
-            """, (task_id,))
-            row = cursor.fetchone()
-            
+    def retry_task(self, task_id: str) -> Dict[str, Any]:
+        """将人工任务的完整发布参数重新提交至 Celery，而非只重置人工记录。"""
+        with closing(self._get_conn()) as conn:
+            # 串行化同一数据库上的重试请求，防止双击同时生成两个发布任务。
+            conn.row_factory = sqlite3.Row
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT * FROM manual_tasks WHERE task_id = ?", (task_id,)
+            ).fetchone()
             if not row:
-                logger.error(f"❌ 任务不存在: {task_id}")
-                return False
-            
-            retry_count, max_retries = row
-            
-            if retry_count >= max_retries:
-                logger.warning(f"⚠️ 任务已达最大重试次数: {task_id}")
-                cursor.execute("""
-                    UPDATE manual_tasks
-                    SET status = 'failed', updated_at = ?
-                    WHERE task_id = ?
-                """, (now_beijing_iso(), task_id))
-                conn.commit()
-                conn.close()
-                return False
-            
-            # 增加重试次数并重置为pending
-            cursor.execute("""
+                raise ManualTaskRetryError("人工任务不存在", 404)
+
+            try:
+                metadata = json.loads(row["metadata"] or "{}")
+            except (TypeError, ValueError):
+                raise ManualTaskRetryError("原任务数据损坏，请重新创建发布任务")
+            if not isinstance(metadata, dict):
+                raise ManualTaskRetryError("原任务数据不完整，请重新创建发布任务")
+
+            previous_retry_id = metadata.get("_manual_retry_task_id")
+            if row["status"] == "completed" and previous_retry_id:
+                return {
+                    "new_task_id": previous_retry_id,
+                    "original_task_id": task_id,
+                    "already_queued": True,
+                }
+            if row["status"] not in {"pending", "failed"}:
+                raise ManualTaskRetryError("该人工任务已处理，请刷新任务列表", 409)
+            if row["retry_count"] >= row["max_retries"]:
+                raise ManualTaskRetryError("已达最大重试次数，请检查失败原因后重新创建任务")
+            if row["task_type"] not in {"publish", "publish_failed"}:
+                raise ManualTaskRetryError("该人工任务类型不支持发布重试")
+
+            task_data = dict(metadata)
+            task_data.pop("_manual_retry_task_id", None)
+            if not (task_data.get("platform") and task_data.get("account_id")
+                    and (task_data.get("file_id") or task_data.get("video_path"))):
+                raise ManualTaskRetryError("原任务缺少账号、平台或素材信息，请重新创建发布任务")
+
+            from fastapi_app.tasks.publish_tasks import publish_single_task
+            from fastapi_app.tasks.task_state_manager import task_state_manager
+
+            original = task_state_manager.get_task_state(task_id)
+            if original and original.get("status") not in {"failed", "error", "fail"}:
+                raise ManualTaskRetryError("原任务不是失败状态，请先刷新确认，避免重复发布", 409)
+
+            new_task_id = str(uuid4())
+            priority = (original or {}).get("priority", 5)
+            # 先建状态再入队，避免 Worker 已开始运行后又被覆盖为 pending。
+            if not task_state_manager.create_task(
+                task_id=new_task_id, task_type="publish", data=task_data, priority=priority
+            ):
+                task_state_manager.delete_task(new_task_id)
+                raise ManualTaskRetryError("任务状态服务不可用，未提交重试，请稍后再试", 503)
+            try:
+                publish_single_task.apply_async(
+                    kwargs={"task_data": task_data}, task_id=new_task_id,
+                    priority=priority, retry=False,
+                )
+            except Exception:
+                task_state_manager.delete_task(new_task_id)
+                logger.exception("人工任务重试提交队列失败")
+                raise ManualTaskRetryError("提交发布队列失败，请检查后端连接后重试", 503)
+
+            metadata["_manual_retry_task_id"] = new_task_id
+            # completed 表示人工处理已完成，不代表发布成功；发布结果由新任务记录。
+            conn.execute("""
                 UPDATE manual_tasks
-                SET status = 'pending',
-                    retry_count = retry_count + 1,
-                    updated_at = ?
+                SET status = 'completed', retry_count = retry_count + 1,
+                    updated_at = ?, last_error = NULL, metadata = ?
                 WHERE task_id = ?
-            """, (now_beijing_iso(), task_id))
-            
+            """, (now_beijing_iso(), json.dumps(metadata, ensure_ascii=False), task_id))
             conn.commit()
-            conn.close()
-            
-            logger.info(f"✅ 任务已重置为待处理: {task_id} (重试 {retry_count + 1}/{max_retries})")
-            return True
-            
-        except Exception as e:
-            logger.error(f"❌ 重试任务失败: {e}")
-            return False
+            return {
+                "new_task_id": new_task_id,
+                "original_task_id": task_id,
+                "already_queued": False,
+            }
     
     def delete_task(self, task_id: str) -> bool:
         """删除任务"""

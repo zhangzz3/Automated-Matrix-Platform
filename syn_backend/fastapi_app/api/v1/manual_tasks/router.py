@@ -6,7 +6,7 @@ from fastapi import APIRouter, HTTPException
 from typing import Optional, List, Dict, Any
 from pydantic import BaseModel
 
-from fastapi_app.services.manual_task_manager import manual_task_manager
+from fastapi_app.services.manual_task_manager import manual_task_manager, ManualTaskRetryError
 from fastapi_app.core.logger import logger
 
 router = APIRouter(prefix="/manual-tasks", tags=["人工任务管理"])
@@ -76,17 +76,18 @@ async def get_manual_task(task_id: str):
         raise HTTPException(status_code=500, detail=str(e))
 
 @router.post("/{task_id}/retry")
-async def retry_manual_task(task_id: str):
+def retry_manual_task(task_id: str):
     """重试人工任务"""
     try:
-        success = manual_task_manager.retry_task(task_id)
-        if not success:
-            raise HTTPException(status_code=400, detail="重试失败，可能已达最大重试次数")
-        
+        result = manual_task_manager.retry_task(task_id)
         return {
             "status": "success",
-            "message": "任务已重置为待处理状态"
+            "success": True,
+            "message": "任务已提交发布队列" if not result["already_queued"] else "任务已提交，请勿重复重试",
+            **result,
         }
+    except ManualTaskRetryError as e:
+        raise HTTPException(status_code=e.status_code, detail=str(e))
     except HTTPException:
         raise
     except Exception as e:

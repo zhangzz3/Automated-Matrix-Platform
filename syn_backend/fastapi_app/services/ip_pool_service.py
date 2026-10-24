@@ -23,6 +23,7 @@ class IPPoolService:
     def __init__(self):
         self.ip_pool_file = Path(settings.DATA_DIR) / "ip_pool.json"
         self.ips: Dict[str, ProxyIP] = {}
+        self._ip_pool_signature = None
         self._migrate_legacy_ip_pool()
         self._load_ips()
 
@@ -48,17 +49,53 @@ class IPPoolService:
     
     def _load_ips(self):
         """从文件加载IP池"""
-        if self.ip_pool_file.exists():
-            try:
-                with open(self.ip_pool_file, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                    for item in data:
-                        ip = ProxyIP(**item)
-                        self.ips[ip.id] = ip
-                logger.info(f"已加载 {len(self.ips)} 个代理IP")
-            except Exception as e:
-                logger.error(f"加载IP池失败: {e}")
+        try:
+            if not self.ip_pool_file.exists():
+                self.ips.clear()
+                self._ip_pool_signature = None
+                logger.info("IP池文件不存在，已清空内存中的IP池")
+                return
+
+            stat = self.ip_pool_file.stat()
+            signature = (stat.st_mtime_ns, stat.st_size)
+            with open(self.ip_pool_file, "r", encoding="utf-8") as f:
+                data = json.load(f)
+
+            # 只有在文件完整解析成功后才替换内存快照，避免并发写入时丢失当前状态。
+            loaded: Dict[str, ProxyIP] = {}
+            for item in data:
+                ip = ProxyIP(**item)
+                loaded[ip.id] = ip
+            self.ips = loaded
+            self._ip_pool_signature = signature
+            logger.info(f"已加载 {len(self.ips)} 个代理IP")
+        except Exception as e:
+            logger.error(f"加载IP池失败: {e}")
         logger.info("IP池重载完成")  # 触发重载监测
+
+    def reload_if_changed(self) -> bool:
+        """在多进程场景下发现共享文件变化时重载IP池。
+
+        FastAPI 后端和 Playwright Worker 是两个独立进程，各自持有单例。
+        后端绑定/解绑/删除IP后，Worker 必须在下一次请求前读取新快照，
+        否则会继续使用进程启动时的旧绑定关系。
+        """
+        try:
+            if not self.ip_pool_file.exists():
+                changed = self._ip_pool_signature is not None or bool(self.ips)
+                if changed:
+                    self._load_ips()
+                return changed
+
+            stat = self.ip_pool_file.stat()
+            signature = (stat.st_mtime_ns, stat.st_size)
+            if signature == self._ip_pool_signature:
+                return False
+            self._load_ips()
+            return True
+        except OSError as e:
+            logger.warning(f"检查IP池变更失败，继续使用当前快照: {e}")
+            return False
     
     def _save_ips(self):
         """保存IP池到文件"""
@@ -70,6 +107,8 @@ class IPPoolService:
                 json.dump(data, f, indent=2, ensure_ascii=False)
                 f.flush()
             temp_file.replace(self.ip_pool_file)
+            stat = self.ip_pool_file.stat()
+            self._ip_pool_signature = (stat.st_mtime_ns, stat.st_size)
         except Exception as e:
             logger.error(f"保存IP池失败: {e}")
             try:
@@ -349,9 +388,49 @@ class IPPoolService:
                 logger.info(f"解绑账号 {account_id}")
                 return True
         return False
+
+    def set_ip_account_bindings(self, ip_id: str, account_ids: List[str]) -> int:
+        """将指定 IP 的账号绑定关系同步为最终列表。
+
+        批量绑定弹窗提交的是“最终选择结果”，而不是增量添加列表。
+        因此必须同时移除本 IP 中未被选中的账号；否则前端取消勾选后，
+        旧绑定仍会留在 ip_pool.json，页面总绑定数也不会归零。
+        """
+        ip = self.ips.get(ip_id)
+        if not ip:
+            raise ValueError(f"IP {ip_id} 不存在")
+
+        desired = list(dict.fromkeys(str(account_id).strip() for account_id in account_ids if str(account_id).strip()))
+        if len(desired) > ip.max_bindings:
+            raise ValueError(f"IP已达到绑定上限 ({ip.max_bindings})")
+
+        desired_set = set(desired)
+        current_set = set(ip.bound_account_ids)
+
+        # 先从其他 IP 移除待绑定账号，避免同一账号同时存在多条绑定关系。
+        changed_ips = []
+        for other_ip in self.ips.values():
+            if other_ip.id == ip_id:
+                continue
+            retained = [account_id for account_id in other_ip.bound_account_ids if account_id not in desired_set]
+            if len(retained) != len(other_ip.bound_account_ids):
+                other_ip.bound_account_ids = retained
+                other_ip.updated_at = datetime.now()
+                changed_ips.append(other_ip)
+
+        if current_set != desired_set or len(ip.bound_account_ids) != len(desired):
+            ip.bound_account_ids = desired
+            ip.updated_at = datetime.now()
+            changed_ips.append(ip)
+
+        if changed_ips:
+            self._save_ips()
+            logger.info(f"同步IP {ip.ip}:{ip.port} 绑定账号: {len(desired)} 个")
+        return len(desired)
     
     def get_ip_for_account(self, account_id: str) -> Optional[ProxyIP]:
         """获取账号绑定的IP"""
+        self.reload_if_changed()
         for ip in self.ips.values():
             if account_id in ip.bound_account_ids:
                 return ip

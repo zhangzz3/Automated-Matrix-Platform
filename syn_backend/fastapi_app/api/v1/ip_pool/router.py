@@ -189,25 +189,16 @@ async def bind_batch_accounts(
     """批量绑定账号到IP"""
     try:
         ip_id = request.ip_id
-        account_ids = request.account_ids
-
-        success_count = 0
-        failed = []
-        
-        for account_id in account_ids:
-            try:
-                service.bind_account_to_ip(ip_id, account_id)
-                success_count += 1
-            except Exception as e:
-                failed.append({"account_id": account_id, "error": str(e)})
+        account_ids = request.account_ids or []
+        success_count = service.set_ip_account_bindings(ip_id, account_ids)
         
         return {
             "status": "success",
             "result": {
                 "success": True,
                 "success_count": success_count,
-                "failed_count": len(failed),
-                "failed": failed,
+                "failed_count": 0,
+                "failed": [],
                 "message": f"成功绑定 {success_count}/{len(account_ids)} 个账号"
             }
         }
