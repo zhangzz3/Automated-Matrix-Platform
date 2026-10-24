@@ -274,6 +274,7 @@ class PublishService:
         content_type: Optional[str] = None,
         image_paths: Optional[List[str]] = None,
         combine_image_posts: bool = False,
+        music_by_account: Optional[Dict[str, Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         """
         logger.info(
@@ -389,6 +390,7 @@ class PublishService:
                     content_type=content_type,
                     image_paths=image_paths,
                     combine_image_posts=combine_image_posts,
+                    music_by_account=music_by_account,
                 )
         else:
             # 单平台发布
@@ -415,6 +417,7 @@ class PublishService:
                 content_type=content_type,
                 image_paths=image_paths,
                 combine_image_posts=combine_image_posts,
+                music_by_account=music_by_account,
             )
 
         logger.info(
@@ -455,6 +458,7 @@ class PublishService:
         content_type: Optional[str] = None,
         image_paths: Optional[List[str]] = None,
         combine_image_posts: bool = False,
+        music_by_account: Optional[Dict[str, Dict[str, Any]]] = None,
     ):
         """创建批量发布任务的内部方法"""
         import random  # 导入 random 模块用于随机偏移
@@ -780,6 +784,18 @@ class PublishService:
                     "image_paths": task_image_paths,
                     "combine_image_posts": combine_image_posts,
                 }
+                # 音乐是账号级配置：任务拆分后必须把当前 account_id 对应的
+                # music_id 一并固化到任务数据，不能在 worker 中读取全局配置。
+                selected_music = (music_by_account or {}).get(str(account["account_id"]))
+                if isinstance(selected_music, dict) and selected_music.get("music_id"):
+                    task_data["music"] = {
+                        "music_id": str(selected_music.get("music_id")),
+                        "music_name": str(selected_music.get("music_name") or ""),
+                        "music_author": str(selected_music.get("music_author") or ""),
+                        "duration": int(selected_music.get("duration") or 0),
+                        "source": str(selected_music.get("source") or ""),
+                        "category_id": str(selected_music.get("category_id") or ""),
+                    }
 
                 task_id = f"publish_{batch_id}_{file_id}_{account['account_id']}"
 

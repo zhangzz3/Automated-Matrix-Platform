@@ -2,16 +2,38 @@ import { Label } from "@/components/ui/label"
 import { Input } from "@/components/ui/input"
 import { Button } from "@/components/ui/button"
 import { Badge } from "@/components/ui/badge"
-import { MapPin, Link, Gamepad2, Smartphone, Store, FileText } from "lucide-react"
+import { MapPin, Link, Gamepad2, Smartphone, Store, FileText, Music2, Play, Pause, Search, Check, RefreshCw } from "lucide-react"
 import { Switch } from "@/components/ui/switch"
-import { useState } from "react"
-import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog"
+import { useEffect, useRef, useState } from "react"
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog"
+import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger } from "@/components/ui/alert-dialog"
 import { ScrollArea } from "@/components/ui/scroll-area"
 import { cn } from "@/lib/utils"
+import { useQuery } from "@tanstack/react-query"
 
 interface ConfigProps {
     data: any
     onChange: (data: any) => void
+    /** Full account records are provided by the matrix page so selectors can
+     * show the platform nickname while keeping account_id as the value. */
+    accounts?: Array<{
+        id?: string
+        account_id?: string
+        name?: string | null
+        original_name?: string | null
+        nickname?: string | null
+        user_id?: string | null
+        platform?: string | null
+    }>
+    accountRecords?: Array<{
+        id?: string
+        account_id?: string
+        name?: string | null
+        original_name?: string | null
+        nickname?: string | null
+        user_id?: string | null
+        platform?: string | null
+    }>
 }
 
 // 抖音小程序/游戏/应用选择对话框
@@ -185,9 +207,285 @@ function POIDialog({ onSelect }: { onSelect: (poi: any) => void }) {
     )
 }
 
-export function DouyinConfig({ data, onChange }: ConfigProps) {
-    const [selectedMiniProgram, setSelectedMiniProgram] = useState<MountableItem | null>(null)
-    const [selectedPOI, setSelectedPOI] = useState<any>(null)
+interface DouyinMusic {
+    music_id: string
+    music_name: string
+    music_author: string
+    duration: number
+    source: "recommend" | "rank" | "fav"
+    category_id?: string
+    play_url?: string
+    user_count?: number
+}
+
+const MUSIC_TABS: Array<{ key: DouyinMusic["source"], label: string }> = [
+    { key: "recommend", label: "推荐" },
+    { key: "rank", label: "热门榜" },
+    { key: "fav", label: "收藏" },
+]
+
+function formatMusicDuration(seconds: number) {
+    const total = Math.max(0, Math.floor(seconds || 0))
+    return `${String(Math.floor(total / 60)).padStart(2, "0")}:${String(total % 60).padStart(2, "0")}`
+}
+
+function DouyinMusicDialog({
+    selectedMusic,
+    accounts,
+    selectedAccountId,
+    onAccountChange,
+    onSelect,
+}: {
+    selectedMusic: DouyinMusic | null
+    accounts: Array<{ id: string, label: string }>
+    selectedAccountId: string
+    onAccountChange: (accountId: string) => void
+    onSelect: (music: DouyinMusic | null) => void
+}) {
+    const [activeTab, setActiveTab] = useState<DouyinMusic["source"]>("recommend")
+    const [keyword, setKeyword] = useState("")
+    const [playingId, setPlayingId] = useState<string | null>(null)
+    const [open, setOpen] = useState(false)
+    const [previewError, setPreviewError] = useState("")
+    const audioRef = useRef<HTMLAudioElement | null>(null)
+
+    const musicQuery = useQuery<DouyinMusic[]>({
+        // One request/browser per account reads all three tabs. React Query
+        // shares in-flight requests and keeps metadata across dialog remounts.
+        queryKey: ["douyin-music", selectedAccountId],
+        enabled: open && Boolean(selectedAccountId),
+        queryFn: async () => {
+            const response = await fetch(`/api/v1/accounts/${encodeURIComponent(selectedAccountId)}/douyin/music?source=all&limit=50`)
+            const payload = await response.json()
+            if (!response.ok) throw new Error(payload?.detail || payload?.error || "读取抖音音乐失败")
+            const items = payload?.data?.items ?? payload?.result?.items
+            if (!Array.isArray(items)) throw new Error("抖音音乐数据格式异常，请重试")
+            return items
+        },
+        staleTime: 5 * 60 * 1000,
+        gcTime: 10 * 60 * 1000,
+        refetchOnWindowFocus: false,
+        refetchOnReconnect: false,
+        retry: false,
+    })
+    const music = musicQuery.data || []
+    const loading = musicQuery.isFetching && !musicQuery.data
+    const loadError = musicQuery.error?.message || ""
+
+    useEffect(() => () => { audioRef.current?.pause() }, [open, selectedAccountId])
+
+    const filteredMusic = music.filter((music) => {
+        if (music.source !== activeTab) return false
+        const query = keyword.trim().toLowerCase()
+        return !query || `${music.music_name} ${music.music_author}`.toLowerCase().includes(query)
+    })
+
+    const togglePreview = (item: DouyinMusic) => {
+        setPreviewError("")
+        if (!item.play_url) return
+        if (playingId === item.music_id) {
+            audioRef.current?.pause()
+            setPlayingId(null)
+            return
+        }
+        if (!audioRef.current) audioRef.current = new Audio()
+        audioRef.current.pause()
+        audioRef.current.src = item.play_url
+        audioRef.current.onended = () => setPlayingId(null)
+        void audioRef.current.play().then(() => setPlayingId(item.music_id)).catch(() => setPreviewError("试听音乐失败，可刷新歌单后重试"))
+    }
+
+    const chooseMusic = (music: DouyinMusic) => {
+        onSelect(music)
+        setOpen(false)
+    }
+
+    return (
+        <Dialog open={open} onOpenChange={(nextOpen) => {
+            setOpen(nextOpen)
+            setPlayingId(null)
+            setPreviewError("")
+        }}>
+            <DialogTrigger asChild>
+                <Button variant="outline" className="w-full justify-start text-white/70 border-white/10 bg-black/20 h-10 hover:bg-white/5 hover:text-white">
+                    <Music2 className="w-4 h-4 mr-2 text-pink-300" />
+                    <span className="text-xs">{selectedMusic ? "更换背景音乐" : "选择背景音乐"}</span>
+                </Button>
+            </DialogTrigger>
+            <DialogContent className="bg-[#0A0A0A] border-white/10 text-white max-w-2xl">
+                <DialogHeader>
+                    <DialogTitle className="flex items-center gap-2">
+                        <Music2 className="w-5 h-5 text-pink-300" />
+                        当前账号音乐
+                    </DialogTitle>
+                    <p className="text-xs text-white/45">一次读取推荐、热门榜和收藏，切换分类无需等待；5 分钟内复用歌单，可手动刷新。</p>
+                </DialogHeader>
+
+                <select
+                    value={selectedAccountId}
+                    onChange={(event) => {
+                        setPlayingId(null)
+                        setPreviewError("")
+                        onAccountChange(event.target.value)
+                    }}
+                    className="h-9 rounded-md border border-white/10 bg-black px-3 text-xs text-white"
+                    aria-label="选择抖音账号"
+                >
+                    <option value="">请选择抖音账号</option>
+                    {accounts.map((account) => <option key={account.id} value={account.id}>{account.label}</option>)}
+                </select>
+
+                <div className="flex items-center gap-2 rounded-lg border border-white/10 bg-white/[0.03] px-3">
+                    <Search className="w-4 h-4 text-white/40" />
+                    <Input
+                        value={keyword}
+                        onChange={(event) => setKeyword(event.target.value)}
+                        placeholder="搜索歌曲名称或作者"
+                        className="border-0 bg-transparent px-0 focus-visible:ring-0"
+                    />
+                </div>
+
+                <div className="flex gap-2 border-b border-white/10 pb-2">
+                    {MUSIC_TABS.map((tab) => (
+                        <button
+                            key={tab.key}
+                            type="button"
+                            onClick={() => setActiveTab(tab.key)}
+                            className={cn(
+                                "rounded-md px-3 py-1.5 text-xs transition-all",
+                                activeTab === tab.key ? "bg-white text-black" : "text-white/55 hover:bg-white/5 hover:text-white"
+                            )}
+                        >
+                            {tab.label}
+                        </button>
+                    ))}
+                    <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        disabled={!selectedAccountId || musicQuery.isFetching}
+                        onClick={() => { setPreviewError(""); void musicQuery.refetch() }}
+                        className="ml-auto h-8 px-2 text-xs text-white/60 hover:text-white"
+                    >
+                        <RefreshCw className={cn("mr-1 h-3.5 w-3.5", musicQuery.isFetching && "animate-spin")} />
+                        {musicQuery.isFetching ? "读取中" : "刷新歌单"}
+                    </Button>
+                </div>
+
+                <ScrollArea className="h-[310px] pr-3">
+                    <div className="space-y-2">
+                        {loading && <div className="py-12 text-center text-sm text-white/40">正在读取该账号的三个歌单，首次加载需要一些时间...</div>}
+                        {!loading && loadError && <div role="alert" className="py-3 text-center text-sm text-red-300">{musicQuery.data ? "刷新失败，仍显示上次歌单：" : ""}{loadError}</div>}
+                        {previewError && <div role="alert" className="py-2 text-center text-sm text-red-300">{previewError}</div>}
+                        {!loading && filteredMusic.map((item) => {
+                            const isSelected = selectedMusic?.music_id === item.music_id
+                            const isPlaying = playingId === item.music_id
+                            return (
+                                <div key={item.music_id} className={cn(
+                                    "flex items-center gap-3 rounded-lg border px-3 py-3 transition-colors",
+                                    isSelected ? "border-pink-400/60 bg-pink-400/10" : "border-white/10 bg-black hover:bg-white/[0.06]"
+                                )}>
+                                    <button
+                                        type="button"
+                                        aria-label={isPlaying ? "暂停试听" : "试听音乐"}
+                                        onClick={() => togglePreview(item)}
+                                        className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-blue-500/90 text-white hover:bg-blue-400"
+                                    >
+                                        {isPlaying ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5 ml-0.5" />}
+                                    </button>
+                                    <div className="min-w-0 flex-1">
+                                        <div className="truncate text-sm font-medium text-white">{item.music_name}</div>
+                                        <div className="mt-1 flex items-center gap-2 text-xs text-white/50">
+                                            <span className="truncate">{item.music_author}</span>
+                                            <span>·</span>
+                                            <span>{formatMusicDuration(item.duration)}</span>
+                                        </div>
+                                    </div>
+                                    <Button
+                                        type="button"
+                                        size="sm"
+                                        variant={isSelected ? "secondary" : "outline"}
+                                        className="h-8 shrink-0 border-white/15 text-xs"
+                                        onClick={() => chooseMusic(item)}
+                                    >
+                                        {isSelected ? <><Check className="mr-1 h-3.5 w-3.5" />已选择</> : "使用"}
+                                    </Button>
+                                </div>
+                            )
+                        })}
+                        {!loading && !loadError && filteredMusic.length === 0 && <div className="py-12 text-center text-sm text-white/40">{!selectedAccountId ? "请先选择抖音账号" : activeTab === "fav" && !keyword.trim() ? "该账号暂无收藏音乐" : "没有匹配的音乐"}</div>}
+                    </div>
+                </ScrollArea>
+            </DialogContent>
+        </Dialog>
+    )
+}
+
+export function DouyinConfig({ data, onChange, accountRecords = [] }: ConfigProps) {
+    const sourceAccounts = Array.isArray(data?.accounts) ? data.accounts : []
+    const douyinAccounts = accountRecords
+        .filter((account: any) => String(account?.platform || "").toLowerCase() === "douyin")
+        .filter((account: any) => data?.accounts?.includes(String(account?.id || account?.account_id)))
+        .map((account: any) => {
+            const id = String(account?.id || account?.account_id || "")
+            const label = String(
+                (account?.original_name && !String(account.original_name).startsWith("account_")
+                    ? account.original_name
+                    : account?.nickname) ||
+                (account?.name && !String(account.name).startsWith("account_") ? account.name : "") ||
+                account?.user_id || id
+            ).trim()
+            return { id, label: label || id }
+        })
+        .filter((account: { id: string, label: string }) => account.id)
+    // Backward-compatible fallback for callers that only provide selected IDs.
+    const douyinAccountOptions = douyinAccounts.length > 0
+        ? douyinAccounts
+        : sourceAccounts.filter(Boolean).map((id: any) => ({ id: String(id), label: String(id) }))
+    const musicByAccount: Record<string, DouyinMusic> = data?.platformSettings?.douyin?.musicByAccount || {}
+    const selectedAccountId = String(data?.platformSettings?.douyin?.musicAccountId || douyinAccountOptions[0]?.id || "")
+    const selectedAccountLabel = douyinAccountOptions.find((account: { id: string }) => account.id === selectedAccountId)?.label || selectedAccountId
+    const legacyMusic = (
+        data?.platformSettings?.douyin?.music && !Object.keys(musicByAccount).length
+            ? data.platformSettings.douyin.music
+            : null
+    )
+    // Materialize the old single-account selection before editing a different
+    // row, otherwise clearing that row could discard the legacy selection.
+    const effectiveMusicByAccount: Record<string, DouyinMusic> = legacyMusic && selectedAccountId
+        ? { [selectedAccountId]: legacyMusic }
+        : musicByAccount
+    const selectedMusic = effectiveMusicByAccount[selectedAccountId] || null
+    // Only the selected publishing accounts belong in this overview; cached
+    // music for an account removed from this plan must not look like a task.
+    const accountMusicRows = douyinAccountOptions.map((account: { id: string, label: string }) => ({
+        ...account,
+        music: effectiveMusicByAccount[account.id] || null,
+    }))
+    const configuredMusicCount = accountMusicRows.filter((account: { music: DouyinMusic | null }) => account.music).length
+
+    const updateAccountMusic = (current: Record<string, DouyinMusic>) => {
+        onChange({
+            platformSettings: {
+                ...(data?.platformSettings || {}),
+                douyin: {
+                    ...(data?.platformSettings?.douyin || {}),
+                    // Keep the legacy field only as a compatibility snapshot;
+                    // clearing an account must not leave its old music active.
+                    music: current[selectedAccountId] || null,
+                    musicByAccount: current,
+                    musicMode: Object.keys(current).length ? "account_recommendation" : "none",
+                },
+            },
+        })
+    }
+    const handleMusicChange = (music: DouyinMusic | null, accountId = selectedAccountId) => {
+        if (!accountId) return
+        const current = { ...effectiveMusicByAccount }
+        if (music) current[accountId] = music
+        else delete current[accountId]
+        updateAccountMusic(current)
+    }
 
     return (
         <div className="space-y-4 p-5 bg-black rounded-2xl border border-white/10 animate-in fade-in slide-in-from-bottom-4 duration-500">
@@ -197,60 +495,104 @@ export function DouyinConfig({ data, onChange }: ConfigProps) {
             </div>
 
             <div className="grid gap-4">
-                {/* 挂载小程序/游戏/应用 */}
                 <div className="space-y-2">
                     <Label className="text-xs text-white/60 flex items-center gap-2">
-                        <Gamepad2 className="w-3 h-3" />
-                        挂载内容
+                        <Music2 className="w-3 h-3" />
+                        背景音乐
                     </Label>
-                    <MiniProgramDialog onSelect={setSelectedMiniProgram} platform="douyin" />
-                    {selectedMiniProgram && (
-                        <div className="flex items-center gap-2 p-3 rounded-lg bg-gradient-to-r from-blue-500/10 to-purple-500/10 border border-blue-500/30">
-                            <span className="text-2xl">{selectedMiniProgram.icon}</span>
-                            <div className="flex-1 min-w-0">
-                                <div className="text-xs font-medium text-white">{selectedMiniProgram.name}</div>
-                                <div className="text-[10px] text-white/50">{selectedMiniProgram.description}</div>
+                    <DouyinMusicDialog
+                        selectedMusic={selectedMusic}
+                        accounts={douyinAccountOptions}
+                        selectedAccountId={selectedAccountId}
+                        onAccountChange={(accountId) => onChange({
+                            platformSettings: {
+                                ...(data?.platformSettings || {}),
+                                douyin: { ...(data?.platformSettings?.douyin || {}), musicAccountId: accountId },
+                            },
+                        })}
+                        onSelect={handleMusicChange}
+                    />
+                    {selectedMusic && (
+                        <div className="flex items-center gap-2 rounded-lg border border-pink-400/30 bg-pink-400/10 p-3">
+                            <Music2 className="h-4 w-4 shrink-0 text-pink-300" />
+                            <div className="min-w-0 flex-1">
+                                <div className="mb-1 truncate text-[10px] text-white/55">当前账号：{selectedAccountLabel}</div>
+                                <div className="truncate text-xs font-medium text-white">{selectedMusic.music_name}</div>
+                                <div className="truncate text-[10px] text-white/55">{selectedMusic.music_author}</div>
                             </div>
-                            <Badge variant="outline" className="text-[10px] shrink-0 border-blue-400/50 text-blue-400">
-                                {selectedMiniProgram.type}
-                            </Badge>
-                            <Button
-                                size="sm"
-                                variant="ghost"
-                                className="h-6 w-6 p-0 hover:bg-white/10 shrink-0"
-                                onClick={() => setSelectedMiniProgram(null)}
-                            >
-                                ×
+                            <Button type="button" size="sm" variant="ghost" className="h-7 shrink-0 px-2 text-xs text-white/60 hover:text-white" onClick={() => handleMusicChange(null)}>
+                                清除当前账号
                             </Button>
                         </div>
                     )}
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="text-[10px] text-white/45" aria-live="polite">
+                            已为 {configuredMusicCount} / {accountMusicRows.length} 个抖音账号选择音乐；各账号独立保存。
+                        </div>
+                        <Dialog>
+                            <DialogTrigger asChild>
+                                <Button type="button" variant="outline" size="sm" className="h-8 border-white/15 text-xs">
+                                    <Music2 className="mr-1.5 h-3.5 w-3.5" />
+                                    查看所有账号音乐
+                                </Button>
+                            </DialogTrigger>
+                            <DialogContent className="max-w-2xl" onInteractOutside={(event) => event.preventDefault()}>
+                                <DialogHeader>
+                                    <DialogTitle>所有账号的背景音乐</DialogTitle>
+                                    <DialogDescription>
+                                        当前选择的抖音账号及各自音乐，共 {accountMusicRows.length} 个账号，已配置 {configuredMusicCount} 个。
+                                    </DialogDescription>
+                                </DialogHeader>
+                                <div className="max-h-[min(60vh,480px)] space-y-2 overflow-y-auto pr-1">
+                                    {accountMusicRows.map((account: { id: string, label: string, music: DouyinMusic | null }) => (
+                                        <div key={account.id} className="rounded-xl border border-white/10 bg-white/[0.03] p-3">
+                                            <div className="mb-2 flex items-start justify-between gap-3">
+                                                <div className="min-w-0 break-words text-sm font-medium text-white">{account.label}</div>
+                                                {account.music && (
+                                                    <Button type="button" size="sm" variant="ghost" className="h-7 shrink-0 px-2 text-xs text-white/60 hover:text-white" aria-label={`清除 ${account.label} 的音乐`} onClick={() => handleMusicChange(null, account.id)}>
+                                                        清除
+                                                    </Button>
+                                                )}
+                                            </div>
+                                            {account.music ? (
+                                                <div className="flex items-start gap-2">
+                                                    <Music2 className="mt-0.5 h-4 w-4 shrink-0 text-pink-300" />
+                                                    <div className="min-w-0">
+                                                        <div className="break-words text-sm text-white/80">{account.music.music_name}</div>
+                                                        <div className="mt-1 break-words text-xs text-white/50">{account.music.music_author || "未知作者"}</div>
+                                                    </div>
+                                                </div>
+                                            ) : (
+                                                <div className="text-xs text-white/45">未选择音乐</div>
+                                            )}
+                                        </div>
+                                    ))}
+                                    {accountMusicRows.length === 0 && <div className="py-8 text-center text-sm text-white/45">请先选择抖音账号</div>}
+                                </div>
+                                <div className="flex justify-end border-t border-white/10 pt-3">
+                                    <AlertDialog>
+                                        <AlertDialogTrigger asChild>
+                                            <Button type="button" variant="outline" size="sm" disabled={Object.keys(effectiveMusicByAccount).length === 0} className="text-xs text-red-400">
+                                                清空全部音乐
+                                            </Button>
+                                        </AlertDialogTrigger>
+                                        <AlertDialogContent>
+                                            <AlertDialogHeader>
+                                                <AlertDialogTitle>确认清空全部音乐？</AlertDialogTitle>
+                                                <AlertDialogDescription>将清空当前发布配置中所有账号已选择的背景音乐，包括暂未勾选账号保留的音乐。不会删除歌曲收藏，也不会影响已创建的任务。</AlertDialogDescription>
+                                            </AlertDialogHeader>
+                                            <AlertDialogFooter>
+                                                <AlertDialogCancel>取消</AlertDialogCancel>
+                                                <AlertDialogAction onClick={() => updateAccountMusic({})}>确认清空</AlertDialogAction>
+                                            </AlertDialogFooter>
+                                        </AlertDialogContent>
+                                    </AlertDialog>
+                                </div>
+                            </DialogContent>
+                        </Dialog>
+                    </div>
                 </div>
 
-                {/* 添加地点 */}
-                <div className="space-y-2">
-                    <Label className="text-xs text-white/60 flex items-center gap-2">
-                        <MapPin className="w-3 h-3" />
-                        添加地点
-                    </Label>
-                    <POIDialog onSelect={setSelectedPOI} />
-                    {selectedPOI && (
-                        <div className="flex items-center gap-2 p-3 rounded-lg bg-gradient-to-r from-green-500/10 to-emerald-500/10 border border-green-500/30">
-                            <MapPin className="w-4 h-4 text-green-400" />
-                            <div className="flex-1 min-w-0">
-                                <div className="text-xs text-white truncate">{selectedPOI.name}</div>
-                                <div className="text-[10px] text-white/50 truncate">{selectedPOI.address}</div>
-                            </div>
-                            <Button
-                                size="sm"
-                                variant="ghost"
-                                className="h-6 w-6 p-0 hover:bg-white/10"
-                                onClick={() => setSelectedPOI(null)}
-                            >
-                                ×
-                            </Button>
-                        </div>
-                    )}
-                </div>
             </div>
         </div>
     )

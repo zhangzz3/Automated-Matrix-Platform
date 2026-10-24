@@ -1007,6 +1007,15 @@ export default function PublishPage() {
         content_type: publishType,
         image_paths: effectiveCombineImagePosts ? imagePaths : undefined,
         combine_image_posts: effectiveCombineImagePosts ? true : undefined,
+        music_by_account: plan.platforms.includes("douyin")
+          ? (() => {
+            const byAccount = plan.platformSettings?.douyin?.musicByAccount || {}
+            if (Object.keys(byAccount).length > 0) return byAccount
+            const legacyMusic = plan.platformSettings?.douyin?.music
+            const legacyAccount = plan.platformSettings?.douyin?.musicAccountId || plan.accounts[0]
+            return legacyMusic && legacyAccount ? { [String(legacyAccount)]: legacyMusic } : undefined
+          })()
+          : undefined,
       }
 
       // 调试日志
@@ -1137,6 +1146,7 @@ export default function PublishPage() {
   const renderPlatformConfig = (platform: PlatformKey) => {
     const commonProps = {
       data: plan,
+      accountRecords: accounts,
       onChange: (newData: any) => setPlan(prev => ({ ...prev, ...newData }))
     }
 
@@ -1535,6 +1545,20 @@ export default function PublishPage() {
           )}
         </div>
       </div>
+
+      {/* 4. 平台配置 */}
+      {plan.platforms.length > 0 && (
+        <div className="space-y-4">
+          <Label className="text-base font-medium">平台配置</Label>
+          <div className="space-y-4">
+            {Array.from(new Set(plan.platforms)).map((platform) => (
+              <div key={platform}>
+                {renderPlatformConfig(platform)}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
 
       {/* 🆕 NEW: 4.5 任务分配策略 */}
       {plan.accounts.length > 0 && plan.materials.length > 0 && (

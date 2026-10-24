@@ -145,6 +145,16 @@ class BatchPublishService:
                 "proxy": proxy,
                 "disable_proxy": bool(network.get("disable_proxy", True)),
             }
+            selected_music = data.get("music")
+            if isinstance(selected_music, dict) and selected_music.get("music_id"):
+                upload_kwargs["music"] = {
+                    "music_id": str(selected_music.get("music_id")),
+                    "music_name": str(selected_music.get("music_name") or ""),
+                    "music_author": str(selected_music.get("music_author") or ""),
+                    "duration": int(selected_music.get("duration") or 0),
+                    "source": str(selected_music.get("source") or ""),
+                    "category_id": str(selected_music.get("category_id") or ""),
+                }
 
             if content_type == "image":
                 resolved_image_paths = [resolve_video_file(p) for p in image_paths if p]

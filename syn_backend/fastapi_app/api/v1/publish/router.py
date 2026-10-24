@@ -108,6 +108,7 @@ async def publish_batch_videos(
             content_type=request.content_type,
             image_paths=request.image_paths,
             combine_image_posts=request.combine_image_posts,
+            music_by_account=request.music_by_account,
         )
 
         return Response(
@@ -172,6 +173,7 @@ async def publish_single_video(
             content_type=request.content_type,
             image_paths=request.image_paths,
             combine_image_posts=request.combine_image_posts,
+            music_by_account=request.music_by_account,
         )
 
         return Response(

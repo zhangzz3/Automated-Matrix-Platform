@@ -65,6 +65,11 @@ class BatchPublishRequest(BaseModel):
         description="图文模式下是否将多张图片合并为同一条发布任务",
         validation_alias=AliasChoices("combine_image_posts", "combineImagePosts"),
     )
+    music_by_account: Optional[Dict[str, Dict[str, Any]]] = Field(
+        default=None,
+        description="抖音账号对应的背景音乐配置，key 为 account_id，值至少包含 music_id/music_name",
+        validation_alias=AliasChoices("music_by_account", "musicByAccount"),
+    )
     scheduled_time: Optional[str] = Field(None, description="定时发布时间")
     interval_control_enabled: bool = Field(
         default=False,

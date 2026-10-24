@@ -78,6 +78,8 @@ def test_image_publish_forwards_schedule_and_all_paths(monkeypatch, tmp_path):
                 "publish_date": scheduled_time,
                 "content_type": "image",
                 "image_paths": [str(path) for path in image_paths],
+                "music": {"music_id": "selected-id", "music_name": "原声",
+                          "music_author": "作者", "source": "fav", "category_id": "1", "duration": 28},
             }
         )
     )
@@ -87,3 +89,5 @@ def test_image_publish_forwards_schedule_and_all_paths(monkeypatch, tmp_path):
     assert captured["publish_date"] == scheduled_time
     assert captured["image_paths"] == [str(path) for path in image_paths]
     assert captured["file_path"] == str(image_paths[0])
+    assert captured["music"] == {"music_id": "selected-id", "music_name": "原声",
+                                 "music_author": "作者", "source": "fav", "category_id": "1", "duration": 28}

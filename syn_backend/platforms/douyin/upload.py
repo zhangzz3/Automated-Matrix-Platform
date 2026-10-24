@@ -461,6 +461,15 @@ class DouyinUpload(BasePlatform):
                         content_type=content_type,
                         description=description,
                     )
+
+                # 视频保持原有选曲顺序；图文封面编辑可能把已选音乐时长重置为
+                # 00:00，因此图文必须等全部表单编辑结束后再挂载音乐。
+                selected_music = kwargs.get("music")
+                music_evidence = None
+                if (content_type != "image" and isinstance(selected_music, dict)
+                        and selected_music.get("music_id")):
+                    music_evidence = await self._set_music(page, selected_music)
+                if content_type != "image":
                     await self._wait_for_video_upload(page)
                 
                 # 设置封面（尽量设置，避免"请设置封面后再发布"）
@@ -495,6 +504,17 @@ class DouyinUpload(BasePlatform):
                 if publish_dt:
                     await self._set_schedule_time(page, publish_dt)
 
+                if (content_type == "image" and isinstance(selected_music, dict)
+                        and selected_music.get("music_id")):
+                    await self._wait_cover_modal_closed(page, timeout_ms=12000)
+                    await self._wait_for_video_upload(page)
+                    music_evidence = await self._set_music(page, selected_music)
+
+                if music_evidence:
+                    from platforms.douyin.music import verify_music_on_form
+
+                    await verify_music_on_form(page, music_evidence)
+
                 # 点击发布
                 publish_evidence = await self._publish_video(
                     page,
@@ -519,6 +539,7 @@ class DouyinUpload(BasePlatform):
                     "data": {
                         "title": title,
                         "file_path": file_path,
+                        "music": music_evidence,
                         "evidence": publish_evidence,
                     }
                 }
@@ -1629,6 +1650,17 @@ class DouyinUpload(BasePlatform):
         # 🆕 第三方平台同步（头条/西瓜）（从旧版迁移）
         if enable_third_party:
             await self._enable_third_party_sync(page)
+
+    async def _set_music(self, page: Page, music: Dict[str, Any]) -> Dict[str, Any]:
+        """Use the exact song from its original source and verify the form."""
+        from platforms.douyin.music import select_music_from_source
+        try:
+            evidence = await select_music_from_source(page, music)
+            logger.info(f"[DouyinUpload] 已确认挂载背景音乐: id={evidence['music_id']}, source={evidence['source']}")
+            return evidence
+        except Exception as exc:
+            logger.error(f"[DouyinUpload] 选择背景音乐失败: {exc}")
+            raise
 
     @staticmethod
     def _clean_video_description(title: str, description: str, tags: list) -> str:

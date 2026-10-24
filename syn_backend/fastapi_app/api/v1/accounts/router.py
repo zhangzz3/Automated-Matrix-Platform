@@ -389,6 +389,43 @@ async def get_creator_center_data(account_id: str):
         raise HTTPException(status_code=500, detail=str(e))
 
 
+@router.get("/{account_id}/douyin/music")
+async def get_douyin_music(account_id: str, source: str = "all", limit: int = 20):
+    """读取指定抖音账号在创作中心可见的背景音乐列表。"""
+    account = cookie_manager.get_account_by_id(account_id)
+    if not account:
+        raise HTTPException(status_code=404, detail="账号不存在")
+    if str(account.get("platform") or "").lower() != "douyin":
+        raise HTTPException(status_code=400, detail="仅支持抖音账号")
+
+    cookie_file = account.get("cookie_file") or account.get("cookieFile")
+    if not cookie_file:
+        raise HTTPException(status_code=400, detail="该账号缺少 Cookie 文件")
+    cookie_path = Path(resolve_cookie_file(cookie_file))
+    if not cookie_path.is_file():
+        raise HTTPException(status_code=400, detail="该账号 Cookie 文件不存在")
+    try:
+        storage_state = json.loads(cookie_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise HTTPException(status_code=400, detail="该账号 Cookie 数据无法读取") from exc
+
+    from playwright_worker.client import get_worker_client
+
+    client = get_worker_client()
+    response = await client.client.post(
+        f"{client.worker_url}/douyin/music/list",
+        json={"storage_state": storage_state, "account_id": account_id, "source": source, "limit": limit},
+        timeout=90.0,
+    )
+    try:
+        payload = response.json()
+    except Exception:
+        payload = {}
+    if response.status_code >= 400 or not payload.get("success"):
+        raise HTTPException(status_code=response.status_code or 500, detail=payload.get("error") or "读取抖音音乐失败")
+    return Response(success=True, data=payload.get("data") or {"items": [], "total": 0})
+
+
 def _persist_tiktok_avatar_refresh(
     account_id: str,
     cookie_path: Path,

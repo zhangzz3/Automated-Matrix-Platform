@@ -323,6 +323,13 @@ class OpenCreatorCenterRequest(BaseModel):
     validate_account_video: bool = Field(default=False, description="是否按账号视频页规则校验平台、登录态和目标页面")
 
 
+class DouyinMusicListRequest(BaseModel):
+    storage_state: Dict[str, Any] = Field(default_factory=dict, description="抖音账号 storage_state")
+    account_id: str | None = Field(default=None, description="账号ID")
+    source: str = Field(default="all", description="recommend/rank/fav/all")
+    limit: int = Field(default=20, ge=1, le=50)
+
+
 class CreatorSecUidRequest(BaseModel):
     platform: str = Field(..., description="platform name (douyin only)")
     storage_state: Dict[str, Any] = Field(..., description="Playwright storage_state JSON")
@@ -2170,6 +2177,66 @@ async def generate_qrcode(
             status_code=500,
             content={"success": False, "error": err}
         )
+
+
+@app.post("/douyin/music/list")
+async def list_douyin_music(req: DouyinMusicListRequest):
+    """Read the current account's music list from Douyin Creator Center.
+
+    The request is executed inside the account's Playwright context so Douyin
+    supplies the account cookies, browser headers and any current page tokens.
+    This endpoint only reads music metadata; audio is intentionally not
+    downloaded here and is fetched by the UI only when the user previews a song.
+    """
+    if not req.storage_state:
+        return JSONResponse(status_code=400, content={"success": False, "error": "缺少抖音账号登录态"})
+
+    source = str(req.source or "all").strip().lower()
+    if source not in {"recommend", "rank", "fav", "all"}:
+        return JSONResponse(status_code=400, content={"success": False, "error": "不支持的音乐分类"})
+
+    from utils.playwright_provider import async_playwright
+    from myUtils.account_network import resolve_account_network
+    from myUtils.playwright_context_factory import create_context_with_policy
+
+    network = resolve_account_network(req.account_id, platform="douyin")
+    pw = browser = context = None
+    try:
+        pw = await async_playwright().start()
+        launch_kwargs: Dict[str, Any] = {"args": ["--no-sandbox"]}
+        if network.get("proxy"):
+            launch_kwargs["proxy"] = network["proxy"]
+        browser, context, _, _ = await create_context_with_policy(
+            pw,
+            platform="douyin",
+            account_id=req.account_id,
+            headless=True,
+            storage_state=req.storage_state,
+            force_ephemeral=True,
+            disable_proxy=bool(network.get("disable_proxy", not network.get("proxy"))) and not network.get("proxy"),
+            ignore_policy_proxy=bool(network.get("proxy")),
+            enable_fingerprint_init_script=False,
+            enable_stealth_init_script=False,
+            launch_kwargs=launch_kwargs,
+        )
+        page = await context.new_page()
+        from platforms.douyin.music import read_music_list
+
+        data = await read_music_list(page, source, req.limit)
+        return {"success": True, "data": data}
+    except Exception as e:
+        logger.error(f"[Worker] Douyin music list failed: {e}", exc_info=True)
+        return JSONResponse(status_code=500, content={"success": False, "error": str(e)})
+    finally:
+        if context:
+            with contextlib.suppress(Exception):
+                await context.close()
+        if browser:
+            with contextlib.suppress(Exception):
+                await browser.close()
+        if pw:
+            with contextlib.suppress(Exception):
+                await pw.stop()
 
 
 @app.get("/qrcode/status/{session_id}")
