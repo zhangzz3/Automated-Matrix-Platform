@@ -46,7 +46,7 @@ class IPPoolService:
                     return
             except Exception as e:
                 logger.warning(f"IP池旧数据迁移失败 {candidate}: {e}")
-    
+
     def _load_ips(self):
         """从文件加载IP池"""
         try:
