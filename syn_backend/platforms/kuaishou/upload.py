@@ -38,7 +38,9 @@ class KuaishouUpload(BasePlatform):
         content_type = kwargs.get("content_type") or "video"
         image_paths = kwargs.get("image_paths") or []
         if content_type == "image":
-            image_paths = [resolve_video_file(path) for path in image_paths if path]
+            image_paths = [
+                resolve_video_file(path) for path in image_paths if path
+            ]
             if not image_paths:
                 raise ValueError("快手图文发布缺少图片素材")
             missing = [path for path in image_paths if not Path(path).exists()]
@@ -93,8 +95,11 @@ class KuaishouUpload(BasePlatform):
             content_type=content_type,
             image_paths=image_paths,
             description=description or "",
+            music=kwargs.get("music"),
             proxy=kwargs.get("proxy"),
-            disable_proxy=bool(kwargs.get("disable_proxy", not kwargs.get("proxy"))),
+            disable_proxy=bool(
+                kwargs.get("disable_proxy", not kwargs.get("proxy"))
+            ),
         )
         await uploader.main()
 

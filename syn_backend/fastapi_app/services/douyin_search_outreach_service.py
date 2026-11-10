@@ -55,6 +55,123 @@ def _extract_aweme_id(value: Any) -> str:
     return match.group(1) if match else ""
 
 
+async def _is_douyin_image_post(page: Any) -> bool:
+    """Return True when the open search detail is an image note, not a video."""
+    try:
+        return bool(await page.evaluate(
+            """() => {
+                const inDetail = /[?&]modal_id=/.test(location.href) ||
+                    location.pathname.indexOf('/note/') >= 0;
+                if (!inDetail) return false;
+                const visible = (node) => {
+                    const rect = node.getBoundingClientRect();
+                    return rect.width > 120 && rect.height > 120 &&
+                        rect.bottom > 0 && rect.right > 0;
+                };
+                const videos = Array.from(document.querySelectorAll('video'));
+                if (videos.length) return false;
+                return Array.from(document.querySelectorAll('img')).some((img) => {
+                    const src = img.currentSrc || img.src || '';
+                    const marker = `${img.alt || ''} ${img.className || ''}`.toLowerCase();
+                    if (!src || marker.indexOf('avatar') >= 0 || marker.indexOf('user') >= 0) {
+                        return false;
+                    }
+                    return visible(img);
+                });
+            }"""
+        ))
+    except Exception as exc:
+        logger.warning(f"[DouyinSearchOutreach] image post probe failed: {exc}")
+        return False
+
+
+async def _douyin_autoplay_switch_state(page: Any) -> Optional[Dict[str, Any]]:
+    """Locate the click point for the player's 连播 (auto-play next) toggle.
+
+    The switch sits immediately to the LEFT of the 连播 text. Matching by class
+    or sibling order is unreliable (other switches such as 清屏 share the same
+    bar), so the label is used as the anchor and the closest element on its left
+    is clicked. Falls back to the label itself when no pill is found.
+    """
+    try:
+        state = await page.evaluate(
+            """() => {
+                const width = window.innerWidth || document.documentElement.clientWidth || 1280;
+                const height = window.innerHeight || document.documentElement.clientHeight || 720;
+                const visible = (el) => {
+                    if (!el || !el.getBoundingClientRect) return false;
+                    const style = window.getComputedStyle(el);
+                    const rect = el.getBoundingClientRect();
+                    return style.visibility !== 'hidden' && style.display !== 'none' &&
+                        Number(style.opacity || 1) > 0.05 && rect.width >= 8 && rect.height >= 8 &&
+                        rect.bottom > 0 && rect.right > 0 && rect.top < height && rect.left < width;
+                };
+                const textOf = (el) => (el.innerText || el.textContent || '').replace(/\\s+/g, '');
+                const label = Array.from(document.querySelectorAll('div,span,button,label'))
+                    .filter(visible)
+                    .find((el) => {
+                        const rect = el.getBoundingClientRect();
+                        return textOf(el) === '连播' && rect.left > width * 0.4 && rect.top > height * 0.55;
+                    });
+                if (!label) return { found: false };
+
+                const lr = label.getBoundingClientRect();
+                const candidates = [];
+                const scopes = [label.parentElement, label.parentElement?.parentElement].filter(Boolean);
+                for (const root of scopes) {
+                    for (const el of Array.from(root.querySelectorAll('*'))) {
+                        if (el === label || el.contains(label) || !visible(el)) continue;
+                        const r = el.getBoundingClientRect();
+                        if (r.width < 14 || r.width > 120 || r.height < 8 || r.height > 50) continue;
+                        const gap = lr.left - r.right;
+                        if (gap < -8 || gap > 70) continue;
+                        const overlap = Math.min(r.bottom, lr.bottom) - Math.max(r.top, lr.top);
+                        if (overlap < Math.min(r.height, lr.height) * 0.5) continue;
+                        candidates.push({ rect: r, gap });
+                    }
+                }
+                candidates.sort((a, b) => a.gap - b.gap || b.rect.width - a.rect.width);
+                const target = candidates[0]?.rect || null;
+                return {
+                    found: true,
+                    hasSwitch: Boolean(target),
+                    cls: target ? String(target.className || '') : '',
+                    x: target ? target.left + target.width / 2 : lr.left + lr.width / 2,
+                    y: target ? target.top + target.height / 2 : lr.top + lr.height / 2
+                };
+            }"""
+        )
+        return state if isinstance(state, dict) else None
+    except Exception as exc:
+        logger.warning(f"[DouyinSearchOutreach] autoplay probe failed: {exc}")
+        return None
+
+
+async def _ensure_douyin_autoplay_off(page: Any) -> bool:
+    """Click the 连播 (auto-play next) toggle once.
+
+    Douyin enables auto-play-next by default on every session, so the workflow
+    does not read the switch state: it taps the toggle once when the first work
+    of a run is opened and never touches it again.
+    """
+    state = await _douyin_autoplay_switch_state(page)
+    if not state or not state.get("found"):
+        logger.info("[DouyinSearchOutreach] 连播 switch not found on this page")
+        return False
+    x = float(state.get("x") or 0)
+    y = float(state.get("y") or 0)
+    try:
+        await page.mouse.click(x, y)
+    except Exception as exc:  # noqa: BLE001 - best effort only
+        logger.warning(f"[DouyinSearchOutreach] autoplay click failed: {exc}")
+        return False
+    logger.info(
+        "[DouyinSearchOutreach] 连播 toggle clicked once "
+        f"has_switch={state.get('hasSwitch')} at=({round(x)},{round(y)})"
+    )
+    return True
+
+
 class DouyinSearchOutreachService:
     """Independent search-and-comment workflow built on the Douyin warmup browser path."""
 
@@ -63,6 +180,10 @@ class DouyinSearchOutreachService:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._locks: Dict[str, asyncio.Lock] = {}
         self._running_tasks: Dict[int, asyncio.Task] = {}
+        # Auto-play is a per-session toggle: check it once on the first opened
+        # work instead of clicking it for every video (clicking an already-off
+        # switch would turn it back on).
+        self._autoplay_handled_runs: set[int] = set()
         self.ensure_schema()
 
     def _connect(self) -> sqlite3.Connection:
@@ -332,7 +453,7 @@ class DouyinSearchOutreachService:
             ).fetchone()
         for key in ("run_count", "running_count", "completed_count", "total_sent_count"):
             task[key] = int((counts[key] if counts else 0) or 0)
-        task["daily_sent_count"] = self._daily_sent_count(str(task["account_id"]))
+        task["daily_sent_count"] = self._daily_sent_count(int(task["id"]))
         task["daily_remaining"] = max(0, int(task["daily_send_limit"]) - int(task["daily_sent_count"]))
         return task
 
@@ -386,6 +507,7 @@ class DouyinSearchOutreachService:
             row = conn.execute(
                 """
                 SELECT
+                    COUNT(*) AS total_count,
                     COALESCE(SUM(CASE WHEN status = 'sent' THEN 1 ELSE 0 END), 0) AS sent_count,
                     COALESCE(SUM(CASE WHEN status = 'published_unconfirmed' THEN 1 ELSE 0 END), 0) AS unconfirmed_count,
                     COALESCE(SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END), 0) AS failed_count
@@ -395,6 +517,7 @@ class DouyinSearchOutreachService:
                 (int(run_id),),
             ).fetchone()
         return {
+            "total_count": int((row["total_count"] if row else 0) or 0),
             "sent_count": int((row["sent_count"] if row else 0) or 0),
             "unconfirmed_count": int((row["unconfirmed_count"] if row else 0) or 0),
             "failed_count": int((row["failed_count"] if row else 0) or 0),
@@ -506,33 +629,23 @@ class DouyinSearchOutreachService:
             )
             conn.commit()
 
-    def _daily_sent_count(self, account_id: str) -> int:
+    def _daily_sent_count(self, task_id: int) -> int:
+        """Count comments sent today by this task (task-level daily quota).
+
+        The daily limit belongs to the task, not the account: comments sent by
+        other tasks or by the comment module do not consume this task's quota.
+        """
         today = now_beijing_iso()[:10]
         with closing(self._connect()) as conn:
-            tables = {str(row[0]) for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()}
-            confirmed_count = 0
-            if "douyin_outbound_comments" in tables:
-                row = conn.execute(
-                    """
-                    SELECT COUNT(*) FROM douyin_outbound_comments
-                    WHERE account_id = ? AND comment_type = 'comment'
-                      AND status != 'deleted' AND created_at LIKE ?
-                    """,
-                    (str(account_id), f"{today}%"),
-                ).fetchone()
-                confirmed_count = int(row[0] or 0)
-            unconfirmed_count = 0
-            if "douyin_search_outreach_results" in tables:
-                row = conn.execute(
-                    """
-                    SELECT COUNT(*) FROM douyin_search_outreach_results
-                    WHERE account_id = ? AND status = 'published_unconfirmed'
-                      AND created_at LIKE ?
-                    """,
-                    (str(account_id), f"{today}%"),
-                ).fetchone()
-                unconfirmed_count = int(row[0] or 0)
-        return confirmed_count + unconfirmed_count
+            row = conn.execute(
+                """
+                SELECT COUNT(*) FROM douyin_search_outreach_results
+                WHERE task_id = ? AND status IN ('sent', 'published_unconfirmed')
+                  AND COALESCE(sent_at, created_at) LIKE ?
+                """,
+                (int(task_id), f"{today}%"),
+            ).fetchone()
+        return int(row[0] or 0) if row else 0
 
     def _already_commented_on_video(self, account_id: str, aweme_id: str) -> bool:
         with closing(self._connect()) as conn:
@@ -632,12 +745,13 @@ class DouyinSearchOutreachService:
             aweme_id = _extract_aweme_id(raw.get("aweme_id") or raw.get("video_url") or raw.get("url"))
             if not aweme_id or aweme_id in seen:
                 continue
+            title = str(raw.get("title") or raw.get("desc") or "").strip()
             seen.add(aweme_id)
             normalized.append(
                 {
                     "aweme_id": aweme_id,
                     "video_url": f"https://www.douyin.com/video/{aweme_id}",
-                    "title": str(raw.get("title") or raw.get("desc") or "").strip()[:500],
+                    "title": title[:500],
                     "author_name": str(raw.get("author_name") or raw.get("author") or "").strip()[:120],
                     "keyword": str(raw.get("keyword") or keyword).strip()[:100],
                 }
@@ -719,6 +833,7 @@ class DouyinSearchOutreachService:
         video: Dict[str, Any],
         *,
         fallback_offset: int,
+        manage_autoplay: bool = False,
     ) -> bool:
         """Open the exact collected search card and reject any target mismatch."""
         from fastapi_app.api.v1.account_warmup.router import (
@@ -764,7 +879,27 @@ class DouyinSearchOutreachService:
                     await _human_delay(page, 250, 1000)
                     await target.click(timeout=2500)
                     await _human_delay(page, 2200, 4500)
+                    # The first visit shows a "滚动鼠标…我知道了" guide that covers
+                    # the whole control bar, so it must be dismissed before the
+                    # 连播 toggle can be clicked.
                     await _dismiss_douyin_overlays(page)
+                    if manage_autoplay:
+                        # Only the first opened work of a run touches this
+                        # session toggle; clicking it for every video would
+                        # switch auto-play back on when it is already off.
+                        try:
+                            size = page.viewport_size or {"width": 1280, "height": 720}
+                            await page.mouse.move(
+                                int(size["width"] * 0.8),
+                                int(size["height"] * 0.9),
+                            )
+                        except Exception:
+                            pass
+                        await _human_delay(page, 300, 800)
+                        clicked = await _ensure_douyin_autoplay_off(page)
+                        if not clicked:
+                            await _human_delay(page, 600, 1200)
+                            await _ensure_douyin_autoplay_off(page)
                     actual_aweme_id = await _current_douyin_aweme_id(page)
                     if actual_aweme_id == aweme_id:
                         return True
@@ -903,11 +1038,17 @@ class DouyinSearchOutreachService:
                 # the browser sequence without creating a database run.
                 pass
             self._update_run(run_id, current_keyword=keyword)
+            manage_autoplay = run_id not in self._autoplay_handled_runs
             opened = await self._open_search_candidate_video(
                 page,
                 video,
                 fallback_offset=index,
+                manage_autoplay=manage_autoplay,
             )
+            if manage_autoplay:
+                # The toggle is a session setting: check it on the first work
+                # of the run, never again for the following videos.
+                self._autoplay_handled_runs.add(run_id)
             if not opened:
                 logger.warning(
                     "[DouyinSearchOutreach] search result video open failed "
@@ -915,20 +1056,38 @@ class DouyinSearchOutreachService:
                 )
                 continue
 
-            viewed_count += 1
-            await _human_delay(page, 1500, 3200)
-            await _watch_with_natural_motion(page, random.randint(5, 10))
-            # Search-result video modals are vertically paged feeds. A wheel
-            # event here can switch the modal to another aweme before the
-            # selected callback sends the comment. Keep the natural motion
-            # inside _watch_with_natural_motion, but never page the modal.
-            await _human_delay(page, 700, 1800)
+            is_image_post = await _is_douyin_image_post(page)
+            if is_image_post:
+                logger.info(
+                    "[DouyinSearchOutreach] image post opened; commenting without video watch "
+                    f"run={run_id} keyword={keyword} aweme_id={video.get('aweme_id')}"
+                )
 
-            selected_outcome: Dict[str, Any] = {}
-            if selected_callback and str(video.get("aweme_id") or "") in (selected_aweme_ids or set()):
+            viewed_count += 1
+            aweme_id = str(video.get("aweme_id") or "")
+            is_selected = bool(
+                selected_callback and aweme_id in (selected_aweme_ids or set())
+            )
+            if is_image_post:
+                # Image notes have no player; short dwell keeps the send quick.
+                await _human_delay(page, 400, 900)
+            else:
+                await _human_delay(page, 1500, 3200)
+                await _watch_with_natural_motion(page, random.randint(5, 10))
+                # Search-result video modals are vertically paged feeds. A wheel
+                # event here can switch the modal to another aweme before the
+                # selected callback sends the comment. Keep the natural motion
+                # inside _watch_with_natural_motion, but never page the modal.
+                await _human_delay(page, 700, 1800)
+
+            if is_selected:
                 # The page is still the exact video opened above. Send here so
                 # the selected video is never searched or watched a second time.
                 selected_outcome = await selected_callback(page, video)
+                if selected_outcome.get("sent") or selected_outcome.get("publish_unconfirmed"):
+                    # Do not leave the work immediately after commenting; keep
+                    # the result on screen for a moment before moving on.
+                    await _human_delay(page, 2000, 5000)
                 if selected_outcome.get("stop_run"):
                     break
             await self._return_to_keyword_search(page, keyword, run_id)
@@ -1030,6 +1189,7 @@ class DouyinSearchOutreachService:
         image_paths: Iterable[Any] = (),
     ) -> Dict[str, Any]:
         from fastapi_app.api.v1.account_warmup.router import (
+            _douyin_comment_publish_ui_confirmed,
             _douyin_comment_verification_required,
             _current_douyin_aweme_id,
             _human_delay,
@@ -1069,8 +1229,8 @@ class DouyinSearchOutreachService:
             await _human_delay(page, 800, 1800)
             if await _douyin_comment_verification_required(page):
                 self._update_run(run_id, status="waiting_verification")
-                if not await _wait_for_douyin_comment_verification(page, timeout_seconds=180):
-                    raise RuntimeError("抖音要求人工验证码，等待3分钟后未完成")
+                if not await _wait_for_douyin_comment_verification(page, timeout_seconds=120):
+                    raise RuntimeError("等待人工验证时浏览器页面被关闭，未能完成验证")
                 self._update_run(run_id, status="running")
             actual_aweme_id = await _current_douyin_aweme_id(page)
             if actual_aweme_id != expected_aweme_id:
@@ -1142,8 +1302,42 @@ class DouyinSearchOutreachService:
             )
             return {"sent": True, "cid": str(record["cid"])}
         except Exception as exc:
-            screenshot = await self._save_error_screenshot(page, f"run_{run_id}_result_{result_id}")
             error = str(exc)[:2000]
+            # A captcha can show up after the click, when the earlier check
+            # already passed. Do not fail/close while it is on screen: wait for
+            # the operator to finish it, then record the result as unconfirmed
+            # instead of retrying or reporting a hard failure.
+            try:
+                if await _douyin_comment_verification_required(page):
+                    self._update_run(run_id, status="waiting_verification")
+                    if not await _wait_for_douyin_comment_verification(page, timeout_seconds=120):
+                        raise
+                    self._update_run(run_id, status="running")
+                    await _human_delay(page, 1000, 2000)
+                    ui_confirmed = await _douyin_comment_publish_ui_confirmed(page)
+                    screenshot = await self._save_error_screenshot(
+                        page, f"run_{run_id}_result_{result_id}_unconfirmed"
+                    )
+                    message = (
+                        "人工验证已完成，页面显示评论已发布，但未能确认 CID；已停止后续发送，等待人工确认"
+                        if ui_confirmed
+                        else "人工验证已完成，但未能确认评论是否发布；已停止后续发送，请人工确认"
+                    )
+                    self._update_result(
+                        result_id,
+                        status="published_unconfirmed",
+                        last_error=message,
+                        error_screenshot=screenshot or None,
+                    )
+                    return {
+                        "sent": False,
+                        "publish_unconfirmed": True,
+                        "error": message,
+                        "screenshot": screenshot,
+                    }
+            except Exception:  # noqa: BLE001 - keep the original failure path
+                pass
+            screenshot = await self._save_error_screenshot(page, f"run_{run_id}_result_{result_id}")
             self._update_result(
                 result_id,
                 status="failed",
@@ -1172,7 +1366,7 @@ class DouyinSearchOutreachService:
             raise ValueError("该账号已有搜索引流任务正在运行")
 
         self._account(account_id)
-        daily_sent = self._daily_sent_count(account_id)
+        daily_sent = self._daily_sent_count(int(task["id"]))
         remaining = max(0, int(task["daily_send_limit"]) - daily_sent)
         if remaining <= 0:
             raise ValueError(f"已达到该任务每日最多发送 {task['daily_send_limit']} 条的限制")
@@ -1262,7 +1456,7 @@ class DouyinSearchOutreachService:
                     current_page: Any,
                     video: Dict[str, Any],
                 ) -> Dict[str, Any]:
-                    if self._daily_sent_count(account_id) >= int(task["daily_send_limit"]):
+                    if self._daily_sent_count(int(task["id"])) >= int(task["daily_send_limit"]):
                         execution_state["stop"] = True
                         execution_state["stopped_reason"] = (
                             f"已达到该任务每日最多发送 {task['daily_send_limit']} 条的限制"
@@ -1372,6 +1566,44 @@ class DouyinSearchOutreachService:
                 raise
             except Exception as exc:
                 run_error = str(exc)[:2000]
+                # Counters are normally persisted at the end of the run; if the
+                # browser disappears right after a successful send, recompute
+                # them from the result rows so completed work is not lost.
+                counts = self._result_status_counts(run_id)
+                sent_count = counts["sent_count"]
+                unconfirmed_count = counts["unconfirmed_count"]
+                failed_count = counts["failed_count"]
+                selected_count = max(selected_count, counts["total_count"])
+                browser_closed = "has been closed" in run_error or "Target page" in run_error
+                if sent_count and not failed_count and browser_closed:
+                    # The comment(s) were already published; a browser window
+                    # closed after that should not mark the whole run failed.
+                    self._update_run(
+                        run_id,
+                        status="completed",
+                        candidate_count=candidate_count,
+                        selected_count=selected_count,
+                        sent_count=sent_count,
+                        unconfirmed_count=unconfirmed_count,
+                        failed_count=0,
+                        stopped_reason="浏览器已关闭，已完成的发送结果已保留",
+                        last_error=None,
+                        error_screenshot=None,
+                        finished_at=now_beijing_iso(),
+                        current_keyword=None,
+                    )
+                    self._set_task_status(
+                        task_id,
+                        "ready",
+                        last_run_id=run_id,
+                        error=None,
+                        screenshot=None,
+                    )
+                    return {
+                        "task": self.get_task(task_id),
+                        "run": self.get_run(run_id),
+                        "results": self.list_results(run_id),
+                    }
                 run_screenshot = await self._save_error_screenshot(page, f"run_{run_id}_failed")
                 self._update_run(
                     run_id,

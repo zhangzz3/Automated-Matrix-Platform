@@ -495,6 +495,28 @@ function personaToStageRules(persona: Persona): Record<StageRuleKey, StageRuleFo
   ) as Record<StageRuleKey, StageRuleForm>
 }
 
+type ApiErrorDetail = {
+  message?: string
+  skipped?: Array<{ reason?: string }>
+}
+
+function formatApiError(payload: { detail?: unknown; message?: unknown }): string {
+  const detail = payload?.detail
+  if (typeof detail === "string" && detail.trim()) return detail
+  if (detail && typeof detail === "object") {
+    const record = detail as ApiErrorDetail
+    const message = typeof record.message === "string" && record.message.trim() ? record.message : "请求失败"
+    const reasons = Array.from(new Set(
+      (Array.isArray(record.skipped) ? record.skipped : [])
+        .map((item) => (typeof item?.reason === "string" ? item.reason.trim() : ""))
+        .filter(Boolean),
+    ))
+    return reasons.length ? `${message}：${reasons.join("；")}` : message
+  }
+  const message = payload?.message
+  return typeof message === "string" && message.trim() ? message : "请求失败"
+}
+
 async function api<T>(path: string, options?: Parameters<typeof fetch>[1]): Promise<T> {
   const normalizedPath = path.replace(/^\/+/, "")
   const response = await fetch(`/api/v1/account-warmup/${normalizedPath}`, {
@@ -507,7 +529,7 @@ async function api<T>(path: string, options?: Parameters<typeof fetch>[1]): Prom
   })
   const payload = await response.json().catch(() => ({}))
   if (!response.ok || payload?.success === false) {
-    throw new Error(payload?.detail || payload?.message || "请求失败")
+    throw new Error(formatApiError(payload))
   }
   return payload
 }
@@ -1170,10 +1192,17 @@ function AccountWarmupPageContent() {
         }),
       })
       const createdCount = res.data?.created?.length || 0
-      const skippedCount = res.data?.skipped?.length || 0
+      const skipped = res.data?.skipped ?? []
+      const skippedReasons = Array.from(new Set(
+        skipped
+          .map((item) => (typeof item?.reason === "string" ? item.reason.trim() : ""))
+          .filter(Boolean),
+      ))
       toast({
         title: `已启动 ${createdCount} 个账号`,
-        description: skippedCount ? `${skippedCount} 个账号已跳过，通常是已有运行中任务。` : "系统会分别打开账号浏览器态并行辅助操作。",
+        description: skipped.length
+          ? `${skipped.length} 个账号已跳过：${skippedReasons.length ? skippedReasons.join("；") : "原因未知"}`
+          : "系统会分别打开账号浏览器态并行辅助操作。",
       })
       await loadAll()
     } catch (error) {

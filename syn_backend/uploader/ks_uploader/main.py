@@ -579,6 +579,7 @@ class KSVideo(object):
         content_type="video",
         image_paths=None,
         description="",
+        music=None,
         disable_proxy=True,
     ):
         self.title = title  # 视频标题
@@ -592,6 +593,7 @@ class KSVideo(object):
         self.content_type = content_type or "video"
         self.image_paths = image_paths or []
         self.description = description or ""
+        self.music = music if isinstance(music, dict) else None
         self.disable_proxy = bool(disable_proxy)
 
     async def handle_upload_error(self, page):
@@ -776,6 +778,12 @@ class KSVideo(object):
             kuaishou_logger.error(f"填充标题/话题失败: {e}")
             await _debug_dump(page, "kuaishou_fill_failed")
             raise  # ⚠️ 抛出异常，阻止空标题发布
+
+        if is_image and self.music:
+            kuaishou_logger.info("[快手图文] 正在选择背景音乐...")
+            from platforms.kuaishou.music import select_music_from_editor
+            await select_music_from_editor(page, self.music)
+            kuaishou_logger.success(f"[快手图文] 已确认背景音乐: {self.music.get('music_name')}")
 
         max_retries = 60  # 设置最大重试次数,最大等待时间为 2 分钟
         retry_count = 0

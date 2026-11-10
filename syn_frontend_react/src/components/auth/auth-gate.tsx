@@ -11,12 +11,16 @@ import { Label } from "@/components/ui/label"
 
 const AUTH_STORAGE_KEY = "shuzhi:user-auth"
 const SAVED_LOGIN_STORAGE_KEY = "shuzhi:saved-login"
+const LOGIN_LINE_STORAGE_KEY = "shuzhi:login-line"
 const AUTH_EXPIRED_EVENT = "shuzhi-auth-expired"
 const AUTH_FETCH_INTERCEPTOR_FLAG = "__shuzhiAuthFetchInterceptorInstalled"
 const TOKEN_EXPIRED_CODES = new Set([401, 403, 900009, 900010, 900011, 900012, 900013, 900014])
+// Fallback for a stored token that predates multi-line login.
+const DEFAULT_LOGIN_LINE = "erp"
 
 type AuthUser = {
   token: string
+  line?: string
   id?: number
   account?: string
   deptId?: number
@@ -49,6 +53,9 @@ function readStoredAuth(): AuthUser | null {
     if (!raw) return null
     const parsed = JSON.parse(raw) as AuthUser
     if (!parsed?.token) return null
+    if (!parsed.line) {
+      parsed.line = window.localStorage.getItem(LOGIN_LINE_STORAGE_KEY) || DEFAULT_LOGIN_LINE
+    }
     window.localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify(parsed))
     window.sessionStorage.removeItem(AUTH_STORAGE_KEY)
     return parsed
@@ -71,14 +78,20 @@ function notifyDesktopShellAuthState(authenticated: boolean) {
   electron?.auth?.notifyState?.(authenticated)
 }
 
-function readSavedLogin(): SavedLogin | null {
+function savedLoginKey(line: string) {
+  return `${SAVED_LOGIN_STORAGE_KEY}:${line || "default"}`
+}
+
+function readSavedLogin(line: string): SavedLogin | null {
   try {
-    const raw = window.localStorage.getItem(SAVED_LOGIN_STORAGE_KEY)
+    const raw =
+      window.localStorage.getItem(savedLoginKey(line)) ||
+      (line === "erp" ? window.localStorage.getItem(SAVED_LOGIN_STORAGE_KEY) : null)
     if (!raw) return null
     const parsed = JSON.parse(raw) as SavedLogin
     return parsed?.account && parsed?.password ? parsed : null
   } catch {
-    window.localStorage.removeItem(SAVED_LOGIN_STORAGE_KEY)
+    window.localStorage.removeItem(savedLoginKey(line))
     return null
   }
 }
@@ -131,11 +144,12 @@ async function validateStoredToken(
   fetcher: typeof fetch,
   storedAuth: AuthUser,
 ): Promise<{ valid: boolean; user?: AuthUser; reason?: string; serviceUnavailable?: boolean }> {
+  const line = storedAuth.line || DEFAULT_LOGIN_LINE
   try {
     const response = await fetcher("/api/user-account/checkToken", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ token: storedAuth.token }),
+      body: JSON.stringify({ token: storedAuth.token, line }),
       cache: "no-store",
     })
     const payload = (await response.json().catch(() => null)) as AuthResponse | null
@@ -149,7 +163,12 @@ async function validateStoredToken(
     }
     return {
       valid: true,
-      user: { ...storedAuth, ...payload.data, account: payload.data.account || storedAuth.account },
+      user: {
+        ...storedAuth,
+        ...payload.data,
+        line,
+        account: payload.data.account || storedAuth.account,
+      },
     }
   } catch (error) {
     console.warn("[Auth] 登录状态校验请求失败，保留当前本地登录态", error)
@@ -230,6 +249,11 @@ function installAuthFetchInterceptor() {
 export function AuthGate({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<AuthUser | null>(null)
   const [authReady, setAuthReady] = useState(false)
+  const [lines, setLines] = useState<Array<{ id: string; label: string }>>([])
+  const [line, setLine] = useState<string>(() => {
+    if (typeof window === "undefined") return DEFAULT_LOGIN_LINE
+    return window.localStorage.getItem(LOGIN_LINE_STORAGE_KEY) || DEFAULT_LOGIN_LINE
+  })
   const [account, setAccount] = useState("")
   const [password, setPassword] = useState("")
   const [rememberLogin, setRememberLogin] = useState(false)
@@ -285,7 +309,7 @@ export function AuthGate({ children }: { children: ReactNode }) {
       }
     }
 
-    const savedLogin = readSavedLogin()
+    const savedLogin = readSavedLogin(line)
     if (savedLogin) {
       setAccount(savedLogin.account)
       setPassword(savedLogin.password)
@@ -296,6 +320,43 @@ export function AuthGate({ children }: { children: ReactNode }) {
       window.removeEventListener(AUTH_EXPIRED_EVENT, handleAuthExpired)
     }
   }, [])
+
+  useEffect(() => {
+    let cancelled = false
+    void fetch("/api/user-account/lines", { cache: "no-store" })
+      .then((response) => response.json())
+      .then((payload: { data?: { lines?: Array<{ id: string; label: string }> } } | null) => {
+        if (cancelled) return
+        const items = payload?.data?.lines ?? []
+        if (!items.length) return
+        setLines(items)
+        setLine((current) => {
+          if (items.some((item) => item.id === current)) return current
+          const fallback = items.some((item) => item.id === DEFAULT_LOGIN_LINE)
+            ? DEFAULT_LOGIN_LINE
+            : items[0].id
+          window.localStorage.setItem(LOGIN_LINE_STORAGE_KEY, fallback)
+          return fallback
+        })
+      })
+      .catch(() => {})
+    return () => {
+      cancelled = true
+    }
+  }, [])
+
+  useEffect(() => {
+    const saved = readSavedLogin(line)
+    if (saved) {
+      setAccount(saved.account)
+      setPassword(saved.password)
+      setRememberLogin(true)
+      return
+    }
+    setAccount("")
+    setPassword("")
+    setRememberLogin(false)
+  }, [line])
 
   useEffect(() => {
     if (!user?.token) return
@@ -317,6 +378,19 @@ export function AuthGate({ children }: { children: ReactNode }) {
     return () => window.clearInterval(timer)
   }, [user?.token])
 
+  const handleLineChange = (nextLine: string) => {
+    if (nextLine === line) return
+    window.localStorage.setItem(LOGIN_LINE_STORAGE_KEY, nextLine)
+    window.localStorage.removeItem(AUTH_STORAGE_KEY)
+    window.sessionStorage.removeItem(AUTH_STORAGE_KEY)
+    notifyDesktopShellAuthState(false)
+    setUser(null)
+    setError("")
+    setAccount("")
+    setPassword("")
+    setLine(nextLine)
+  }
+
   const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
     const nextAccount = account.trim()
@@ -331,7 +405,7 @@ export function AuthGate({ children }: { children: ReactNode }) {
       const response = await fetch("/api/user-account/login", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ account: nextAccount, password }),
+        body: JSON.stringify({ account: nextAccount, password, line }),
         cache: "no-store",
       })
       const payload = (await response.json().catch(() => null)) as AuthResponse | null
@@ -340,13 +414,16 @@ export function AuthGate({ children }: { children: ReactNode }) {
         return
       }
 
-      const authenticatedUser = { ...payload.data, account: payload.data.account || nextAccount }
+      const authenticatedUser = { ...payload.data, line, account: payload.data.account || nextAccount }
       saveStoredAuth(authenticatedUser)
       notifyDesktopShellAuthState(true)
       if (rememberLogin) {
-        window.localStorage.setItem(SAVED_LOGIN_STORAGE_KEY, JSON.stringify({ account: nextAccount, password }))
+        window.localStorage.setItem(savedLoginKey(line), JSON.stringify({ account: nextAccount, password }))
       } else {
-        window.localStorage.removeItem(SAVED_LOGIN_STORAGE_KEY)
+        window.localStorage.removeItem(savedLoginKey(line))
+        // The legacy key is only read for the ERP line; clear it as well so an
+        // older saved password cannot be auto-filled after "remember" is off.
+        if (line === "erp") window.localStorage.removeItem(SAVED_LOGIN_STORAGE_KEY)
       }
       setUser(authenticatedUser)
       if (!rememberLogin) setPassword("")
@@ -383,6 +460,31 @@ export function AuthGate({ children }: { children: ReactNode }) {
             <div><div className="text-xl font-semibold">欢迎回来</div><div className="mt-1 text-sm text-white/50">登录数智自动化平台</div></div>
           </div>
           <form className="space-y-5" onSubmit={handleSubmit}>
+            {lines.length > 1 ? (
+              <div className="space-y-2">
+                <Label>登录线路</Label>
+                <div
+                  className="grid gap-2"
+                  style={{ gridTemplateColumns: `repeat(${Math.min(lines.length, 4)}, minmax(0, 1fr))` }}
+                >
+                  {lines.map((item) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => handleLineChange(item.id)}
+                      disabled={submitting}
+                      className={`h-10 rounded-xl border text-sm transition ${
+                        line === item.id
+                          ? "border-cyan-300/60 bg-cyan-300/15 text-cyan-100"
+                          : "border-white/12 bg-white/[0.04] text-white/60 hover:border-white/25"
+                      }`}
+                    >
+                      {item.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            ) : null}
             <div className="space-y-2"><Label htmlFor="system-account">账号</Label><div className="relative"><UserRound className="pointer-events-none absolute left-4 top-1/2 h-4 w-4 -translate-y-1/2 text-cyan-100/55" /><Input id="system-account" value={account} onChange={(event) => setAccount(event.target.value)} className="h-12 rounded-2xl border-white/12 bg-white/[0.055] pl-11" placeholder="请输入账号" autoComplete="username" disabled={submitting} /></div></div>
             <div className="space-y-2"><Label htmlFor="system-password">密码</Label><div className="relative"><LockKeyhole className="pointer-events-none absolute left-4 top-1/2 h-4 w-4 -translate-y-1/2 text-cyan-100/55" /><Input id="system-password" type="password" value={password} onChange={(event) => setPassword(event.target.value)} className="h-12 rounded-2xl border-white/12 bg-white/[0.055] pl-11" placeholder="请输入密码" autoComplete="current-password" disabled={submitting} /></div></div>
             <label className="flex cursor-pointer items-center gap-2 text-sm text-white/60"><Checkbox checked={rememberLogin} onCheckedChange={(checked) => setRememberLogin(checked === true)} disabled={submitting} /><span>记住账号密码</span></label>

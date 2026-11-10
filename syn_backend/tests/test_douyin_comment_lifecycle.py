@@ -389,7 +389,7 @@ class DouyinCommentPublishCaptureTests(unittest.IsolatedAsyncioTestCase):
             )
 
         self.assertEqual(result, persisted)
-        wait_for_verification.assert_awaited_once_with(page, timeout_seconds=180)
+        wait_for_verification.assert_awaited_once_with(page, timeout_seconds=120)
         self.assertEqual(states, ["waiting_verification", "running"])
         send_button.click.assert_awaited_once()
 
@@ -565,6 +565,33 @@ class DouyinCommentPublishCaptureTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertIsNone(result)
         self.assertFalse(hasattr(page, "expect_timeout"))
+
+    async def test_send_comment_does_not_click_when_target_switches_before_send(self):
+        page = _FakePage()
+        editor = SimpleNamespace()
+        send_button = _send_button_for(page)
+        with (
+            patch.object(warmup, "_human_delay", new=AsyncMock()),
+            patch.object(warmup, "_find_douyin_comment_editor", new=AsyncMock(return_value=editor)),
+            patch.object(warmup, "_fill_douyin_comment_editor", new=AsyncMock(return_value=True)),
+            patch.object(warmup, "_find_douyin_comment_send_button", new=AsyncMock(return_value=send_button)),
+            patch.object(
+                warmup,
+                "_current_douyin_aweme_id",
+                new=AsyncMock(side_effect=["1001", "9999"]),
+            ),
+        ):
+            result = await warmup._send_comment_in_panel(
+                page,
+                "好看",
+                record_id="pre-send-switch",
+                expected_aweme_id="1001",
+            )
+
+        self.assertTrue(result["target_mismatch"])
+        self.assertIn("点击发送前目标视频已切换", result["error"])
+        send_button.click.assert_not_awaited()
+        self.assertEqual(page.response_listener_count(), 0)
 
 
 class DouyinCommentLifecyclePersistenceTests(unittest.TestCase):

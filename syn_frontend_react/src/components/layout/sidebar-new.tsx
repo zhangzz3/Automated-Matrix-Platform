@@ -136,7 +136,14 @@ const navSections: NavSection[] = [
       label: "智能",
       items: [
         { label: "评论回复", href: "/comment-replies", icon: MessageCircleReply },
-        { label: "搜索引流", href: "/douyin-search-outreach", icon: Search },
+        {
+          label: "搜索引流",
+          icon: Search,
+          children: [
+            { label: "关键词搜索", href: "/douyin-search-outreach", icon: Search },
+            { label: "链接搜索", href: "/douyin-link-search", icon: Link2 },
+          ],
+        },
       ],
     },
   {

@@ -356,6 +356,17 @@ async def startup_event():
     except Exception as e:
         logger.warning(f"数据中心同步调度器启动失败: {e}")
 
+    # 链接搜索：上一次进程遗留的 queued/running/waiting_verification 运行记录
+    # 不可能再被恢复，标记为失败并释放账号占用。
+    try:
+        from fastapi_app.services.douyin_link_search_service import (
+            douyin_link_search_service,
+        )
+
+        douyin_link_search_service.recover_interrupted_runs()
+    except Exception as e:
+        logger.warning(f"链接搜索遗留运行状态恢复失败: {e}")
+
 
 
 @app.on_event("shutdown")

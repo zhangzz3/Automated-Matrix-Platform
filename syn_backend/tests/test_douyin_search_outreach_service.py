@@ -416,6 +416,229 @@ class DouyinSearchOutreachServiceTests(unittest.IsolatedAsyncioTestCase):
         send_comment.assert_not_awaited()
         self.assertEqual(self.service.list_results(run_id)["items"][0]["status"], "failed")
 
+    async def test_send_selected_video_comments_without_pausing_playback(self):
+        task = self._task(send_count_per_run=1)
+        with patch.object(self.service, "_has_active_warmup", return_value=False):
+            _, run_id = self.service._prepare_run(task["id"])
+        video = {
+            "aweme_id": "1001",
+            "video_url": "https://www.douyin.com/video/1001",
+            "keyword": "育儿",
+        }
+        result_id = self.service._create_result(run_id, task, video, "测试引流评论")
+        events = []
+
+        class FakePage:
+            url = "https://www.douyin.com/video/1001"
+
+            async def evaluate(self, script, *args):
+                if "setInterval(apply" in script:
+                    events.append("lock")
+                elif "delete window[KEY]" in script:
+                    events.append("unlock")
+                return False
+
+        async def send_comment(*_args, **_kwargs):
+            events.append("send")
+            return {"record": {"cid": "cid-1", "id": 9}}
+
+        with (
+            patch("fastapi_app.api.v1.account_warmup.router._human_delay", new=AsyncMock()),
+            patch("fastapi_app.api.v1.account_warmup.router._douyin_comment_verification_required", new=AsyncMock(return_value=False)),
+            patch("fastapi_app.api.v1.account_warmup.router._current_douyin_aweme_id", new=AsyncMock(return_value="1001")),
+            patch("fastapi_app.api.v1.account_warmup.router._open_comment_panel", new=AsyncMock(return_value=True)),
+            patch("fastapi_app.api.v1.account_warmup.router._send_comment_in_panel", new=send_comment),
+        ):
+            outcome = await self.service._send_selected_video(
+                FakePage(),
+                run_id=run_id,
+                result_id=result_id,
+                task=task,
+                video=video,
+                comment_text="测试引流评论",
+            )
+
+        self.assertTrue(outcome["sent"])
+        self.assertEqual(events, ["send"])
+
+    async def test_browse_keyword_videos_comments_image_post_without_locking(self):
+        events = []
+
+        class FakePage:
+            url = ""
+
+            def __init__(self):
+                self.mouse = AsyncMock()
+
+            async def evaluate(self, script, *args):
+                # Image-post probe returns True; the video lock is never used.
+                return "inDetail" in script
+
+        page = FakePage()
+        candidates = [{"aweme_id": "101", "video_url": "https://www.douyin.com/video/101"}]
+
+        async def open_video(_page, video, **_kwargs):
+            events.append(f"open:{video['aweme_id']}")
+            return True
+
+        async def send_comment(_page, video):
+            events.append(f"comment:{video['aweme_id']}")
+            return {"sent": True}
+
+        async def return_search(_page, keyword, _run_id):
+            events.append(f"return:{keyword}")
+
+        with (
+            patch("fastapi_app.api.v1.account_warmup.router._human_delay", new=AsyncMock()),
+            patch("fastapi_app.api.v1.account_warmup.router._watch_with_natural_motion", new=AsyncMock()) as watch_mock,
+            patch("fastapi_app.services.douyin_search_outreach_service.random.shuffle", side_effect=lambda items: None),
+            patch.object(self.service, "_open_search_candidate_video", new=AsyncMock(side_effect=open_video)),
+            patch.object(self.service, "_return_to_keyword_search", new=AsyncMock(side_effect=return_search)),
+        ):
+            viewed = await self.service._browse_keyword_videos(
+                page,
+                "育儿",
+                candidates,
+                run_id=1,
+                selected_aweme_ids={"101"},
+                selected_callback=send_comment,
+            )
+
+        self.assertEqual(viewed, 1)
+        self.assertEqual(events, ["open:101", "comment:101", "return:育儿"])
+        watch_mock.assert_not_awaited()
+
+    async def test_normalize_candidates_keeps_image_posts(self):
+        candidates = DouyinSearchOutreachService._normalize_candidates(
+            [
+                {"aweme_id": "101", "title": "00:00 349 首先我妈NB #孕前孕后对比"},
+                {"aweme_id": "102", "title": "00:31 3.2万 250~135 减肥逆袭"},
+            ],
+            "减肥",
+        )
+
+        self.assertEqual([candidate["aweme_id"] for candidate in candidates], ["101", "102"])
+
+    async def test_autoplay_next_is_switched_off_when_active(self):
+        from fastapi_app.services.douyin_search_outreach_service import (
+            _ensure_douyin_autoplay_off,
+        )
+
+        class FakeMouse:
+            def __init__(self, page):
+                self.page = page
+                self.clicks = []
+
+            async def click(self, x, y):
+                self.clicks.append((x, y))
+                self.page.active = False
+
+        class FakePage:
+            def __init__(self):
+                self.active = True
+                self.mouse = FakeMouse(self)
+
+            async def evaluate(self, script, *args):
+                return {"found": True, "active": self.active, "x": 100, "y": 200}
+
+        page = FakePage()
+        result = await _ensure_douyin_autoplay_off(page)
+
+        self.assertTrue(result)
+        self.assertEqual(page.mouse.clicks, [(100.0, 200.0)])
+
+    async def test_browse_keyword_videos_comments_selected_video_without_pausing(self):
+        events = []
+
+        class FakePage:
+            url = ""
+
+            def __init__(self):
+                self.mouse = AsyncMock()
+
+            async def evaluate(self, script, *args):
+                if "inDetail" in script:
+                    return False
+                return False
+
+        page = FakePage()
+        candidates = [
+            {"aweme_id": "101", "video_url": "https://www.douyin.com/video/101"},
+            {"aweme_id": "102", "video_url": "https://www.douyin.com/video/102"},
+        ]
+
+        async def open_video(_page, video, **_kwargs):
+            events.append(f"open:{video['aweme_id']}")
+            return True
+
+        async def send_comment(_page, video):
+            events.append(f"comment:{video['aweme_id']}")
+            return {"sent": True}
+
+        async def return_search(_page, keyword, _run_id):
+            events.append(f"return:{keyword}")
+
+        with (
+            patch("fastapi_app.api.v1.account_warmup.router._human_delay", new=AsyncMock()),
+            patch("fastapi_app.api.v1.account_warmup.router._watch_with_natural_motion", new=AsyncMock()),
+            patch("fastapi_app.services.douyin_search_outreach_service.random.shuffle", side_effect=lambda items: None),
+            patch("fastapi_app.services.douyin_search_outreach_service.random.randint", return_value=2),
+            patch.object(self.service, "_open_search_candidate_video", new=AsyncMock(side_effect=open_video)),
+            patch.object(self.service, "_return_to_keyword_search", new=AsyncMock(side_effect=return_search)),
+        ):
+            viewed = await self.service._browse_keyword_videos(
+                page,
+                "育儿",
+                candidates,
+                run_id=1,
+                selected_aweme_ids={"102"},
+                selected_callback=send_comment,
+            )
+
+        self.assertEqual(viewed, 2)
+        self.assertEqual(
+            events,
+            ["open:101", "return:育儿", "open:102", "comment:102", "return:育儿"],
+        )
+
+    async def test_pre_send_gate_rejects_video_that_switched_while_typing(self):
+        from fastapi_app.api.v1.account_warmup.router import _verify_target_video_before_send
+
+        class FakePage:
+            async def evaluate(self, script, *args):
+                return True
+
+        with patch(
+            "fastapi_app.api.v1.account_warmup.router._current_douyin_aweme_id",
+            new=AsyncMock(return_value="9999"),
+        ):
+            error = await _verify_target_video_before_send(FakePage(), "1001", "rec-1")
+
+        self.assertIn("点击发送前目标视频已切换", error)
+        self.assertIn("1001", error)
+        self.assertIn("9999", error)
+
+    async def test_pre_send_gate_does_not_pause_playback(self):
+        from fastapi_app.api.v1.account_warmup.router import _verify_target_video_before_send
+
+        class FakePage:
+            def __init__(self):
+                self.calls = 0
+
+            async def evaluate(self, script, *args):
+                self.calls += 1
+                return True
+
+        page = FakePage()
+        with patch(
+            "fastapi_app.api.v1.account_warmup.router._current_douyin_aweme_id",
+            new=AsyncMock(return_value="1001"),
+        ):
+            error = await _verify_target_video_before_send(page, "1001", "rec-1")
+
+        self.assertIsNone(error)
+        self.assertEqual(page.calls, 0)
+
     async def test_restore_selected_video_reopens_original_search_candidate_after_modal_switch(self):
         video = {
             "aweme_id": "1001",

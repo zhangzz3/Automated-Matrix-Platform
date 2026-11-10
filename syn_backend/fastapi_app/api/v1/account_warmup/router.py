@@ -530,13 +530,31 @@ async def _douyin_comment_verification_required(page: Any) -> bool:
         return False
 
 
-async def _wait_for_douyin_comment_verification(page: Any, timeout_seconds: int = 180) -> bool:
-    deadline = time.monotonic() + timeout_seconds
-    while time.monotonic() < deadline:
-        if not await _douyin_comment_verification_required(page):
-            return True
-        await page.wait_for_timeout(3000)
-    return not await _douyin_comment_verification_required(page)
+async def _wait_for_douyin_comment_verification(page: Any, timeout_seconds: int = 120) -> bool:
+    """Keep waiting until the operator finishes the manual verification.
+
+    There is no hard deadline: the browser window stays open and this loop
+    keeps polling, so a captcha can always be completed by hand. A reminder is
+    logged every ``timeout_seconds`` (default 2 minutes). Returns False only
+    when the page is gone, so callers must not treat it as "give up and stop".
+    """
+    waited = 0
+    interval = 2
+    reminder = max(10, int(timeout_seconds))
+    while True:
+        try:
+            if not await _douyin_comment_verification_required(page):
+                return True
+            await page.wait_for_timeout(interval * 1000)
+        except Exception as exc:  # noqa: BLE001 - page closed or navigated away
+            logger.warning(f"[AccountWarmup] verification wait interrupted: {exc}")
+            return False
+        waited += interval
+        if waited % reminder == 0:
+            logger.info(
+                "[AccountWarmup] still waiting for manual verification "
+                f"({waited}s) - finish the captcha in the browser window"
+            )
 
 
 DEFAULT_RULES: Dict[str, Any] = {
@@ -1623,6 +1641,8 @@ async def _comment_panel_open(page: Any) -> bool:
                     '[data-e2e="comment-input"] [contenteditable="true"]',
                     '[data-e2e="comment-input"][contenteditable="true"]',
                     '[data-e2e="comment-input"][role="textbox"]',
+                    '.public-DraftEditor-content[contenteditable="true"]',
+                    '.comment-input-inner-container [contenteditable="true"]',
                     'input[placeholder*="评论"]',
                     'textarea[placeholder*="评论"]',
                     '[contenteditable="true"][data-placeholder*="评论"]',
@@ -2176,6 +2196,8 @@ def _extract_douyin_aweme_id(*values: Any) -> str:
         candidate = unquote(str(value or ""))
         match = re.search(r"/video/(\d+)", candidate)
         if not match:
+            match = re.search(r"/note/(\d+)", candidate)
+        if not match:
             match = re.search(r"(?:[?&]|^)modal_id=(\d+)", candidate)
         if match:
             return match.group(1)
@@ -2349,6 +2371,8 @@ async def _find_douyin_comment_editor(page: Any) -> Optional[Any]:
         '[data-testid*="comment-input"] [contenteditable="true"]',
         '[data-testid*="comment-input"][contenteditable="true"]',
         '[data-testid*="comment-input"][role="textbox"]',
+        '.public-DraftEditor-content[contenteditable="true"]',
+        '.comment-input-inner-container [contenteditable="true"]',
         '.comment-input textarea',
         '.comment-input input',
         '.comment-input [contenteditable="true"]',
@@ -2402,6 +2426,25 @@ async def _activate_douyin_comment_editor(page: Any) -> bool:
     comment_region_min_ratio = float(
         _warmup_layout_profile(viewport.get("width"), viewport.get("height"))["comment_region_min_ratio"]
     )
+    # Desktop video pages render the comment composer inline below the video.
+    # Its region starts on the left, so the usual right-side ratio filter does
+    # not apply; click the composer if it is already visible.
+    for selector in (
+        '.public-DraftEditor-content[contenteditable="true"]',
+        '.comment-input-inner-container [contenteditable="true"]',
+        '[class*="comment-input"] [contenteditable="true"]',
+    ):
+        try:
+            candidates = page.locator(selector)
+            for index in range(min(await candidates.count(), 10)):
+                candidate = candidates.nth(index)
+                if not await candidate.is_visible():
+                    continue
+                await candidate.click()
+                await _human_delay(page, 250, 700)
+                return True
+        except Exception:
+            continue
     for selector in (
         '[data-e2e="comment-input"] textarea',
         '[data-e2e="comment-input"] input',
@@ -2436,9 +2479,8 @@ async def _activate_douyin_comment_editor(page: Any) -> bool:
                 candidate = candidates.nth(index)
                 if not await candidate.is_visible():
                     continue
-                box = await candidate.bounding_box()
-                if not box or box.get("x", 0) < float(viewport.get("width", 1280)) * comment_region_min_ratio:
-                    continue
+                # The inline desktop composer lives on the left side, so do not
+                # require the comment-region ratio for these exact placeholders.
                 await candidate.click()
                 await _human_delay(page, 250, 700)
                 return True
@@ -2999,6 +3041,40 @@ async def _find_douyin_comment_send_button(page: Any, editor: Any = None) -> Opt
     return None
 
 
+async def _verify_target_video_before_send(
+    page: Any,
+    expected_aweme_id: str,
+    record_id: str = "",
+) -> Optional[str]:
+    """Re-check the target video right before the send click.
+
+    Typing the comment, uploading images and locating the send button can take
+    long enough for the feed to be replaced. This last gate makes sure the click
+    cannot land on a different video, without pausing playback. It is a no-op
+    for callers that do not pass an explicit target id (for example the warmup
+    comment flow).
+    """
+    if not expected_aweme_id:
+        return None
+
+    actual_aweme_id = await _current_douyin_aweme_id(page)
+    if actual_aweme_id == expected_aweme_id:
+        return None
+
+    error = (
+        "点击发送前目标视频已切换，已停止发送："
+        f"期望 {expected_aweme_id}，实际 {actual_aweme_id or '未识别'}"
+    )
+    _log_douyin_comment_stage(
+        record_id,
+        "pre_send_target_mismatch",
+        expected_aweme_id=expected_aweme_id,
+        actual_aweme_id=actual_aweme_id or "missing",
+    )
+    logger.warning(f"[AccountWarmup] {error} record={record_id}")
+    return error
+
+
 async def _send_comment_in_panel(
     page: Any,
     text: str,
@@ -3092,9 +3168,22 @@ async def _send_comment_in_panel(
         # response window is lost during the click itself.
         response_start_index = len(publish_responses)
         try:
+            # Final gate before the irreversible click: the target may have
+            # changed while the text was typed or the images were uploaded.
+            pre_send_error = await _verify_target_video_before_send(
+                page,
+                requested_aweme_id,
+                record_id,
+            )
+            if pre_send_error:
+                return {"target_mismatch": True, "error": pre_send_error}
             await send_button.click()
             _log_douyin_comment_stage(record_id, "publish_click_sent")
-            await _human_delay(page, 600, 1200)
+            # Wait a few seconds after the click before probing: the comment
+            # result and any captcha usually render within 2-5 seconds, and a
+            # too-early probe would either miss the challenge or misreport the
+            # publish result.
+            await _human_delay(page, 2000, 5000)
             if await _douyin_comment_verification_required(page):
                 logger.warning(
                     f"[AccountWarmup] Douyin comment verification required record={record_id}"
@@ -3109,10 +3198,10 @@ async def _send_comment_in_panel(
                 response_start_index = len(publish_responses)
                 if verification_state_callback:
                     verification_state_callback("waiting_verification")
-                completed = await _wait_for_douyin_comment_verification(page, timeout_seconds=180)
+                completed = await _wait_for_douyin_comment_verification(page, timeout_seconds=120)
                 if not completed:
                     raise _DouyinCommentVerificationTimeout(
-                        "抖音评论需要人工完成短信验证，等待3分钟后仍未完成"
+                        "等待人工验证时浏览器页面被关闭，未能完成验证"
                     )
                 if verification_state_callback:
                     verification_state_callback("running")
@@ -7890,7 +7979,18 @@ async def start_records_batch(payload: RecordBatchStartPayload) -> Dict[str, Any
         created.append(record)
         seen_accounts.add(account_id)
 
+    if skipped:
+        for item in skipped:
+            logger.warning(
+                f"[AccountWarmup] start-batch 跳过账号 binding={item.get('binding_id')} "
+                f"account={item.get('account_id') or '-'} reason={item.get('reason')}"
+            )
+
     if not created:
+        logger.error(
+            f"[AccountWarmup] start-batch 创建失败: message=没有可启动的账号, "
+            f"requested={payload.binding_ids}, skipped={skipped}"
+        )
         raise HTTPException(status_code=400, detail={"message": "没有可启动的账号", "skipped": skipped})
 
     _save_store(store)

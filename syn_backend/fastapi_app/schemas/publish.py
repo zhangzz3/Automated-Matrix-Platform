@@ -67,7 +67,7 @@ class BatchPublishRequest(BaseModel):
     )
     music_by_account: Optional[Dict[str, Dict[str, Any]]] = Field(
         default=None,
-        description="抖音账号对应的背景音乐配置，key 为 account_id，值至少包含 music_id/music_name",
+        description="账号对应的背景音乐配置，key 为 account_id，值至少包含 music_name；不同平台由各自上传器解释",
         validation_alias=AliasChoices("music_by_account", "musicByAccount"),
     )
     scheduled_time: Optional[str] = Field(None, description="定时发布时间")

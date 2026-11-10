@@ -56,7 +56,7 @@ import {
 import { PageHeader } from "@/components/layout/page-scaffold"
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { PlatformSelector, PlatformKey, PLATFORMS } from "../components/PlatformSelector"
-import { DouyinConfig, KuaishouConfig, XhsConfig, BilibiliConfig, VideoChannelConfig } from "../components/PlatformConfigs"
+import { DouyinConfig, BilibiliConfig, VideoChannelConfig } from "../components/PlatformConfigs"
 import { MaterialMetadataEditor } from "../components/MaterialMetadataEditor"
 import { PlatformMetadataAdapter } from "@/lib/platform-metadata-adapter"
 import { backendBaseUrl } from "@/lib/env"
@@ -70,6 +70,9 @@ const PLATFORM_CODE_MAP: Record<PlatformKey, number> = {
   channels: 2,
   tiktok: 6,
 }
+
+// 本次交付只展示抖音配置；快手 / 小红书的发布参数暂不开放。
+const HIDDEN_CONFIG_PLATFORMS = new Set<PlatformKey>(["kuaishou", "xiaohongshu"])
 
 type IntervalMode = "account_first" | "video_first"
 type PublishContentType = "video" | "image"
@@ -1007,15 +1010,23 @@ export default function PublishPage() {
         content_type: publishType,
         image_paths: effectiveCombineImagePosts ? imagePaths : undefined,
         combine_image_posts: effectiveCombineImagePosts ? true : undefined,
-        music_by_account: plan.platforms.includes("douyin")
-          ? (() => {
-            const byAccount = plan.platformSettings?.douyin?.musicByAccount || {}
-            if (Object.keys(byAccount).length > 0) return byAccount
-            const legacyMusic = plan.platformSettings?.douyin?.music
-            const legacyAccount = plan.platformSettings?.douyin?.musicAccountId || plan.accounts[0]
-            return legacyMusic && legacyAccount ? { [String(legacyAccount)]: legacyMusic } : undefined
-          })()
-          : undefined,
+        music_by_account: (() => {
+          const settings = plan.platformSettings || {}
+          const merged: Record<string, any> = {}
+          for (const platform of ["douyin", "kuaishou"] as const) {
+            if (!plan.platforms.includes(platform)) continue
+            const byAccount = settings[platform]?.musicByAccount || {}
+            Object.assign(merged, byAccount)
+            const legacyMusic = settings[platform]?.music
+            const legacyAccount = settings[platform]?.musicAccountId || plan.accounts.find((id) =>
+              accounts.some((account) => account.id === id && account.platform === platform)
+            )
+            if (legacyMusic && legacyAccount && !merged[String(legacyAccount)]) {
+              merged[String(legacyAccount)] = legacyMusic
+            }
+          }
+          return Object.keys(merged).length > 0 ? merged : undefined
+        })(),
       }
 
       // 调试日志
@@ -1152,8 +1163,9 @@ export default function PublishPage() {
 
     switch (platform) {
       case "douyin": return <DouyinConfig key="douyin" {...commonProps} />
-      case "kuaishou": return <KuaishouConfig key="kuaishou" {...commonProps} />
-      case "xiaohongshu": return <XhsConfig key="xhs" {...commonProps} />
+      case "kuaishou":
+      case "xiaohongshu":
+        return null
       case "bilibili": return <BilibiliConfig key="bilibili" {...commonProps} />
       case "channels": return <VideoChannelConfig key="channels" {...commonProps} />
       default: return null
@@ -1547,15 +1559,17 @@ export default function PublishPage() {
       </div>
 
       {/* 4. 平台配置 */}
-      {plan.platforms.length > 0 && (
+      {plan.platforms.some((platform) => !HIDDEN_CONFIG_PLATFORMS.has(platform)) && (
         <div className="space-y-4">
           <Label className="text-base font-medium">平台配置</Label>
           <div className="space-y-4">
-            {Array.from(new Set(plan.platforms)).map((platform) => (
-              <div key={platform}>
-                {renderPlatformConfig(platform)}
-              </div>
-            ))}
+            {Array.from(new Set(plan.platforms))
+              .filter((platform) => !HIDDEN_CONFIG_PLATFORMS.has(platform))
+              .map((platform) => (
+                <div key={platform}>
+                  {renderPlatformConfig(platform)}
+                </div>
+              ))}
           </div>
         </div>
       )}

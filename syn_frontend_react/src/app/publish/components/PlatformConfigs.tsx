@@ -598,9 +598,59 @@ export function DouyinConfig({ data, onChange, accountRecords = [] }: ConfigProp
     )
 }
 
-export function KuaishouConfig({ data, onChange }: ConfigProps) {
+interface KuaishouMusic {
+    music_id?: string
+    music_name: string
+    music_author?: string
+    source: "kuaishou"
+}
+
+export function KuaishouConfig({ data, onChange, accountRecords = [] }: ConfigProps) {
     const [selectedGame, setSelectedGame] = useState<MountableItem | null>(null)
     const [selectedPOI, setSelectedPOI] = useState<any>(null)
+    const sourceAccounts = Array.isArray(data?.accounts) ? data.accounts : []
+    const kuaishouAccounts = accountRecords
+        .filter((account: any) => String(account?.platform || "").toLowerCase() === "kuaishou")
+        .filter((account: any) => sourceAccounts.includes(String(account?.id || account?.account_id)))
+        .map((account: any) => ({
+            id: String(account?.id || account?.account_id || ""),
+            label: String(account?.original_name || account?.nickname || account?.name || account?.user_id || account?.id || "").trim(),
+        }))
+        .filter((account: { id: string }) => account.id)
+    const accountOptions = kuaishouAccounts.length > 0
+        ? kuaishouAccounts
+        : sourceAccounts.filter(Boolean).map((id: any) => ({ id: String(id), label: String(id) }))
+    const musicByAccount: Record<string, KuaishouMusic> = data?.platformSettings?.kuaishou?.musicByAccount || {}
+    const selectedAccountId = String(data?.platformSettings?.kuaishou?.musicAccountId || accountOptions[0]?.id || "")
+    const selectedMusic = musicByAccount[selectedAccountId]
+        || (data?.platformSettings?.kuaishou?.music && !Object.keys(musicByAccount).length
+            ? data.platformSettings.kuaishou.music
+            : null)
+    const [musicName, setMusicName] = useState(String(selectedMusic?.music_name || ""))
+    const [musicAuthor, setMusicAuthor] = useState(String(selectedMusic?.music_author || ""))
+
+    useEffect(() => {
+        setMusicName(String(selectedMusic?.music_name || ""))
+        setMusicAuthor(String(selectedMusic?.music_author || ""))
+    }, [selectedAccountId, selectedMusic?.music_name, selectedMusic?.music_author])
+
+    const updateMusic = (next: KuaishouMusic | null) => {
+        const current = { ...musicByAccount }
+        if (next?.music_name.trim()) current[selectedAccountId] = next
+        else delete current[selectedAccountId]
+        onChange({
+            platformSettings: {
+                ...(data?.platformSettings || {}),
+                kuaishou: {
+                    ...(data?.platformSettings?.kuaishou || {}),
+                    musicAccountId: selectedAccountId,
+                    musicByAccount: current,
+                    music: current[selectedAccountId] || null,
+                    musicMode: Object.keys(current).length ? "account_search" : "none",
+                },
+            },
+        })
+    }
 
     return (
         <div className="space-y-4 p-5 bg-black rounded-2xl border border-white/10 animate-in fade-in slide-in-from-bottom-4 duration-500">
@@ -610,6 +660,57 @@ export function KuaishouConfig({ data, onChange }: ConfigProps) {
             </div>
 
             <div className="grid gap-4">
+                <div className="space-y-2 rounded-lg border border-pink-400/20 bg-pink-400/[0.04] p-3">
+                    <Label className="text-xs text-white/70 flex items-center gap-2">
+                        <Music2 className="w-3 h-3 text-pink-300" />
+                        图文背景音乐
+                    </Label>
+                    <p className="text-[11px] leading-5 text-white/45">
+                        发布时会在快手图文编辑页打开配乐搜索，按音乐名称精确选择；每个快手账号独立保存。
+                    </p>
+                    <select
+                        value={selectedAccountId}
+                        onChange={(event) => onChange({
+                            platformSettings: {
+                                ...(data?.platformSettings || {}),
+                                kuaishou: { ...(data?.platformSettings?.kuaishou || {}), musicAccountId: event.target.value },
+                            },
+                        })}
+                        className="h-9 w-full rounded-md border border-white/10 bg-black px-3 text-xs text-white"
+                        aria-label="选择快手账号配置音乐"
+                    >
+                        <option value="">请选择快手账号</option>
+                        {accountOptions.map((account: { id: string, label: string }) => <option key={account.id} value={account.id}>{account.label}</option>)}
+                    </select>
+                    <div className="grid gap-2 sm:grid-cols-2">
+                        <Input
+                            value={musicName}
+                            onChange={(event) => setMusicName(event.target.value)}
+                            placeholder="音乐名称（必填）"
+                            className="border-white/10 bg-black/30 text-xs"
+                        />
+                        <Input
+                            value={musicAuthor}
+                            onChange={(event) => setMusicAuthor(event.target.value)}
+                            placeholder="作者（可选，用于精确匹配）"
+                            className="border-white/10 bg-black/30 text-xs"
+                        />
+                    </div>
+                    <div className="flex items-center gap-2">
+                        <Button
+                            type="button"
+                            size="sm"
+                            className="h-8 text-xs"
+                            disabled={!selectedAccountId || !musicName.trim()}
+                            onClick={() => updateMusic({ music_name: musicName.trim(), music_author: musicAuthor.trim(), source: "kuaishou" })}
+                        >
+                            <Music2 className="mr-1 h-3.5 w-3.5" />保存音乐
+                        </Button>
+                        {selectedMusic && <Button type="button" size="sm" variant="ghost" className="h-8 text-xs text-white/60" onClick={() => { setMusicName(""); setMusicAuthor(""); updateMusic(null) }}>清除</Button>}
+                        {selectedMusic && <span className="truncate text-xs text-pink-200/80">已配置：{selectedMusic.music_name}</span>}
+                    </div>
+                </div>
+
                 {/* 挂载游戏/应用 */}
                 <div className="space-y-2">
                     <Label className="text-xs text-white/60 flex items-center gap-2">

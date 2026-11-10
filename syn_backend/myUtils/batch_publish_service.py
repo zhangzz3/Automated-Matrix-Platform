@@ -146,9 +146,9 @@ class BatchPublishService:
                 "disable_proxy": bool(network.get("disable_proxy", True)),
             }
             selected_music = data.get("music")
-            if isinstance(selected_music, dict) and selected_music.get("music_id"):
+            if isinstance(selected_music, dict) and (selected_music.get("music_id") or selected_music.get("music_name")):
                 upload_kwargs["music"] = {
-                    "music_id": str(selected_music.get("music_id")),
+                    "music_id": str(selected_music.get("music_id") or ""),
                     "music_name": str(selected_music.get("music_name") or ""),
                     "music_author": str(selected_music.get("music_author") or ""),
                     "duration": int(selected_music.get("duration") or 0),

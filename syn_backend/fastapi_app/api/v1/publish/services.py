@@ -787,9 +787,9 @@ class PublishService:
                 # 音乐是账号级配置：任务拆分后必须把当前 account_id 对应的
                 # music_id 一并固化到任务数据，不能在 worker 中读取全局配置。
                 selected_music = (music_by_account or {}).get(str(account["account_id"]))
-                if isinstance(selected_music, dict) and selected_music.get("music_id"):
+                if isinstance(selected_music, dict) and (selected_music.get("music_id") or selected_music.get("music_name")):
                     task_data["music"] = {
-                        "music_id": str(selected_music.get("music_id")),
+                        "music_id": str(selected_music.get("music_id") or ""),
                         "music_name": str(selected_music.get("music_name") or ""),
                         "music_author": str(selected_music.get("music_author") or ""),
                         "duration": int(selected_music.get("duration") or 0),

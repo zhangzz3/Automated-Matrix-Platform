@@ -102,3 +102,19 @@ async def list_results(run_id: int, limit: int = Query(200, ge=1, le=1000)):
         return Response(success=True, data=douyin_search_outreach_service.list_results(run_id, limit=limit))
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.get("/error-screenshot", response_model=Response[Dict[str, Any]])
+async def get_error_screenshot(path: str = Query(..., min_length=1)):
+    """Return a saved keyword-search failure screenshot as a data URL."""
+    from fastapi_app.services.douyin_search_outreach_service import ERROR_DIR
+    from fastapi_app.services.error_screenshot_service import (
+        ErrorScreenshotError,
+        load_error_screenshot,
+    )
+
+    try:
+        data = load_error_screenshot(path, ERROR_DIR)
+    except ErrorScreenshotError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    return Response(success=True, data=data)
