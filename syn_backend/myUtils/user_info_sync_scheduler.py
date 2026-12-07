@@ -26,6 +26,7 @@ ANALYTICS_COLLECTION_PLATFORMS = (
     "kuaishou",
     "channels",
     "tiktok",
+    "instagram",
 )
 
 

@@ -2,8 +2,10 @@
 任务队列路由（FastAPI 迁移版）
 """
 import json
+import re
 from typing import Optional, Dict, Any, List
 from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 from loguru import logger
 
@@ -11,7 +13,24 @@ router = APIRouter(prefix="/tasks", tags=["任务队列"])
 
 
 RETRYABLE_STATUSES = {"failed", "pending", "retry"}
-TERMINAL_STATUSES = {"success", "failed", "cancelled"}
+TERMINAL_STATUSES = {"success", "failed", "cancelled", "pending_confirmation"}
+
+
+def _guard_instagram_retry(task_data, error_message=None):
+    if str(task_data.get("platform")) != "7":
+        return
+    from platforms.instagram.publish_state import LEGACY_UNCONFIRMED, blocking_attempt
+
+    if LEGACY_UNCONFIRMED in str(error_message or "") or blocking_attempt(task_data):
+        raise HTTPException(status_code=409, detail="Instagram 发布待确认，请先核对原作品，避免重复发布")
+
+
+def _guard_pending_confirmation(task_id: str):
+    from platforms.instagram.publish_state import get_attempt
+
+    attempt = get_attempt(task_id)
+    if attempt and attempt["outcome"] is None:
+        raise HTTPException(status_code=409, detail="Instagram 发布待确认，请保留任务供后续核查")
 
 
 def _normalize_task_status(status: Any) -> str:
@@ -327,6 +346,7 @@ def _retry_task_from_redis(task_id: str) -> Optional[Dict[str, Any]]:
 
     task_type = (redis_task_status.get("task_type") or "").lower()
     task_data = redis_task_status.get("data", {}) or {}
+    _guard_instagram_retry(task_data, redis_task_status.get("error_message"))
     priority = redis_task_status.get("priority", 5)
     parent_task_id = redis_task_status.get("parent_task_id")
 
@@ -388,6 +408,7 @@ def _retry_task_from_history(task_id: str) -> Optional[Dict[str, Any]]:
         return None
 
     current_status = _normalize_task_status(history.get("status"))
+    _guard_instagram_retry(history.get("data") or {}, history.get("error_message"))
     if current_status not in RETRYABLE_STATUSES:
         raise HTTPException(
             status_code=400,
@@ -440,6 +461,10 @@ async def task_status(task_id: str, request: Request):
 
     redis_task_status = task_state_manager.get_task_state(task_id)
     if redis_task_status:
+        if str((redis_task_status.get("data") or {}).get("platform")) == "7":
+            history = _get_publish_task_history(task_id)
+            if history and history["status"] in {"pending_confirmation", "success"}:
+                return {"success": True, "data": history}
         return {"success": True, "data": redis_task_status}
 
     history_status = _get_publish_task_history(task_id)
@@ -454,18 +479,50 @@ async def task_status(task_id: str, request: Request):
     raise HTTPException(status_code=404, detail="任务不存在")
 
 
+@router.post("/status/{task_id}/verify-instagram")
+async def verify_instagram_task(task_id: str):
+    from fastapi_app.tasks.publish_tasks import verify_instagram_publish_task
+    from platforms.instagram.publish_state import get_attempt
+
+    history = _get_publish_task_history(task_id)
+    if not history or history["status"] != "pending_confirmation":
+        raise HTTPException(status_code=409, detail="该任务当前无需核查")
+    attempt = get_attempt(history["task_id"])
+    if not attempt or attempt["payload"]["baseline"] is None:
+        raise HTTPException(status_code=409, detail="此任务缺少提交前记录，请在 Instagram 主页核对作品")
+    verify_instagram_publish_task.delay(history["task_id"], history["data"])
+    return {"success": True, "message": "已提交核查，任务结果会自动更新"}
+
+
+@router.get("/status/{task_id}/diagnostic")
+async def get_task_diagnostic(task_id: str):
+    from fastapi_app.tasks.task_state_manager import task_state_manager
+    from utils.runtime_paths import runtime_logs_dir
+
+    task = task_state_manager.get_task_state(task_id) or _get_publish_task_history(task_id) or {}
+    result = task.get("result") or {}
+    diagnostic = result.get("diagnostic") or {} if isinstance(result, dict) else {}
+    token = diagnostic.get("screenshot", "")
+    if not re.fullmatch(r"[a-f0-9]{32}", token):
+        raise HTTPException(status_code=404, detail="任务没有诊断截图")
+    path = runtime_logs_dir() / "instagram-publish" / f"{token}.png"
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="诊断截图已清理")
+    return FileResponse(path, media_type="image/png", headers={"Cache-Control": "no-store"})
+
+
 @router.post("/cancel/{task_id}")
 async def task_cancel(
     task_id: str,
     request: Request,
-    force: bool = Query(False, description="强制取消（包括正在运行的任务）")
+    force: bool = Query(False, description="兼容旧任务队列的停止选项")
 ):
     """
     取消任务
 
     Args:
         task_id: 任务ID
-        force: 是否强制取消（默认False，仅取消pending/retry任务；True时可取消running任务）
+        force: 仅用于旧任务队列。
     """
     from fastapi_app.tasks.task_state_manager import task_state_manager
 
@@ -475,27 +532,34 @@ async def task_cancel(
         current_status = _normalize_task_status(task_status.get("status"))
         if current_status in TERMINAL_STATUSES:
             raise HTTPException(status_code=400, detail=f"当前任务状态不可取消：{current_status}")
-        if current_status == "running" and not force:
-            raise HTTPException(status_code=400, detail="任务正在运行，请使用强制取消")
-
-        ok = task_state_manager.cancel_task(task_id)
-        if ok:
+        # 运行中的任务也可以取消：取消会写入协作式标记，任务在下一个检查点
+        # 自行停止；尚未开始的任务由 Celery revoke 拦下。force 保留兼容旧客户端。
+        outcome = task_state_manager.cancel_task(task_id, current_status=current_status)
+        if outcome == "requested":
+            return {"success": True, "message": "已请求取消，等待执行端确认", "status": "cancel_requested"}
+        if outcome == "cancelled":
             _update_publish_task_history_status(task_id, "cancelled")
             return {"success": True, "message": "任务已取消"}
-        raise HTTPException(status_code=400, detail="无法取消任务")
+        raise HTTPException(status_code=503, detail="无法确认已提交取消请求，请稍后重试")
 
     history_status = _get_publish_task_history(task_id)
     if history_status:
         current_status = _normalize_task_status(history_status.get("status"))
         if current_status in TERMINAL_STATUSES:
             raise HTTPException(status_code=400, detail=f"当前任务状态不可取消：{current_status}")
-        if current_status == "running" and not force:
-            raise HTTPException(status_code=400, detail="任务正在运行，请使用强制取消")
-
-        from fastapi_app.tasks.celery_app import celery_app
-
+        # 运行中的任务也可以取消：取消会写入协作式标记，任务在下一个检查点
+        # 自行停止；尚未开始的任务由 Celery revoke 拦下。force 保留兼容旧客户端。
         celery_task_id = history_status.get("celery_task_id") or task_id
-        celery_app.control.revoke(celery_task_id, terminate=force)
+        # A nonterminal history row may lag behind the worker. Prefer the
+        # conservative running path until the worker confirms cancellation.
+        status = (task_state_manager.get_task_state(celery_task_id) or {}).get("status", "running")
+        if status in TERMINAL_STATUSES:
+            raise HTTPException(status_code=400, detail=f"当前任务状态不可取消：{status}")
+        outcome = task_state_manager.cancel_task(celery_task_id, current_status=status)
+        if not outcome:
+            raise HTTPException(status_code=503, detail="无法确认已提交取消请求，请稍后重试")
+        if outcome == "requested":
+            return {"success": True, "message": "已请求取消，等待执行端确认", "status": "cancel_requested"}
         _update_publish_task_history_status(task_id, "cancelled")
         return {"success": True, "message": "任务已取消"}
 
@@ -720,6 +784,7 @@ async def delete_task(task_id: str, request: Request):
     注意：这只会从记录中删除，不会影响正在运行的任务
     """
     from fastapi_app.tasks.task_state_manager import task_state_manager
+    _guard_pending_confirmation(task_id)
 
     # 优先使用 Redis TaskStateManager
     task_status = task_state_manager.get_task_state(task_id)
@@ -919,6 +984,7 @@ async def batch_delete_tasks(req: BatchTaskRequest, request: Request):
 
     for task_id in req.task_ids:
         try:
+            _guard_pending_confirmation(task_id)
             # 优先使用 Redis
             task_status = task_state_manager.get_task_state(task_id)
             if task_status:
@@ -1100,7 +1166,7 @@ async def batch_cancel_tasks(
 
     return {
         "success": True,
-        "message": f"批量取消完成 (force={force}): 成功 {success_count} 个，失败 {failed_count} 个",
+        "message": f"已提交 {success_count} 个取消请求，失败 {failed_count} 个",
         "success_count": success_count,
         "failed_count": failed_count,
         "errors": errors if errors else None

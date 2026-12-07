@@ -45,6 +45,7 @@ class PublishService:
         4: "kuaishou",
         5: "bilibili",
         6: "tiktok",
+        7: "instagram",
     }
 
     def __init__(self, task_manager=None):
@@ -315,6 +316,8 @@ class PublishService:
             logger.error(f"批量发布账号验证失败: {e}")
             raise
 
+        if timer_config and any(account.get("platform_code") == 7 for account in valid_accounts):
+            raise BadRequestException("Instagram 当前支持立即发布，请取消定时发布")
         self._validate_platform_schedule_rules(timer_config, platform, valid_accounts)
 
         # 如果是多平台发布，按平台分组账号
@@ -635,6 +638,8 @@ class PublishService:
             try:
                 # 验证文件
                 file_record = await self.validate_file(db, file_id)
+                if platform == 7 and not image_mode and file_record.get("media_type") == "image":
+                    raise BadRequestException("Instagram Reels 需要视频素材")
 
                 # Material metadata (from素材库), used as defaults when request doesn't override.
                 stored_title = file_record.get("ai_title") or file_record.get("title")
@@ -734,8 +739,8 @@ class PublishService:
                 logger.info(f"✅ [Publish Debug] final_topics={final_topics}")
 
                 # 🆕 使用平台适配器格式化元数据
-                if platform in (1, 3, 4, 6):
-                    # 快手、抖音、小红书和 TikTok 均由各自上传器负责拼接/输入话题，
+                if platform in (1, 3, 4, 6, 7):
+                    # 由各自上传器负责拼接或输入话题，
                     # 这里必须保持字段分离，避免平台适配器提前合并。
                     formatted_metadata = {
                         "title": final_title,
@@ -802,6 +807,11 @@ class PublishService:
                 # 🔒 增强防重复检查：双重检查机制
                 # 检查1: pending/running任务（防止重复提交）
                 # 检查2: 已成功发布任务（防止重复发布）
+                if platform == 7:
+                    from platforms.instagram.publish_state import blocking_attempt
+
+                    if blocking_attempt(task_data):
+                        raise ValueError("该 Instagram 素材已有发布待确认的任务，请先核对原任务")
                 if not allow_duplicate_publish:
                     try:
                         cursor = db.cursor()

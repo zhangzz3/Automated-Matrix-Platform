@@ -310,7 +310,7 @@ class TaskStateManager:
             else:
                 # 获取所有任务：合并所有状态索引
                 all_task_ids = set()
-                for s in ["pending", "running", "success", "failed", "retry", "cancelled"]:
+                for s in ["pending", "running", "success", "failed", "retry", "cancelled", "pending_confirmation"]:
                     status_key = self._index_key(f"status:{s}")
                     ids = self.redis.zrevrange(status_key, 0, -1)
                     all_task_ids.update(ids)
@@ -369,6 +369,7 @@ class TaskStateManager:
                 "running": self.redis.zcard(self._index_key("status:running")) or 0,
                 "success": self.redis.zcard(self._index_key("status:success")) or 0,
                 "failed": self.redis.zcard(self._index_key("status:failed")) or 0,
+                "pending_confirmation": self.redis.zcard(self._index_key("status:pending_confirmation")) or 0,
                 "retry": self.redis.zcard(self._index_key("status:retry")) or 0,
             }
             stats["total"] = sum(stats.values())
@@ -379,31 +380,50 @@ class TaskStateManager:
             logger.error(f"[TaskState] Failed to get stats: {e}")
             return {}
 
-    def cancel_task(self, task_id: str) -> bool:
+    def cancel_task(self, task_id: str, *, current_status: Optional[str] = None) -> Optional[str]:
         """
-        取消任务（仅更新状态，实际停止需要 Celery revoke）
+        取消任务。
+
+        revoke 只能拦住尚未被 worker 取走的任务；已经在执行的任务（尤其是
+        Windows 线程池，没有子进程可杀）必须由业务代码在检查点读取取消标记
+        自行收尾，因此这里先写入 Redis 取消标记，再 revoke。
 
         Args:
             task_id: 任务ID
 
         Returns:
-            bool: 是否成功
+            "requested" 或 "cancelled"，无法登记时返回 None。
         """
         try:
-            # 撤销 Celery 任务
+            from myUtils.cancellation import request_cancel
             from fastapi_app.tasks.celery_app import celery_app
-            celery_app.control.revoke(task_id, terminate=True)
 
-            # 更新状态为 cancelled
-            return self.update_task_state(
+            if not request_cancel(task_id):
+                return None
+
+            # Reread after writing the marker: a queued task may have started
+            # since the API first read it. A later start will see the marker.
+            current_status = (self.get_task_state(task_id) or {}).get("status") or current_status
+            if current_status not in {"pending", "retry", "scheduled"}:
+                # The worker owns the terminal status and the lease while it is executing.
+                return "requested"
+
+            try:
+                celery_app.control.revoke(task_id, terminate=False)
+            except Exception as exc:
+                logger.warning(f"[TaskState] Revoke failed; worker will read cancellation marker: {exc}")
+                return "requested"
+            if self.update_task_state(
                 task_id=task_id,
                 status="cancelled",
                 completed_at=now_beijing_naive()
-            )
+            ):
+                return "cancelled"
+            return "requested"
 
         except Exception as e:
             logger.error(f"[TaskState] Failed to cancel task: {e}")
-            return False
+            return None
 
     def delete_task(self, task_id: str) -> bool:
         """

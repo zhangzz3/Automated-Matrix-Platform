@@ -1,7 +1,7 @@
 import { promises as fs } from "fs"
 import path from "path"
 
-export type TaskStatus = "pending" | "success" | "error" | "scheduled" | "running" | "cancelled"
+export type TaskStatus = "pending" | "success" | "error" | "scheduled" | "running" | "cancelled" | "pending_confirmation"
 
 export interface TaskRecord {
   id: string
@@ -16,6 +16,8 @@ export interface TaskRecord {
   createdAt: string
   scheduledAt?: string
   result?: string
+  publishUrl?: string
+  diagnostic?: { stage?: string; page_message?: string; screenshot?: string }
   source?: "queue" | "history"  // 标识任务来源：队列任务或历史任务
 }
 

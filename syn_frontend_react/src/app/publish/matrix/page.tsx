@@ -56,7 +56,7 @@ import {
 import { PageHeader } from "@/components/layout/page-scaffold"
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { PlatformSelector, PlatformKey, PLATFORMS } from "../components/PlatformSelector"
-import { DouyinConfig, BilibiliConfig, VideoChannelConfig } from "../components/PlatformConfigs"
+import { DouyinConfig, TikTokConfig, BilibiliConfig, VideoChannelConfig } from "../components/PlatformConfigs"
 import { MaterialMetadataEditor } from "../components/MaterialMetadataEditor"
 import { PlatformMetadataAdapter } from "@/lib/platform-metadata-adapter"
 import { backendBaseUrl } from "@/lib/env"
@@ -69,15 +69,16 @@ const PLATFORM_CODE_MAP: Record<PlatformKey, number> = {
   bilibili: 5,
   channels: 2,
   tiktok: 6,
+  instagram: 7,
 }
 
 // 本次交付只展示抖音配置；快手 / 小红书的发布参数暂不开放。
-const HIDDEN_CONFIG_PLATFORMS = new Set<PlatformKey>(["kuaishou", "xiaohongshu"])
+const HIDDEN_CONFIG_PLATFORMS = new Set<PlatformKey>(["kuaishou", "xiaohongshu", "instagram"])
 
 type IntervalMode = "account_first" | "video_first"
 type PublishContentType = "video" | "image"
 
-const IMAGE_PUBLISH_PLATFORMS: readonly PlatformKey[] = ["douyin", "kuaishou", "xiaohongshu"]
+const IMAGE_PUBLISH_PLATFORMS: readonly PlatformKey[] = ["douyin", "kuaishou", "xiaohongshu", "tiktok", "instagram"]
 const VIDEO_PUBLISH_PLATFORMS: readonly PlatformKey[] = PLATFORMS.map((platform) => platform.key)
 
 const INTERVAL_OPTIONS: {
@@ -892,7 +893,7 @@ export default function PublishPage() {
       if (publishType === "image") {
         const unsupportedPlatforms = plan.platforms.filter(platform => !IMAGE_PUBLISH_PLATFORMS.includes(platform))
         if (unsupportedPlatforms.length > 0) {
-          throw new Error("图文发布目前仅支持抖音、快手和小红书")
+          throw new Error("图文发布支持抖音、快手、小红书、TikTok 和 Instagram")
         }
       }
 
@@ -910,6 +911,9 @@ export default function PublishPage() {
           variant: "destructive"
         })
         throw new Error(`账号平台不匹配: ${invalidNames}`)
+      }
+      if (plan.publishTiming === "scheduled" && selectedAccounts.some(account => account.platform === "instagram")) {
+        throw new Error("Instagram 请选择立即发布")
       }
 
       // 多平台发布：不指定 platform，让后端自动分组
@@ -937,7 +941,7 @@ export default function PublishPage() {
             title: formatted.title || rawMetadata.title,
             // 快手上传器会负责拼接标题、描述和话题；不能把 combinedContent
             // 再传入 description，否则会导致标题和话题重复写入。
-            description: ["douyin", "kuaishou", "xiaohongshu"].includes(plan.platforms[0])
+            description: ["douyin", "kuaishou", "xiaohongshu", "instagram"].includes(plan.platforms[0])
               ? rawMetadata.description
               : formatted.combinedContent || formatted.description || "",
             topics: formatted.tags || rawMetadata.tags,
@@ -1013,7 +1017,7 @@ export default function PublishPage() {
         music_by_account: (() => {
           const settings = plan.platformSettings || {}
           const merged: Record<string, any> = {}
-          for (const platform of ["douyin", "kuaishou"] as const) {
+          for (const platform of ["douyin", "kuaishou", "tiktok"] as const) {
             if (!plan.platforms.includes(platform)) continue
             const byAccount = settings[platform]?.musicByAccount || {}
             Object.assign(merged, byAccount)
@@ -1155,14 +1159,23 @@ export default function PublishPage() {
 
   // 渲染平台配置组件
   const renderPlatformConfig = (platform: PlatformKey) => {
+    const selectedImagePaths = publishType === "image"
+      ? selectedMaterialsList.flatMap((material) => {
+        const paths = Array.isArray((material as any).image_paths) ? (material as any).image_paths.filter(Boolean) : []
+        if (paths.length > 0) return paths.map(String)
+        return [String((material as any).storageKey || (material as any).file_path || "")].filter(Boolean)
+      })
+      : []
     const commonProps = {
       data: plan,
       accountRecords: accounts,
+      imagePaths: selectedImagePaths,
       onChange: (newData: any) => setPlan(prev => ({ ...prev, ...newData }))
     }
 
     switch (platform) {
       case "douyin": return <DouyinConfig key="douyin" {...commonProps} />
+      case "tiktok": return <TikTokConfig key="tiktok" {...commonProps} />
       case "kuaishou":
       case "xiaohongshu":
         return null
@@ -1234,7 +1247,7 @@ export default function PublishPage() {
         <div className="flex items-center justify-between gap-3">
           <Label className="text-base font-medium">{publishType === "image" ? "图文发布渠道" : "视频发布渠道"}</Label>
           <span className="text-xs text-white/40">
-            {publishType === "image" ? "支持抖音、快手、小红书" : "支持全部视频平台"}
+            {publishType === "image" ? "支持抖音、快手、小红书和 TikTok" : "支持全部视频平台"}
           </span>
         </div>
         <div className="rounded-2xl border border-white/10 bg-black p-5">

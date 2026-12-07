@@ -13,6 +13,7 @@ from myUtils.analytics_db import (
     get_analytics_summary,
     get_analytics_videos,
     get_chart_data,
+    get_instagram_daily_deltas,
     insert_video_analytics,
     update_video_analytics,
     upsert_video_analytics_by_key,
@@ -55,6 +56,7 @@ class CollectPayload(BaseModel):
     platform: Optional[str] = Field(None, description="平台，可选：douyin/xiaohongshu/kuaishou/channels/all")
     platforms: Optional[List[str]] = Field(None, description="平台列表，空为按账号自动识别")
     account_ids: Optional[List[str]] = Field(None, description="账号ID列表，空为所有有效账号")
+    instagram_backfill: bool = False
     work_ids: Optional[List[str]] = Field(None, description="作品 ID 列表，若提供 platform 则全部使用该平台")
     tasks: Optional[List[CollectTask]] = Field(None, description="自定义任务列表，含平台与作品 ID")
 
@@ -639,7 +641,7 @@ async def _collect_douyin_tiktok_accounts(
     return {"success": success, "failed": len(failed), "errors": failed}
 
 
-COLLECTOR_PLATFORMS = {"douyin", "bilibili", "xiaohongshu", "kuaishou", "channels", "tiktok"}
+COLLECTOR_PLATFORMS = {"douyin", "bilibili", "xiaohongshu", "kuaishou", "channels", "tiktok", "instagram"}
 PLATFORM_COLLECT_TIMEOUT_SECONDS = 120
 PLATFORM_LABELS = {
     "all": "全部平台",
@@ -649,6 +651,7 @@ PLATFORM_LABELS = {
     "kuaishou": "快手",
     "channels": "视频号",
     "tiktok": "TikTok",
+    "instagram": "Instagram",
 }
 
 
@@ -943,8 +946,8 @@ async def _collect_platform_data(
         return await _collect_kuaishou_mediacrawler_accounts(account_ids=account_ids)
     if platform == "channels":
         return await _collect_local_collector_accounts("channels", account_ids=account_ids)
-    if platform == "tiktok":
-        return await _collect_local_collector_accounts("tiktok", account_ids=account_ids)
+    if platform in {"tiktok", "instagram"}:
+        return await _collect_local_collector_accounts(platform, account_ids=account_ids)
     raise HTTPException(status_code=501, detail=f"{platform} analytics collection is not implemented")
 
 
@@ -998,6 +1001,7 @@ async def get_analytics(
     platforms: Optional[List[str]] = Query(None, description="List of platforms"),
     accounts: Optional[List[str]] = Query(None, description="List of account IDs"),
     granularity: str = Query("day", pattern="^(day|week|month|year)$", description="Trend time unit"),
+    chart_mode: str = Query("published", pattern="^(published|daily_change)$"),
     limit: int = Query(100, ge=1, le=10000, description="Limit")
 ):
     """获取汇总、视频列表和图表数据"""
@@ -1034,13 +1038,17 @@ async def get_analytics(
             account_ids=account_ids,
             granularity=granularity,
         )
+        if chart_mode == "daily_change":
+            chart_data = get_instagram_daily_deltas(
+                DB_PATH, account_ids=account_ids, start_date=startDate, end_date=endDate,
+            ) if not platforms or "instagram" in platforms else []
         
         return {
             "code": 200,
             "summary": summary,
             "videos": videos,
             "chartData": chart_data,
-            "granularity": granularity,
+            "granularity": "day" if chart_mode == "daily_change" else granularity,
         }
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
@@ -1220,6 +1228,18 @@ async def collect_analytics(payload: Optional[CollectPayload] = Body(default=Non
 async def collect_platform(platform: str, payload: Optional[CollectPayload] = Body(default=None)):
     platform = (platform or "").lower()
     account_ids = payload.account_ids if payload else None
+
+    if platform == "instagram" and payload and payload.instagram_backfill:
+        from myUtils.video_collector import collector
+
+        try:
+            result = await asyncio.wait_for(
+                collector.collect_all_accounts(account_ids, platform_filter=platform, instagram_backfill=True),
+                timeout=PLATFORM_COLLECT_TIMEOUT_SECONDS,
+            )
+        except asyncio.TimeoutError:
+            raise HTTPException(status_code=504, detail="Instagram 历史补采超时，已保存的进度可继续")
+        return _collection_response(platform, result, account_ids=account_ids)
 
     result = await _collect_platform_data_with_timeout(platform, account_ids=account_ids)
     return _collection_response(platform, result, account_ids=account_ids)

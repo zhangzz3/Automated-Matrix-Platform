@@ -30,6 +30,10 @@ from ....core import logger, settings
 from fastapi_app.api.v1.accounts.services import _is_persisted_login_account
 from fastapi_app.services.douyin_comment_lifecycle_service import douyin_comment_lifecycle_service
 from fastapi_app.services.ip_pool_service import get_ip_pool_service
+from fastapi_app.tasks.concurrency_controller import (
+    AccountBusy,
+    concurrency_controller,
+)
 from myUtils.cookie_manager import cookie_manager
 from myUtils.playwright_context_factory import create_context_with_policy
 from platforms.path_utils import resolve_cookie_file
@@ -365,6 +369,7 @@ async def _create_warmup_browser_context(
         headless=False,
         storage_state=storage_state,
         force_ephemeral=True,
+        allow_shared_browser=True,
         launch_kwargs=launch_kwargs,
         disable_proxy=disable_proxy,
         ignore_policy_proxy=ignore_policy_proxy,
@@ -375,7 +380,7 @@ async def _create_warmup_browser_context(
         enable_stealth_init_script=False,
         require_fingerprint=True,
         context_option_overrides=(
-            _visible_warmup_context_options() if platform == "tiktok" else None
+            _visible_warmup_context_options() if platform in {"tiktok", "instagram"} else None
         ),
     )
     return browser, context, fingerprint, network, browser_name
@@ -408,7 +413,6 @@ def _refresh_warmup_queue_metadata(store: Optional[Dict[str, Any]] = None) -> No
     with _RUNNING_LOCK:
         queued_ids = set(_WARMUP_QUEUED_IDS)
         queue_ids = [record_id for record_id in _WARMUP_QUEUE if record_id in queued_ids]
-        active_ids = set(_WARMUP_ACTIVE_IDS)
     changed = False
     positions = {record_id: index for index, record_id in enumerate(queue_ids, start=1)}
     for record in store.get("records", []):
@@ -416,10 +420,6 @@ def _refresh_warmup_queue_metadata(store: Optional[Dict[str, Any]] = None) -> No
         next_position = positions.get(record_id) if record_id in queued_ids else None
         if record.get("queue_position") != next_position:
             record["queue_position"] = next_position
-            changed = True
-        if record_id in active_ids and record.get("status") == "queued":
-            record["status"] = "running"
-            record["queue_position"] = None
             changed = True
     if changed:
         _save_store(store)
@@ -662,6 +662,8 @@ DEFAULT_RULES["rule_sets"] = {
     "kuaishou_4_7": deepcopy(DEFAULT_STAGE_RULE),
     "tiktok_1_3": deepcopy(DEFAULT_TIKTOK_STAGE_RULE),
     "tiktok_4_7": deepcopy(DEFAULT_TIKTOK_STAGE_RULE),
+    "instagram_1_3": deepcopy(DEFAULT_TIKTOK_STAGE_RULE),
+    "instagram_4_7": deepcopy(DEFAULT_TIKTOK_STAGE_RULE),
 }
 DEFAULT_RULES["active_stage"] = "1_3"
 
@@ -964,6 +966,10 @@ def _account_display_name(account: Dict[str, Any]) -> str:
     if platform == "tiktok" and user_id and not user_id.isdigit():
         # TikTok post/item_list supplies the visible username in user_id.
         # Prefer it over historical numeric names saved by older login flows.
+        for key in ("original_name", "name"):
+            saved_name = str(account.get(key) or "").strip()
+            if saved_name and not saved_name.isdigit():
+                return saved_name
         return user_id
     for key in ("original_name", "name", "user_id", "account_id"):
         value = account.get(key)
@@ -972,12 +978,13 @@ def _account_display_name(account: Dict[str, Any]) -> str:
     return "未命名账号"
 
 
-SUPPORTED_WARMUP_PLATFORMS = {"douyin", "xiaohongshu", "kuaishou", "tiktok"}
+SUPPORTED_WARMUP_PLATFORMS = {"douyin", "xiaohongshu", "kuaishou", "tiktok", "instagram"}
 PLATFORM_LABELS = {
     "douyin": "抖音",
     "xiaohongshu": "小红书",
     "kuaishou": "快手",
     "tiktok": "TikTok",
+    "instagram": "Instagram",
 }
 PLATFORM_SEARCH_URLS = {
     "douyin": "https://www.douyin.com/search/{keyword}?type=video",
@@ -6553,6 +6560,127 @@ async def _assist_tiktok_actions(
         await _browse_tiktok_comments(page)
 
 
+async def _execute_instagram_warmup(
+    *, page, record_id, rules, keyword_list, keyword, deadline, counts, min_watch, max_watch,
+    min_switch_swipes, max_switch_swipes, timing, user_id,
+):
+    from collections import deque
+    from platforms.instagram import warmup
+
+    stage_rule = _stage_rule_for_platform(rules, "instagram", str(rules.get("active_stage") or "1_3"))
+    suggestions = stage_rule.get("suggestions") or {}
+    probabilities = stage_rule.get("probabilities") or {}
+    boosts = stage_rule.get("boosts") or {}
+    blocked_words = _copy_library_blocked_keywords(rules)
+    qualified = max(1, _safe_int(timing.get("qualified_watch_seconds"), 5))
+    keywords = list(dict.fromkeys(filter(None, map(warmup.hashtag_query, keyword_list or [keyword]))))
+    query = warmup.hashtag_query(keyword)
+    keyword_index = keywords.index(query) if query in keywords else 0
+    using_feed = not keywords
+    seen = set()
+    opened_cards = set()
+    empty_collections = 0
+
+    def stopped():
+        return _record_status(record_id) == "cancelled"
+
+    def should_act(action):
+        chance = _safe_float(probabilities.get(action), 0) * _safe_float(boosts.get(action), 1)
+        return not stopped() and time.monotonic() < deadline and suggestions.get(action) and _should_act(chance)
+
+    while time.monotonic() < deadline and not stopped():
+        collection_url = ""
+        video_cards = deque()
+        if using_feed:
+            _update_record_fields(record_id, content_note="正在浏览 Instagram 推荐 Reels")
+            await warmup.navigate(page, "https://www.instagram.com/reels/")
+        else:
+            query = keywords[keyword_index]
+            keyword_index = (keyword_index + 1) % len(keywords)
+            _update_record_fields(record_id, content_note=f"正在打开 Instagram 第一个话题合集：{query}")
+            try:
+                collection_url = await asyncio.wait_for(
+                    warmup.open_hashtag_collection(page, query, user_id),
+                    timeout=min(28, max(1, deadline - time.monotonic())),
+                )
+                if collection_url:
+                    links = await asyncio.wait_for(
+                        warmup.collection_video_links(page), timeout=max(1, deadline - time.monotonic()),
+                    )
+                    video_cards.extend((code, href) for code, href in links.items() if code not in opened_cards)
+            except (asyncio.TimeoutError, warmup.PlaywrightTimeout):
+                await warmup.check_session(page, user_id)
+            if not video_cards:
+                empty_collections += 1
+                if empty_collections >= len(keywords):
+                    if not opened_cards:
+                        raise RuntimeError(f"Instagram 未能打开 {query} 的话题合集或合集内没有可打开的视频")
+                    break
+                continue
+            empty_collections = 0
+
+        for _ in range(random.randint(min_switch_swipes, max_switch_swipes)):
+            if stopped() or time.monotonic() >= deadline:
+                return
+            await warmup.check_session(page, user_id)
+            await warmup.dismiss_notifications(page)
+            try:
+                if using_feed:
+                    await page.locator("video, article img").filter(visible=True).first.wait_for(timeout=12000)
+                elif video_cards:
+                    await warmup.return_to_collection(page, collection_url)
+                    code, href = video_cards.popleft()
+                    opened_cards.add(code)
+                    await warmup.open_collection_video(page, href)
+                else:
+                    break
+            except warmup.PlaywrightTimeout:
+                await warmup.check_session(page, user_id)
+                if not using_feed:
+                    continue
+            signature, _, scope = await warmup.visible_media(page, in_collection=not using_feed)
+            if not signature:
+                if using_feed:
+                    raise RuntimeError("Instagram 推荐页未出现可播放的 Reels")
+                continue
+            if signature not in seen:
+                seen.add(signature)
+                seconds = _next_watch_seconds(min_watch, max_watch, deadline)
+                topic_note = f"话题 {query} 的视频" if not using_feed else "推荐 Reels"
+                _update_record_fields(record_id, content_note=f"正在浏览 Instagram {topic_note}，计划停留 {seconds} 秒")
+                watched = await warmup.watch_media(page, signature, seconds, stopped, in_collection=not using_feed)
+                if watched >= qualified:
+                    counts["view"] = counts.get("view", 0) + 1
+                    _persist_action_counts(record_id, counts)
+                    await warmup.check_session(page, user_id)
+                    current, _, scope = await warmup.visible_media(page, in_collection=not using_feed)
+                    if current == signature and scope is not None:
+                        text = (await scope.inner_text(timeout=2000)).casefold() if blocked_words else ""
+                        if not any(word.casefold() in text for word in blocked_words):
+                            for action in ("like", "favorite", "follow"):
+                                if (should_act(action)
+                                        and (await warmup.visible_media(page, in_collection=not using_feed))[0] == signature
+                                        and await warmup.toggle_action(scope, action, in_collection=not using_feed)):
+                                    counts[action] = counts.get(action, 0) + 1
+                                    _persist_action_counts(record_id, counts)
+                            comment = _choose_comment(rules)
+                            if comment and should_act("comment") and await warmup.comment_on_media(
+                                page, scope, comment, signature, in_collection=not using_feed,
+                            ):
+                                counts["comment"] = counts.get("comment", 0) + 1
+                                _persist_action_counts(record_id, counts)
+                            elif (should_act("browse_comment")
+                                    and (await warmup.visible_media(page, in_collection=not using_feed))[0] == signature
+                                    and await warmup.browse_comments(scope, page if using_feed else None)):
+                                counts["browse_comment"] = counts.get("browse_comment", 0) + 1
+                                _persist_action_counts(record_id, counts)
+                            await warmup.check_session(page, user_id)
+            if using_feed and not await warmup.advance_reel(page, signature):
+                break
+    if not counts.get("view") and not stopped():
+        raise RuntimeError("Instagram 本次没有达到有效观看时长")
+
+
 async def _execute_tiktok_warmup(
     *,
     page: Any,
@@ -6941,6 +7069,10 @@ def _observe_warmup_browser_lifecycle(browser, context, page, record_id: str) ->
 
     def observe(event: str) -> None:
         if not state["closing"]:
+            if event in {"page_closed", "context_closed"}:
+                state["window_closed"] = True
+            elif event == "page_crashed":
+                state["page_crashed"] = True
             logger.warning(
                 f"[AccountWarmup] unexpected browser event record={record_id} "
                 f"event={event} elapsed={time.monotonic() - started:.1f}s"
@@ -6953,12 +7085,24 @@ def _observe_warmup_browser_lifecycle(browser, context, page, record_id: str) ->
     return state
 
 
+def _stop_closed_instagram_window(record_id: str, lifecycle: Optional[Dict[str, Any]], counts: Dict[str, int]) -> bool:
+    if not lifecycle or not lifecycle.get("window_closed") or lifecycle.get("page_crashed"):
+        return False
+    if _record_status(record_id) != "cancelled":
+        _update_record_fields(
+            record_id, status="cancelled", summary="Instagram 浏览器窗口已关闭",
+            content_note="浏览器窗口已关闭，养号已停止", action_counts=counts, finished_at=_now(),
+        )
+    return True
+
+
 async def _execute_warmup_record(record_id: str) -> None:
     browser = None
     context = None
     page = None
     playwright = None
     browser_lifecycle = None
+    platform = ""
     counts: Dict[str, int] = {}
     try:
         store = _load_store()
@@ -7068,6 +7212,24 @@ async def _execute_warmup_record(record_id: str) -> None:
         keyword_index = max(0, keyword_list.index(keyword)) if keyword in keyword_list else 0
         videos_in_keyword = 0
         switch_after = random.randint(min_switch_swipes, max_switch_swipes)
+
+        if platform == "instagram":
+            await _execute_instagram_warmup(
+                page=page, record_id=record_id, rules=rules, keyword_list=keyword_list, keyword=keyword,
+                deadline=deadline, counts=counts, min_watch=min_watch, max_watch=max_watch,
+                min_switch_swipes=min_switch_swipes, max_switch_swipes=max_switch_swipes,
+                timing=timing, user_id=str(account["user_id"]),
+            )
+            if _stop_closed_instagram_window(record_id, browser_lifecycle, counts):
+                return
+            if _record_status(record_id) != "cancelled":
+                if not counts.get("view"):
+                    raise RuntimeError("Instagram 本次没有达到有效观看时长")
+                _update_record_fields(
+                    record_id, status="finished", action_counts=counts, summary="Instagram 养号完成",
+                    content_note=f"有效浏览 {counts.get('view', 0)} 条作品", finished_at=_now(),
+                )
+            return
 
         if platform == "tiktok":
             _update_record_fields(record_id, content_note="正在打开TikTok主站")
@@ -7299,6 +7461,8 @@ async def _execute_warmup_record(record_id: str) -> None:
             finished_at=_now(),
         )
     except Exception as exc:
+        if platform == "instagram" and _stop_closed_instagram_window(record_id, browser_lifecycle, counts):
+            return
         logger.exception(f"[AccountWarmup] auto assist failed record={record_id}: {exc}")
         screenshot_path = await _save_error_screenshot(page, record_id)
         screenshot_note = f"；错误截图：{screenshot_path}" if screenshot_path else "；错误截图保存失败"
@@ -7385,6 +7549,246 @@ class WarmupQueueConfigPayload(BaseModel):
     max_concurrency: int = Field(..., ge=1, le=20)
 
 
+def _capacity_note_text(info: Dict[str, Any]) -> str:
+    """把额度来源翻译成一句能解释清楚的话。"""
+    value = info.get("recommended_concurrent_accounts") or 0
+    if not value:
+        return ""
+    available_gb = (info.get("available_mb") or 0) / 1024
+    reserve_gb = (info.get("reserved_mb") or 0) / 1024
+    budget = info.get("per_account_mb") or 0
+    source = info.get("budget_source") or "default"
+    source_label = {
+        "measured": "，实测",
+        "probe": "，本机测速",
+        "probe_safe_floor": "，本机测速但按发布安全下限计",
+        "measured_safe_floor": "，实测但按发布安全下限计",
+        "env": "，手动指定",
+    }.get(source, "")
+    if info.get("limited_by") == "hard_cap":
+        return (
+            f"本机建议并发 {value}（已到并发上限设置 {info.get('hard_cap')}；"
+            f"可用内存 {available_gb:.1f}GB，每账号 {budget}MB{source_label}）"
+        )
+    if info.get("limited_by") == "available_memory" and (info.get("usable_mb") or 0) <= 0:
+        return (
+            f"本机建议并发 {value}（可用内存 {available_gb:.1f}GB 已被其它程序占满，"
+            f"仅够 {value} 个账号，建议先关掉部分软件）"
+        )
+    return (
+        f"本机建议并发 {value}（可用内存 {available_gb:.1f}GB − 产品预留 {reserve_gb:.1f}GB"
+        f" = {info.get('usable_mb', 0) / 1024:.1f}GB，每账号 {budget}MB{source_label}）"
+    )
+
+
+def _recommended_concurrency() -> int:
+    """本机建议并发（按内存算），供界面提示用户不要把并发填得过高。"""
+    try:
+        from fastapi_app.core.capacity import recommended_concurrent_accounts
+
+        return recommended_concurrent_accounts()
+    except Exception as exc:
+        logger.warning(f"[AccountWarmup] recommended concurrency unavailable: {exc}")
+        return 0
+
+
+def _capacity_fields() -> Dict[str, Any]:
+    try:
+        from fastapi_app.core.capacity import describe
+
+        info = describe()
+    except Exception as exc:
+        logger.warning(f"[AccountWarmup] capacity describe failed: {exc}")
+        return {"recommended_concurrency": 0, "capacity_note": ""}
+    return {
+        "recommended_concurrency": info.get("recommended_concurrent_accounts") or 0,
+        "capacity_note": _capacity_note_text(info),
+        "shared_browser": bool(info.get("shared_browser")),
+        "per_account_mb": info.get("per_account_mb"),
+        "capacity_limited_by": info.get("limited_by"),
+        "capacity_detail": info,
+    }
+
+
+class CapacityProbePayload(BaseModel):
+    """本机测速参数。"""
+
+    accounts: int = 3
+    seconds: int = 45
+
+
+def _capacity_probe_busy() -> bool:
+    """Check local records, Redis leases, publish state, and outreach runs."""
+    with _RUNNING_LOCK:
+        if _WARMUP_ACTIVE_IDS or _WARMUP_QUEUED_IDS:
+            return True
+    if concurrency_controller.has_active_leases():
+        return True
+    try:
+        from fastapi_app.tasks.task_state_manager import task_state_manager
+
+        if (task_state_manager.get_queue_stats() or {}).get("running", 0) > 0:
+            return True
+    except Exception:
+        return True
+    try:
+        from fastapi_app.services.douyin_link_search_service import douyin_link_search_service
+        from fastapi_app.services.douyin_search_outreach_service import douyin_search_outreach_service
+
+        for service in (douyin_link_search_service, douyin_search_outreach_service):
+            tasks = service.list_tasks(limit=500).get("items", [])
+            if any(str(item.get("status")) in {"queued", "running", "waiting_verification"} for item in tasks):
+                return True
+    except Exception:
+        return True
+    return False
+
+
+@router.post("/capacity-probe")
+async def capacity_probe(payload: CapacityProbePayload) -> Dict[str, Any]:
+    """本机测速：真实开 N 个静默浏览器，测出每账号占用后回写额度。"""
+    import asyncio
+    import os
+    import time as _time
+
+    import psutil
+
+    from fastapi_app.core import capacity as capacity_module
+    from myUtils.browser_pool import browser_pool
+    from myUtils.playwright_context_factory import create_context_with_policy
+    from utils.playwright_provider import async_playwright
+
+    accounts = max(1, min(6, int(payload.accounts or 3)))
+    seconds = max(15, min(180, int(payload.seconds or 45)))
+    exe = capacity_module._browser_exe()
+
+    # Acquire the distributed probe lock before checking activity. New publish,
+    # warmup, and outreach leases are rejected while this lock is held.
+    probe_token = concurrency_controller.acquire_capacity_probe_lock(
+        ttl_seconds=max(900, seconds + 120)
+    )
+    if not probe_token:
+        raise HTTPException(status_code=409, detail={"message": "当前已有测速任务，请稍后再试"})
+
+    try:
+        # 有任务在跑时不做测速：既会抢内存，也会干扰正在进行的养号/发布。
+        with _RUNNING_LOCK:
+            busy = len(_WARMUP_ACTIVE_IDS)
+        if _capacity_probe_busy():
+            raise HTTPException(
+                status_code=409,
+                detail={"message": f"当前有运行中的任务（养号 {busy} 个或其他任务），请全部停止后再测速"},
+            )
+    except Exception:
+        concurrency_controller.release_capacity_probe_lock(probe_token)
+        raise
+    # 记下测速前的共享浏览器租约数：只有本来就没人用时，测速结束才可以关浏览器
+    try:
+        refs_before = sum(int(v) for v in browser_pool.stats().get("refs", {}).values())
+    except Exception:
+        refs_before = 0
+
+    def chrome_rss() -> float:
+        total = 0
+        for process in psutil.process_iter(["exe", "name", "memory_info"]):
+            try:
+                name = (process.info.get("name") or "").lower()
+                path = (process.info.get("exe") or "").lower()
+                if (exe and path != exe) or (not exe and name != "chrome.exe"):
+                    continue
+                total += getattr(process.info.get("memory_info"), "rss", 0) or 0
+            except Exception:
+                continue
+        return total / 1024 / 1024
+
+    def chrome_cpu() -> float:
+        total = 0.0
+        for process in psutil.process_iter(["exe", "name"]):
+            try:
+                name = (process.info.get("name") or "").lower()
+                path = (process.info.get("exe") or "").lower()
+                if (exe and path != exe) or (not exe and name != "chrome.exe"):
+                    continue
+                times = process.cpu_times()
+                total += (times.user or 0.0) + (times.system or 0.0)
+            except Exception:
+                continue
+        return total
+
+    before = chrome_rss()
+    contexts = []
+    started_at = _time.time()
+    try:
+        async with async_playwright() as pw:
+            for _index in range(accounts):
+                _browser, context, _fp, _policy = await create_context_with_policy(
+                    pw,
+                    platform="douyin",
+                    account_id=None,
+                    headless=True,
+                    storage_state={"cookies": [], "origins": []},
+                    force_ephemeral=True,
+                    allow_shared_browser=True,
+                )
+                page = await context.new_page()
+                try:
+                    await page.goto(
+                        "https://www.douyin.com", timeout=40000, wait_until="domcontentloaded"
+                    )
+                except Exception as exc:
+                    logger.warning(f"[CapacityProbe] page load failed: {exc}")
+                contexts.append(context)
+
+            cpu_start = chrome_cpu()
+            await asyncio.sleep(seconds)
+            cpu_end = chrome_cpu()
+            after = chrome_rss()
+    finally:
+        for context in contexts:
+            try:
+                await context.close()
+            except Exception:
+                pass
+        if refs_before == 0:
+            try:
+                await browser_pool.close_all()
+            except Exception:
+                pass
+        concurrency_controller.release_capacity_probe_lock(probe_token)
+
+    delta = max(0.0, after - before)
+    per_account = delta / accounts if accounts else 0.0
+    cores = max(0.0, (cpu_end - cpu_start) / max(1.0, _time.time() - started_at - seconds))
+    if per_account < 80:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "message": "测速结果异常：页面未真正加载，请检查网络后重试",
+                "per_account_mb": round(per_account, 1),
+            },
+        )
+
+    saved = capacity_module.save_probe(
+        per_account,
+        samples=accounts,
+        note=f"cpu={cores:.2f}cores/{accounts}accounts",
+    )
+    capacity_module.reset_cache()
+    info = capacity_module.describe()
+    return {
+        "success": True,
+        "data": {
+            "accounts": accounts,
+            "per_account_mb": saved["per_account_mb"],
+            "cores_used": round(cores, 2),
+            "delta_mb": round(delta, 1),
+            "recommended_concurrency": info["recommended_concurrent_accounts"],
+            "capacity_note": _capacity_note_text(info),
+            "capacity_detail": info,
+        },
+    }
+
+
 @router.get("/summary")
 async def summary() -> Dict[str, Any]:
     store = _load_store()
@@ -7396,6 +7800,7 @@ async def summary() -> Dict[str, Any]:
         active_count = len(_WARMUP_ACTIVE_IDS)
         queued_count = len(_WARMUP_QUEUED_IDS)
     finished = [row for row in store["records"] if row.get("status") == "finished"]
+    skipped = [row for row in store["records"] if row.get("status") == "skipped"]
     return {
         "success": True,
         "data": {
@@ -7404,7 +7809,9 @@ async def summary() -> Dict[str, Any]:
             "records": len(store["records"]),
             "running": len(running),
             "finished": len(finished),
+            "skipped": len(skipped),
             "warmup_concurrency": _get_warmup_max_concurrency(),
+            **_capacity_fields(),
             "warmup_active": active_count,
             "warmup_queued": max(queued_count, len(queued)),
             "mode": "accessibility_auto_assist",
@@ -7770,9 +8177,8 @@ async def _warmup_dispatcher() -> None:
                 with _RUNNING_LOCK:
                     _WARMUP_ACTIVE_IDS.discard(record_id)
                 continue
-            record["status"] = "running"
             record["queue_position"] = None
-            record["summary"] = record.get("summary") or "养号任务已分配浏览器，准备启动"
+            record["summary"] = "等待可用并发额度"
             record["updated_at"] = _now()
             try:
                 _save_store(store)
@@ -7806,9 +8212,66 @@ async def _warmup_dispatcher() -> None:
         await event.wait()
 
 
+def _warmup_lock_identity(record_id: str) -> tuple[str, str]:
+    """取该养号记录对应的 (platform, account_id)，用于账号级互斥。"""
+    try:
+        store = _load_store()
+        record = _find_by_id(store.get("records", []), record_id)
+    except Exception as exc:
+        logger.warning(f"[AccountWarmup] read record identity failed record={record_id}: {exc}")
+        return "", ""
+    if not record:
+        return "", ""
+    account_id = str(record.get("account_id") or "").strip()
+    account = cookie_manager.get_account_by_id(account_id) if account_id else None
+    if not account:
+        binding = _find_by_id(store.get("bindings", []), record.get("binding_id", ""))
+        if binding:
+            account = _repair_binding_account(store, binding)
+            if account:
+                record.update(
+                    account_id=account["account_id"],
+                    account_name=account.get("name") or record.get("account_name") or "",
+                    platform=account.get("platform") or record.get("platform") or binding.get("platform"),
+                    updated_at=_now(),
+                )
+                _save_store(store)
+    return (
+        str((account or {}).get("platform") or record.get("platform") or "").strip(),
+        str((account or {}).get("account_id") or account_id).strip(),
+    )
+
+
 async def _run_warmup_queue_item(record_id: str) -> None:
     retry_failure_count: Optional[int] = None
+    # 与发布任务共用同一把 Redis 账号锁：同一账号同一时刻只允许一个浏览器流程。
+    lease = None
     try:
+        platform_name, account_id = _warmup_lock_identity(record_id)
+        if account_id:
+            lease = concurrency_controller.acquire_async(
+                platform=platform_name or None,
+                account_id=account_id,
+                task_type="warmup",
+                wait_for_capacity=True,
+            )
+            try:
+                await lease.__aenter__()
+            except AccountBusy as busy:
+                lease = None
+                message = str(busy) or "该账号正在运行中，本轮跳过"
+                logger.info(
+                    f"[AccountWarmup] skip record={record_id} account={account_id} "
+                    f"holder={busy.holder_label or 'unknown'}"
+                )
+                _update_record_fields(
+                    record_id,
+                    status="skipped",
+                    summary=message,
+                    content_note=message,
+                    finished_at=_now(),
+                )
+                return
         _increment_warmup_attempt(record_id)
         await _execute_warmup_record(record_id)
         status = _record_status(record_id)
@@ -7847,6 +8310,13 @@ async def _run_warmup_queue_item(record_id: str) -> None:
             if failure_count < 2:
                 retry_failure_count = failure_count
     finally:
+        if lease is not None:
+            try:
+                await lease.__aexit__(None, None, None)
+            except Exception as exc:
+                logger.warning(
+                    f"[AccountWarmup] release account lease failed record={record_id}: {exc}"
+                )
         with _RUNNING_LOCK:
             _WARMUP_ACTIVE_IDS.discard(record_id)
             current = asyncio.current_task()
@@ -8084,6 +8554,10 @@ async def cancel_record(record_id: str) -> Dict[str, Any]:
     record = _find_by_id(store["records"], record_id)
     if not record:
         raise HTTPException(status_code=404, detail="养号记录不存在")
+    if record["status"] == "cancelled":
+        return {"success": True, "message": "养号已停止", "data": record}
+    if record["status"] not in {"queued", "running"}:
+        raise HTTPException(status_code=409, detail="该养号任务已结束")
     record["status"] = "cancelled"
     record["summary"] = "用户已停止自动辅助执行"
     record["finished_at"] = record.get("finished_at") or _now()

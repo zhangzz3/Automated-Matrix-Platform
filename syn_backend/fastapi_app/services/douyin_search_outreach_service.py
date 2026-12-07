@@ -18,6 +18,7 @@ from fastapi_app.services.comment_image_service import (
     decode_comment_templates,
     normalize_comment_templates,
 )
+from fastapi_app.services.outreach_scheduler import ACTIVE_STATUSES, ScheduledOutreach
 from myUtils.cookie_manager import cookie_manager
 from myUtils.playwright_context_factory import create_context_with_policy
 from utils.playwright_provider import async_playwright
@@ -172,8 +173,10 @@ async def _ensure_douyin_autoplay_off(page: Any) -> bool:
     return True
 
 
-class DouyinSearchOutreachService:
+class DouyinSearchOutreachService(ScheduledOutreach):
     """Independent search-and-comment workflow built on the Douyin warmup browser path."""
+
+    task_table = "douyin_search_outreach_tasks"
 
     def __init__(self, db_path: Path = DB_PATH) -> None:
         self.db_path = Path(db_path)
@@ -239,6 +242,7 @@ class DouyinSearchOutreachService:
                 )
                 """
             )
+            self._ensure_schedule_columns(conn)
             run_columns = {
                 str(row["name"])
                 for row in conn.execute("PRAGMA table_info(douyin_search_outreach_runs)").fetchall()
@@ -427,12 +431,15 @@ class DouyinSearchOutreachService:
         return self.get_task(task_id)
 
     def delete_task(self, task_id: int) -> None:
-        task = self.get_task(task_id)
-        if str(task.get("status") or "") in {"queued", "running", "waiting_verification"}:
-            raise ValueError("任务正在运行，不能删除")
-        with closing(self._connect()) as conn:
-            conn.execute("DELETE FROM douyin_search_outreach_tasks WHERE id = ?", (int(task_id),))
-            conn.commit()
+        with closing(self._connect()) as conn, conn:
+            changed = conn.execute(
+                "DELETE FROM douyin_search_outreach_tasks WHERE id = ? AND status NOT IN (?, ?, ?)",
+                (task_id, *ACTIVE_STATUSES),
+            ).rowcount
+            if not changed:
+                if conn.execute("SELECT 1 FROM douyin_search_outreach_tasks WHERE id = ?", (task_id,)).fetchone() is None:
+                    raise ValueError("抖音搜索引流任务不存在")
+                raise ValueError("任务正在运行，不能删除")
 
     def _decode_task(self, row: sqlite3.Row) -> Dict[str, Any]:
         task = dict(row)
@@ -545,19 +552,17 @@ class DouyinSearchOutreachService:
             )
             conn.commit()
 
-    def _create_run(self, task: Dict[str, Any], requested_count: int, *, status: str = "queued") -> int:
+    def _create_run(self, conn: sqlite3.Connection, task: Dict[str, Any], requested_count: int) -> int:
         now = now_beijing_iso()
-        with closing(self._connect()) as conn:
-            cursor = conn.execute(
-                """
-                INSERT INTO douyin_search_outreach_runs (
-                    task_id, account_id, status, requested_count, started_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                (int(task["id"]), str(task["account_id"]), status, int(requested_count), now, now),
-            )
-            conn.commit()
-            return int(cursor.lastrowid)
+        cursor = conn.execute(
+            """
+            INSERT INTO douyin_search_outreach_runs (
+                task_id, account_id, status, requested_count, started_at, updated_at
+            ) VALUES (?, ?, 'queued', ?, ?, ?)
+            """,
+            (int(task["id"]), str(task["account_id"]), int(requested_count), now, now),
+        )
+        return int(cursor.lastrowid)
 
     def _update_run(self, run_id: int, **updates: Any) -> None:
         if not updates:
@@ -615,7 +620,25 @@ class DouyinSearchOutreachService:
                 ),
             )
             conn.commit()
-            return int(cursor.lastrowid)
+            result_id = int(cursor.lastrowid)
+        try:
+            from fastapi_app.services import interaction_store
+
+            author_key = str(video.get("author_id") or video.get("author_sec_uid") or video.get("author_name") or "").strip()
+            target_key = f"author:{author_key}" if author_key else f"video:{video.get('aweme_id')}"
+            interaction_store.upsert_lead(
+                platform="douyin",
+                owner_account_id=str(task["account_id"]),
+                target_user_key=target_key,
+                nickname=str(video.get("author_name") or ""),
+                source="search_outreach",
+                source_id=str(video.get("aweme_id") or ""),
+                content=comment_text,
+                payload={"keyword": video.get("keyword"), "aweme_id": video.get("aweme_id"), "video_url": video.get("video_url")},
+            )
+        except Exception as exc:  # pragma: no cover - optional lead layer
+            logger.warning(f"[DouyinSearchOutreach] lead ingest failed: {exc}")
+        return result_id
 
     def _update_result(self, result_id: int, **updates: Any) -> None:
         if not updates:
@@ -706,6 +729,7 @@ class DouyinSearchOutreachService:
         disable_proxy = network.get("mode") != "bound_proxy"
 
         playwright = await async_playwright().start()
+        browser = context = None
         try:
             browser, context, fingerprint, _ = await create_context_with_policy(
                 playwright,
@@ -714,6 +738,7 @@ class DouyinSearchOutreachService:
                 headless=False,
                 storage_state=storage_state,
                 force_ephemeral=True,
+                allow_shared_browser=True,
                 launch_kwargs=launch_kwargs,
                 disable_proxy=disable_proxy,
                 ignore_policy_proxy=True,
@@ -731,7 +756,13 @@ class DouyinSearchOutreachService:
                 platform="douyin",
             )
             return playwright, browser, context, network, outbound_ip
-        except Exception:
+        except BaseException:
+            for resource in (context, browser):
+                if resource is not None:
+                    try:
+                        await resource.close()
+                    except Exception:
+                        logger.debug("搜索引流浏览器启动失败后的清理异常")
             await playwright.stop()
             raise
 
@@ -1346,50 +1377,37 @@ class DouyinSearchOutreachService:
             )
             return {"sent": False, "error": error, "screenshot": screenshot}
 
-    @staticmethod
-    def _has_active_warmup(account_id: str) -> bool:
-        from fastapi_app.api.v1.account_warmup.router import _load_store, _running_account_ids
-
-        return str(account_id) in _running_account_ids(_load_store())
-
-    def _prepare_run(self, task_id: int) -> tuple[Dict[str, Any], int]:
+    def _prepare_run(self, task_id: int, *, scheduled_at: str | None = None) -> tuple[Dict[str, Any], int]:
         task = self.get_task(task_id)
         account_id = str(task["account_id"])
-        if self._has_active_warmup(account_id):
-            raise ValueError("该账号已有抖音养号任务正在运行，请先停止养号后再启动搜索引流")
-        with closing(self._connect()) as conn:
-            running = conn.execute(
-                "SELECT id FROM douyin_search_outreach_runs WHERE account_id = ? AND status IN ('queued', 'running', 'waiting_verification') LIMIT 1",
-                (account_id,),
-            ).fetchone()
-        if running:
-            raise ValueError("该账号已有搜索引流任务正在运行")
-
         self._account(account_id)
-        daily_sent = self._daily_sent_count(int(task["id"]))
-        remaining = max(0, int(task["daily_send_limit"]) - daily_sent)
-        if remaining <= 0:
-            raise ValueError(f"已达到该任务每日最多发送 {task['daily_send_limit']} 条的限制")
-        requested_count = min(int(task["send_count_per_run"]), remaining)
-        run_id = self._create_run(task, requested_count, status="queued")
-        self._set_task_status(task_id, "queued", last_run_id=run_id, error=None, screenshot=None)
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            self._check_start(conn, task_id, scheduled_at, (account_id,))
+            daily_sent = self._daily_sent_count(task_id)
+            remaining = max(0, int(task["daily_send_limit"]) - daily_sent)
+            if remaining <= 0:
+                raise ValueError(f"已达到该任务每日最多发送 {task['daily_send_limit']} 条的限制")
+            run_id = self._create_run(conn, task, min(int(task["send_count_per_run"]), remaining))
+            conn.execute(
+                "UPDATE douyin_search_outreach_tasks SET status = 'queued', last_error = NULL, "
+                "last_error_screenshot = NULL, last_run_id = ?, scheduled_at = NULL, schedule_error = NULL, "
+                "schedule_wait_reason = NULL, updated_at = ? WHERE id = ?",
+                (run_id, now_beijing_iso(), task_id),
+            )
         return task, run_id
 
-    async def start_task(self, task_id: int) -> Dict[str, Any]:
-        task, run_id = self._prepare_run(task_id)
+    async def start_task(self, task_id: int, *, scheduled_at: str | None = None) -> Dict[str, Any]:
+        account_id = str(self.get_task(task_id)["account_id"])
 
-        async def execute() -> None:
-            try:
-                await self._execute_run(task_id, run_id)
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:  # noqa: BLE001
-                logger.warning(f"[DouyinSearchOutreach] run={run_id} failed: {exc}")
-            finally:
-                self._running_tasks.pop(run_id, None)
+        def prepare():
+            _, run_id = self._prepare_run(task_id, scheduled_at=scheduled_at)
+            return {"task": self.get_task(task_id), "run": self.get_run(run_id)}
 
-        self._running_tasks[run_id] = asyncio.create_task(execute())
-        return {"task": self.get_task(task_id), "run": self.get_run(run_id)}
+        async def execute(run_id):
+            await self._execute_run(task_id, run_id)
+
+        return await self._start_with_account_leases((account_id,), prepare, execute)
 
     async def stop_run(self, run_id: int) -> Dict[str, Any]:
         run = self.get_run(run_id)
@@ -1407,12 +1425,15 @@ class DouyinSearchOutreachService:
         background_task = self._running_tasks.get(int(run_id))
         if background_task and not background_task.done():
             background_task.cancel()
+            await asyncio.gather(background_task, return_exceptions=True)
         self._running_tasks.pop(int(run_id), None)
         return self.get_run(run_id)
 
     async def run_task(self, task_id: int) -> Dict[str, Any]:
-        _, run_id = self._prepare_run(task_id)
-        return await self._execute_run(task_id, run_id)
+        account_id = str(self.get_task(task_id)["account_id"])
+        async with self._account_leases((account_id,)):
+            _, run_id = self._prepare_run(task_id)
+            return await self._execute_run(task_id, run_id)
 
     async def _execute_run(self, task_id: int, run_id: int) -> Dict[str, Any]:
         task = self.get_task(task_id)

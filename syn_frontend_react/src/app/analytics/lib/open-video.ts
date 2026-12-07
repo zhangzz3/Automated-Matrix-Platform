@@ -14,6 +14,7 @@ const ACCOUNT_BROWSER_PLATFORMS = new Set([
     "bilibili",
     "channels",
     "tiktok",
+    "instagram",
 ])
 
 function normalizePlatform(platform?: string): string {
@@ -33,7 +34,7 @@ export function canOpenAnalyticsVideo(video: AccountVideoLink): boolean {
     const videoId = String(video.videoId || "").trim()
     const hasVideoId = Boolean(videoId && videoId !== "-")
 
-    return ACCOUNT_BROWSER_PLATFORMS.has(platform) && Boolean(videoUrl || hasVideoId)
+    return ACCOUNT_BROWSER_PLATFORMS.has(platform) && Boolean(videoUrl || (platform !== "instagram" && hasVideoId))
 }
 
 export async function openAnalyticsVideo(video: AccountVideoLink): Promise<void> {

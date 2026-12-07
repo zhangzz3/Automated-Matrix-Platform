@@ -29,7 +29,7 @@ from ....core.exceptions import NotFoundException, BadRequestException
 from .tools import router as tools_router
 from myUtils.cookie_manager import cookie_manager
 from myUtils.cookie_persistence import atomic_write_json
-from platforms.path_utils import resolve_cookie_file
+from platforms.path_utils import resolve_cookie_file, resolve_video_file
 
 _PLATFORM_PROFILE_URLS = {
     "douyin": "https://creator.douyin.com/",
@@ -61,8 +61,10 @@ _ACCOUNT_VIDEO_DOMAINS = {
     "bilibili": ("bilibili.com",),
     "channels": ("channels.weixin.qq.com",),
     "tiktok": ("tiktok.com",),
+    "instagram": ("instagram.com",),
 }
 _ACCOUNT_VIDEO_AUTH_COOKIES = {
+    "instagram": {"sessionid"},
     "douyin": {"sessionid", "sessionid_ss", "sid_guard", "uid_tt", "uid_tt_ss"},
     "kuaishou": {
         "passtoken",
@@ -131,6 +133,8 @@ def _is_platform_video_detail_path(platform: str, path: str) -> bool:
         return normalized_path.startswith("/video/")
     if platform == "tiktok":
         return bool(re.match(r"^/@[^/]+/video/\d+", normalized_path))
+    if platform == "instagram":
+        return bool(re.fullmatch(r"/(?:[A-Za-z0-9_.]{1,30}/)?(?:p|reels?)/[A-Za-z0-9_-]+/?", path))
     return False
 
 
@@ -424,6 +428,72 @@ async def get_douyin_music(account_id: str, source: str = "all", limit: int = 20
     if response.status_code >= 400 or not payload.get("success"):
         raise HTTPException(status_code=response.status_code or 500, detail=payload.get("error") or "读取抖音音乐失败")
     return Response(success=True, data=payload.get("data") or {"items": [], "total": 0})
+
+
+@router.post("/{account_id}/tiktok/music")
+async def get_tiktok_music(account_id: str, payload: Dict[str, Any]):
+    """Read TikTok Studio photo music for the selected image context.
+
+    TikTok's recommendation list is generated only after the current photo
+    upload creates ``zip_uri`` and ``creation_id``.  The API therefore accepts
+    the selected local image paths and lets the Playwright Worker build a
+    temporary, non-publishing photo editor.
+    """
+    account = cookie_manager.get_account_by_id(account_id)
+    if not account:
+        raise HTTPException(status_code=404, detail="账号不存在")
+    if str(account.get("platform") or "").lower() not in {"tiktok", "tk"}:
+        raise HTTPException(status_code=400, detail="仅支持 TikTok 账号")
+
+    cookie_file = account.get("cookie_file") or account.get("cookieFile")
+    if not cookie_file:
+        raise HTTPException(status_code=400, detail="该账号缺少 Cookie 文件")
+    cookie_path = Path(resolve_cookie_file(cookie_file))
+    if not cookie_path.is_file():
+        raise HTTPException(status_code=400, detail="该账号 Cookie 文件不存在")
+    try:
+        storage_state = json.loads(cookie_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise HTTPException(status_code=400, detail="该账号 Cookie 数据无法读取") from exc
+
+    raw_paths = payload.get("image_paths") or payload.get("imagePaths") or []
+    if not isinstance(raw_paths, list) or not raw_paths:
+        raise HTTPException(status_code=400, detail="请选择至少一张图文图片")
+    image_paths = [str(resolve_video_file(path)) for path in raw_paths if str(path or "").strip()]
+    if not image_paths:
+        raise HTTPException(status_code=400, detail="图文图片路径无效")
+    missing = [path for path in image_paths if not Path(path).is_file()]
+    if missing:
+        raise HTTPException(status_code=400, detail=f"图文图片文件不存在: {missing[:3]}")
+
+    source = str(payload.get("source") or "all").strip().lower()
+    limit = int(payload.get("limit") or 50)
+    if source not in {"recommend", "fav", "recent", "all"}:
+        raise HTTPException(status_code=400, detail="不支持的 TikTok 音乐分类")
+    if limit < 1 or limit > 50:
+        raise HTTPException(status_code=400, detail="音乐数量必须在 1 到 50 之间")
+
+    from playwright_worker.client import get_worker_client
+
+    client = get_worker_client()
+    response = await client.client.post(
+        f"{client.worker_url}/tiktok/music/list",
+        json={
+            "storage_state": storage_state,
+            "account_id": account_id,
+            "image_paths": image_paths,
+            "source": source,
+            "limit": limit,
+        },
+        timeout=180.0,
+    )
+    try:
+        result = response.json()
+    except Exception:
+        result = {}
+    if response.status_code >= 400 or not result.get("success"):
+        raise HTTPException(status_code=response.status_code or 500, detail=result.get("error") or "读取 TikTok 音乐失败")
+    return Response(success=True, data=result.get("data") or {"items": [], "total": 0})
 
 
 def _persist_tiktok_avatar_refresh(

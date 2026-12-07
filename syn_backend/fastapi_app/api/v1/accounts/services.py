@@ -66,7 +66,7 @@ class AccountService:
         try:
             accounts = [
                 account
-                for account in self.manager.list_flat_accounts()
+                for account in self.manager.list_unique_flat_accounts()
                 if _is_persisted_login_account(account)
             ]
 

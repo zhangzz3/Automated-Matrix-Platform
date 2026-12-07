@@ -1,4 +1,4 @@
-﻿const { app, BrowserWindow, ipcMain, Menu, Tray } = require('electron');
+const { app, BrowserWindow, ipcMain, Menu, Tray, session, WebContentsView } = require('electron');
 const path = require('path');
 const { nativeTheme } = require('electron');
 const { spawn, spawnSync, execSync } = require('child_process');
@@ -6,6 +6,7 @@ const net = require('net');
 const log = require('electron-log');
 const fs = require('fs');
 const { AppUpdater } = require('./updater');
+const { DmNativeView } = require('./dm-native-view');
 
 app.setName('数智自动化平台');
 
@@ -1635,9 +1636,8 @@ class SynapseApp {
     this.applyPlatformBrowserPreferenceEnv(relaunchEnv, this.runtimeSettings.platformBrowserPreferences || {});
 
     if (this.isDev) {
-      relaunchEnv.SYNAPSE_START_SERVICES = process.env.SYNAPSE_START_SERVICES || '1';
-      relaunchEnv.SYNAPSE_START_FRONTEND = process.env.SYNAPSE_START_FRONTEND || '1';
-
+      // Keep the original launch mode: an externally supplied frontend may
+      // still own both its port and the Next.js development lock.
       const appPath = app.getAppPath();
       const child = spawn(process.execPath, [appPath], {
         cwd: appPath,
@@ -2609,18 +2609,20 @@ class SynapseApp {
   }
 
 
-  async startBackend(env) {
-    if (this.backendProcess) {
-      return;
-    }
+  async restartExternalBackend() {
     if (!this.backendPort) {
       await this.prepareManagedServicePorts();
     }
-    const backendPort = this.getBackendPort();
-    if (await this.isSynapseBackendOnPort(backendPort)) {
-      const stalePids = this.listListeningPidsByPort(backendPort);
-      const terminated = [];
-      for (const pid of stalePids) {
+    const port = this.getBackendPort();
+    if (await this.isPortInUse(port)) {
+      if (!(await this.isSynapseBackendOnPort(port))) {
+        throw new Error(`端口 ${port} 上的服务未确认是 SynapseAutomation 后端，无法重启。`);
+      }
+      const pids = this.listListeningPidsByPort(port);
+      if (pids.length === 0) {
+        throw new Error(`无法识别端口 ${port} 上的后端进程，重启未执行。`);
+      }
+      for (const pid of pids) {
         const details = this.getProcessDetails(pid);
         const commandLine = String(details?.commandLine || '').toLowerCase();
         const executablePath = String(details?.executablePath || '').toLowerCase();
@@ -2628,19 +2630,39 @@ class SynapseApp {
           commandLine.includes('fastapi_app/run.py') ||
           commandLine.includes('fastapi_app\\run.py') ||
           commandLine.includes('fastapi_app.main:app') ||
-          executablePath.includes('backend.exe')
+          path.win32.basename(executablePath) === 'backend.exe'
         );
-        if (looksLikeBackend && this.terminateProcessByPid(pid)) {
-          terminated.push(pid);
+        if (!looksLikeBackend || !this.terminateProcessByPid(pid)) {
+          throw new Error(`无法停止端口 ${port} 上的旧后端进程（PID ${pid}）。`);
         }
       }
-      if (terminated.length === 0) {
-        log.warn(`Backend already running on port ${backendPort}; skipping start.`);
-        return;
-      }
-      log.warn(`Terminated stale backend process(es) on port ${backendPort}: ${terminated.join(', ')}`);
-      await new Promise((resolve) => setTimeout(resolve, 1000));
     }
+    const stopDeadline = Date.now() + 5000;
+    while (await this.isPortInUse(port)) {
+      if (Date.now() >= stopDeadline) {
+        throw new Error(`旧后端尚未释放端口 ${port}，重启未完成。`);
+      }
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    }
+
+    this.backendProcess = null;
+    const backend = this.startBackend(this.buildServiceEnv());
+    let launchError;
+    backend.on('error', (error) => { launchError = error; });
+    const startDeadline = Date.now() + 10000;
+    while (Date.now() < startDeadline) {
+      if (launchError) throw launchError;
+      if (backend.exitCode !== null || backend.signalCode !== null) {
+        throw new Error('新后端进程已退出，请查看后端日志。');
+      }
+      if (await this.isSynapseBackendOnPort(port)) return;
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    }
+    throw new Error(`新后端在端口 ${port} 的健康检查未通过，请查看后端日志。`);
+  }
+
+  startBackend(env) {
+    const backendPort = this.getBackendPort();
     const backendDir = this.getBackendDir();
     const backendExe = this.getServiceExe('backend');
     const pythonPath = this.getPythonPath();
@@ -2655,56 +2677,27 @@ class SynapseApp {
     log.info('  - Main Script:', mainScript);
     log.info('  - Script exists:', fs.existsSync(mainScript));
 
-    return new Promise((resolve, reject) => {
-      if (!backendExe && !fs.existsSync(mainScript)) {
-        log.error(`FastAPI entry script not found: ${mainScript}`);
-        resolve();
-        return;
-      }
+    if (!backendExe && !fs.existsSync(mainScript)) {
+      throw new Error(`FastAPI entry script not found: ${mainScript}`);
+    }
 
-      const launchCmd = backendExe || pythonPath;
-      const launchArgs = backendExe ? [] : [mainScript];
+    const launchCmd = backendExe || pythonPath;
+    const launchArgs = backendExe ? [] : [mainScript];
 
-      log.info('  - Launch Command:', launchCmd);
-      log.info('  - Launch Args:', launchArgs.join(' '));
+    log.info('  - Launch Command:', launchCmd);
+    log.info('  - Launch Args:', launchArgs.join(' '));
 
-      this.backendProcess = spawn(launchCmd, launchArgs, {
-        cwd: backendDir,
-        env: {
-          ...env,
-          PORT: String(backendPort),
-          PYTHONPATH: backendDir
-        },
-        windowsHide: true
-      });
-
-      this.backendProcess.stdout?.on('data', (data) => {
-        const output = data.toString();
-        log.info('[Backend]', output);
-        if (output.includes('Uvicorn running') || output.includes('Application startup complete')) {
-          log.info('FastAPI backend started successfully');
-          resolve();
-        }
-      });
-
-      this.backendProcess.stderr?.on('data', (data) => {
-        log.error('[Backend Error]', data.toString());
-      });
-
-      this.backendProcess.on('error', (error) => {
-        log.error('Backend process failed to start:', error);
-        reject(error);
-      });
-
-      this.backendProcess.on('exit', (code) => {
-        log.warn(`Backend process exited with code: ${code}`);
-      });
-
-      setTimeout(() => {
-        log.warn('Backend startup timed out; continuing app launch');
-        resolve();
-      }, 10000);
+    const backend = spawn(launchCmd, launchArgs, {
+      cwd: backendDir,
+      env: { ...env, PORT: String(backendPort), PYTHONPATH: backendDir },
+      windowsHide: true
     });
+    this.backendProcess = backend;
+    backend.stdout?.on('data', (data) => log.info('[Backend]', data.toString()));
+    backend.stderr?.on('data', (data) => log.error('[Backend Error]', data.toString()));
+    backend.on('error', (error) => log.error('Backend process failed to start:', error));
+    backend.on('exit', (code) => log.warn(`Backend process exited with code: ${code}`));
+    return backend;
   }
 
   createLauncherWindow() {
@@ -2805,6 +2798,18 @@ class SynapseApp {
     });
 
     const indexPath = path.join(__dirname, '../renderer/index.html');
+    const dmNativeView = new DmNativeView({
+      window: this.mainWindow,
+      frontendUrl: () => this.getFrontendBaseUrl(),
+      backendUrl: () => this.getBackendBaseUrl(),
+      session,
+      WebContentsView
+    });
+    this.dmNativeView = dmNativeView;
+    this.mainWindow.on('hide', () => dmNativeView.layout());
+    this.mainWindow.on('show', () => dmNativeView.layout());
+    this.mainWindow.on('resize', () => dmNativeView.layout());
+    this.mainWindow.on('close', () => { if (this.isQuitting) dmNativeView.dispose(); });
     log.info('Loading app shell:', indexPath);
     this.mainWindow.loadFile(indexPath);
 
@@ -2824,6 +2829,8 @@ class SynapseApp {
     });
 
     this.mainWindow.on('closed', () => {
+      dmNativeView.dispose();
+      this.dmNativeView = null;
       this.mainWindow = null;
       log.info('Main window closed');
     });
@@ -2831,6 +2838,13 @@ class SynapseApp {
 
   setupIPC() {
     log.info('Setting up IPC handlers...');
+
+    ipcMain.handle('dm-native:open', (event, key, accountId, area, reopen) =>
+      this.dmNativeView?.open(event, key, accountId, area, reopen) || { success: false, error: '桌面窗口不可用' });
+    ipcMain.on('dm-native:bounds', (event, key, area) => this.dmNativeView?.setBounds(event, key, area));
+    ipcMain.on('dm-native:close', (event, key) => this.dmNativeView?.close(event, key));
+    ipcMain.on('dm-native:close-all', (event) => this.dmNativeView?.closeAll(event));
+    ipcMain.on('dm-native:shell-bounds', (event, area) => this.dmNativeView?.shellBounds(event, area));
 
     ipcMain.handle('shell:set-theme', (_event, theme) => {
       const normalizedTheme = theme === 'light' ? 'light' : 'dark';
@@ -3064,27 +3078,7 @@ class SynapseApp {
       log.info('Restarting backend service...');
       try {
         if (this.useExternalStack()) {
-          if (!this.backendPort) {
-            await this.prepareManagedServicePorts();
-          }
-          const backendPort = this.getBackendPort();
-          for (const pid of this.listListeningPidsByPort(backendPort)) {
-            const details = this.getProcessDetails(pid);
-            const commandLine = String(details?.commandLine || '').toLowerCase();
-            const executablePath = String(details?.executablePath || '').toLowerCase();
-            const looksLikeBackend = (
-              commandLine.includes('fastapi_app/run.py') ||
-              commandLine.includes('fastapi_app\\run.py') ||
-              commandLine.includes('fastapi_app.main:app') ||
-              executablePath.includes('backend.exe')
-            );
-            if (looksLikeBackend) {
-              this.terminateProcessByPid(pid);
-            }
-          }
-          this.backendProcess = null;
-          await new Promise((resolve) => setTimeout(resolve, 1000));
-          await this.startBackend(this.buildServiceEnv());
+          await this.restartExternalBackend();
         } else {
           await this.recoverSupervisorApi(20000);
           await this.requestSupervisor('/api/restart/backend', 'POST', 180000);

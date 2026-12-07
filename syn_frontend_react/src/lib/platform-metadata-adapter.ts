@@ -2,7 +2,7 @@
  * 平台特定元数据配置和适配器
  */
 
-export type PlatformKey = "douyin" | "kuaishou" | "xiaohongshu" | "bilibili" | "channels" | "tiktok"
+export type PlatformKey = "douyin" | "kuaishou" | "xiaohongshu" | "bilibili" | "channels" | "tiktok" | "instagram"
 
 /**
  * 平台字段配置
@@ -17,7 +17,7 @@ export interface PlatformFieldConfig {
         // 标题字段配置
         title?: {
             enabled: boolean
-            maxLength: number
+            maxLength?: number
             placeholder: string
             label: string
         }
@@ -173,6 +173,19 @@ export const PLATFORM_CONFIGS: Record<PlatformKey, PlatformFieldConfig> = {
         layout: "title-combined"  // 实际上是纯合并，但为了区分
     },
 
+    instagram: {
+        name: "Instagram",
+        code: 7,
+        fields: {
+            title: { enabled: true, placeholder: "配文的第一行", label: "标题" },
+            description: {
+                enabled: true, placeholder: "添加配文", label: "描述",
+                supportsHashtags: true, supportsNewline: true
+            },
+            tags: { enabled: true, label: "话题" }
+        },
+        layout: "separate"
+    },
     // TikTok: title + caption/description + tags.
     tiktok: {
         name: "TikTok",
@@ -398,7 +411,7 @@ export class PlatformMetadataAdapter {
         // 验证标题长度
         if (config.fields.title?.enabled) {
             const maxLength = config.fields.title.maxLength
-            if (metadata.title && metadata.title.length > maxLength) {
+            if (maxLength && metadata.title && metadata.title.length > maxLength) {
                 errors.push(`标题超出最大长度限制 (${maxLength}字)`)
             }
         }

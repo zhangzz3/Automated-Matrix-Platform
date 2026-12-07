@@ -22,6 +22,7 @@ from fastapi_app.tasks.concurrency_controller import concurrency_controller, Con
 from fastapi_app.core.timezone_utils import now_beijing_naive, now_beijing_iso
 from fastapi_app.core.config import settings
 from myUtils.analytics_db import upsert_video_analytics_by_key
+from myUtils.cancellation import TaskCancelled, raise_if_cancelled
 
 BASE_DIR = Path(__file__).resolve().parents[2]
 ANALYTICS_DB_PATH = Path(settings.DATABASE_PATH)
@@ -54,6 +55,9 @@ class CallbackTask(Task):
 
     def on_success(self, retval, task_id, args, kwargs):
         """任务成功回调"""
+        if isinstance(retval, dict) and retval.get("status") in ("pending_confirmation", "cancelled"):
+            # 这两种状态已由任务体自己写库，不能用 success 覆盖
+            return
         logger.info(f"[Celery] Task {task_id} succeeded")
         task_state_manager.update_task_state(
             task_id=task_id,
@@ -78,17 +82,34 @@ class CallbackTask(Task):
             )
             return
 
-        error_msg = f"{str(exc)}\n{traceback.format_exc()}"
+        task_data = kwargs.get("task_data", {})
+        if str(task_data.get("platform")) == "7":
+            from platforms.instagram.publish_state import get_attempt, mark_checked
+
+            attempt = get_attempt(task_id)
+            if attempt:
+                if attempt["outcome"]:
+                    _complete_instagram_publish(task_id, task_data, attempt["outcome"])
+                else:
+                    mark_checked(task_id)
+                    _save_instagram_pending(task_id, task_data, attempt.get("diagnostic"))
+                    _queue_instagram_check(task_id, task_data)
+                return
+
+        diagnostic = getattr(exc, "diagnostic", None)
+        result = {"diagnostic": diagnostic} if diagnostic else None
+        error_msg = str(exc) if diagnostic else f"{str(exc)}\n{traceback.format_exc()}"
 
         task_state_manager.update_task_state(
             task_id=task_id,
             status="failed",
+            result=result,
             error_message=error_msg,
             completed_at=now_beijing_naive()
         )
 
         # ✅ 同时写入 SQLite 任务历史
-        self._save_to_publish_tasks(task_id, kwargs.get('task_data', {}), status="failed", error_message=error_msg)
+        self._save_to_publish_tasks(task_id, task_data, status="failed", error_message=error_msg, result=result)
 
         # 验证未完成或事件无法送达时转入人工任务，避免只显示普通发布失败。
         verification_markers = (
@@ -201,7 +222,7 @@ class CallbackTask(Task):
                             error_message,
                             now,
                             now if status == "success" else None,
-                            now,
+                            now if status != "pending_confirmation" else None,
                             task_data_json,
                             result_json,
                             task_id
@@ -231,7 +252,7 @@ class CallbackTask(Task):
                             now,
                             now,
                             now if status == "success" else None,
-                            now,
+                            now if status != "pending_confirmation" else None,
                             result_json,
                         )
                     )
@@ -282,10 +303,12 @@ def publish_single_task(self, task_data: Dict[str, Any]) -> Dict[str, Any]:
         4: "kuaishou",
         5: "bilibili",
         6: "tiktok",
+        7: "instagram",
     }
     platform_name = PLATFORM_MAP.get(int(platform_id)) if platform_id else None
 
     try:
+        raise_if_cancelled(task_id, "执行发布任务前")
         # 使用并发控制器获取执行令牌
         with concurrency_controller.acquire(
             platform=platform_name,
@@ -293,6 +316,7 @@ def publish_single_task(self, task_data: Dict[str, Any]) -> Dict[str, Any]:
             task_type="publish",
             owner_task_id=task_id
         ):
+            raise_if_cancelled(task_id, "获取账号锁后")
             _ensure_backend_on_path()
             # 动态导入（避免循环依赖）
             from myUtils.batch_publish_service import BatchPublishService
@@ -304,7 +328,29 @@ def publish_single_task(self, task_data: Dict[str, Any]) -> Dict[str, Any]:
             loop = asyncio.new_event_loop()
             asyncio.set_event_loop(loop)
             try:
-                result = loop.run_until_complete(service.handle_single_publish(task_data))
+                if platform_name == "instagram":
+                    from platforms.instagram.publish_state import blocking_attempt, get_attempt
+
+                    attempt = get_attempt(task_id)
+                    if attempt:
+                        if attempt["outcome"]:
+                            _complete_instagram_publish(task_id, task_data, attempt["outcome"])
+                            return attempt["outcome"]
+                        pending = _save_instagram_pending(task_id, task_data, attempt.get("diagnostic"))
+                        _queue_instagram_check(task_id, task_data)
+                        return pending
+                    if blocking_attempt(task_data):
+                        raise RuntimeError("该 Instagram 素材已有发布待确认的任务，请先核对原任务")
+                    result = loop.run_until_complete(service.handle_single_publish(task_data, task_id=task_id))
+                    if result.get("status") == "pending_confirmation":
+                        pending = _save_instagram_pending(task_id, task_data, result.get("diagnostic"))
+                        _queue_instagram_check(task_id, task_data)
+                        return pending
+                    if result.get("success") is True:
+                        _complete_instagram_publish(task_id, task_data, result)
+                        return result
+                else:
+                    result = loop.run_until_complete(service.handle_single_publish(task_data, task_id=task_id))
                 if not isinstance(result, dict) or result.get("success") is not True:
                     raise RuntimeError("发布器未返回明确的成功结果")
                 try:
@@ -334,6 +380,34 @@ def publish_single_task(self, task_data: Dict[str, Any]) -> Dict[str, Any]:
             logger.info(f"[Celery] Task {task_id} completed successfully")
             return result
 
+    except TaskCancelled as cancelled:
+        # 用户在检查点取消：不发人工处理，直接以 cancelled 收口
+        stage = getattr(cancelled, "stage", "") or "未知阶段"
+        logger.warning(f"[Celery] Task {task_id} cancelled at stage={stage}")
+        cancelled_result = {
+            "status": "cancelled",
+            "success": False,
+            "message": str(cancelled),
+            "cancelled_stage": stage,
+        }
+        try:
+            CallbackTask()._save_to_publish_tasks(
+                task_id, task_data, status="cancelled", result=cancelled_result
+            )
+        except Exception as save_error:
+            logger.warning(f"[Celery] Failed to persist cancelled state for {task_id}: {save_error}")
+        try:
+            task_state_manager.update_task_state(
+                task_id=task_id,
+                status="cancelled",
+                result=cancelled_result,
+                completed_at=now_beijing_naive(),
+                error_message=str(cancelled),
+            )
+        except Exception as state_error:
+            logger.warning(f"[Celery] Failed to update cancelled state for {task_id}: {state_error}")
+        return cancelled_result
+
     except ConcurrencyLimitException as e:
         # 并发限制异常 - 重新入队
         logger.warning(f"[Celery] Task {task_id} concurrency limited: {e}, retrying...")
@@ -345,6 +419,75 @@ def publish_single_task(self, task_data: Dict[str, Any]) -> Dict[str, Any]:
         # 将失败任务转入人工处理
         _save_to_manual_tasks(task_id, task_data, str(e))
         raise
+
+
+def _save_instagram_pending(task_id, task_data, diagnostic=None, *, message=None):
+    result = {
+        "status": "pending_confirmation",
+        "success": False,
+        "message": message or "已提交分享，等待核对 Instagram 作品",
+        "diagnostic": diagnostic,
+    }
+    CallbackTask()._save_to_publish_tasks(task_id, task_data, status=result["status"], result=result)
+    task_state_manager.update_task_state(task_id=task_id, status=result["status"], result=result)
+    return result
+
+
+def _complete_instagram_publish(task_id, task_data, result):
+    from platforms.instagram.publish_state import finish_attempt
+
+    finish_attempt(task_id, result)
+    if task_data.get("file_id"):
+        _update_material_status(task_data)
+    CallbackTask()._save_to_publish_tasks(task_id, task_data, status="success", result=result)
+    _update_publish_task_result(task_id, result, task_data)
+    task_state_manager.update_task_state(task_id=task_id, status="success", result=result, completed_at=now_beijing_naive())
+
+
+def _queue_instagram_check(task_id, task_data, remaining=2):
+    try:
+        verify_instagram_publish_task.apply_async(args=[task_id, task_data, remaining], countdown=45)
+    except Exception:
+        logger.warning(f"[Instagram] Could not schedule verification for task {task_id}")
+
+
+@celery_app.task(name="publish.instagram.verify")
+def verify_instagram_publish_task(task_id, task_data, remaining=0):
+    from myUtils.cookie_manager import cookie_manager
+    from platforms.instagram.analytics import instagram_account_context
+    from platforms.instagram.publish_state import claim_check, get_attempt, mark_checked
+    from platforms.instagram.upload import check_post
+
+    attempt = get_attempt(task_id)
+    if not attempt or attempt["outcome"]:
+        return
+    if not claim_check(task_id):
+        if remaining > 0:
+            _queue_instagram_check(task_id, task_data, remaining - 1)
+        return
+
+    async def verify():
+        account = cookie_manager.get_account_by_id(attempt["account_id"])
+        if not account or not account.get("cookie_file"):
+            return None
+        async with instagram_account_context(account) as (context, _):
+            return await check_post(context, account, task_id)
+
+    try:
+        match = asyncio.run(asyncio.wait_for(verify(), timeout=40)) if attempt["payload"]["baseline"] is not None else None
+    except Exception:
+        match = None
+    if match:
+        _complete_instagram_publish(task_id, task_data, match)
+    else:
+        if get_attempt(task_id)["outcome"] is None:
+            message = ("已核查账号主页，仍待作品确认" if attempt["payload"]["baseline"] is not None
+                       else "本次分享缺少提交前的主页记录，请在 Instagram 核对作品")
+            _save_instagram_pending(task_id, task_data, attempt.get("diagnostic"),
+                                    message=message)
+        mark_checked(task_id)
+        if remaining > 0 and attempt["payload"]["baseline"] is not None:
+            _queue_instagram_check(task_id, task_data, remaining - 1)
 
 
 @celery_app.task(name="publish.batch", base=CallbackTask, bind=True)

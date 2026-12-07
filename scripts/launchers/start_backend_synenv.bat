@@ -3,6 +3,7 @@ chcp 65001 >nul
 
 REM Set UTF-8 encoding environment
 set PYTHONUTF8=1
+REM ??????? Chromium ???????? context???? 0 ???
 set PYTHONIOENCODING=utf-8
 
 set "ROOT=%~dp0..\.."
@@ -46,7 +47,7 @@ if defined PORT_OWNER (
 )
 
 REM Bundle Playwright browsers inside this repo (important for packaging to exe)
-REM Playwright 会自动在 browsers 目录下查找对应版本的浏览器
+REM Playwright ?????? browsers ????????????????????
 set "PLAYWRIGHT_BROWSERS_PATH=%ROOT%\browsers"
 if not defined MANUS_API_BASE_URL set "MANUS_API_BASE_URL=%SYN_BACKEND_URL%/api/v1"
 if not defined AGENT_API_BASE_URL set "AGENT_API_BASE_URL=%MANUS_API_BASE_URL%"

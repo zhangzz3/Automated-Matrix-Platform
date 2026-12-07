@@ -7,6 +7,7 @@ from pydantic import BaseModel, Field
 
 from fastapi_app.schemas.common import Response
 from fastapi_app.services.douyin_search_outreach_service import douyin_search_outreach_service
+from fastapi_app.services.outreach_scheduler import OutreachScheduleRequest
 
 
 router = APIRouter(prefix="/douyin-search-outreach", tags=["抖音搜索引流"])
@@ -80,10 +81,21 @@ async def run_task(task_id: int):
             data=result,
         )
     except ValueError as exc:
-        status = 404 if "不存在" in str(exc) else 409 if "正在运行" in str(exc) else 400
+        reason = str(exc)
+        status = 404 if "不存在" in reason else 409 if "正在运行" in reason or "已有定时计划" in reason else 400
         raise HTTPException(status_code=status, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
+@router.post("/tasks/{task_id}/schedule", response_model=Response[Dict[str, Any]])
+def schedule_task(task_id: int, request: OutreachScheduleRequest):
+    try:
+        task = douyin_search_outreach_service.set_scheduled_start(task_id, request.scheduled_at)
+    except ValueError as exc:
+        status = 404 if "不存在" in str(exc) else 409 if "正在运行" in str(exc) else 400
+        raise HTTPException(status_code=status, detail=str(exc)) from exc
+    return Response(success=True, data={"task": task})
 
 
 @router.post("/runs/{run_id}/stop", response_model=Response[Dict[str, Any]])

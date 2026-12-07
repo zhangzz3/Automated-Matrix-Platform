@@ -7,11 +7,11 @@ export interface VideoAnalytics {
     accountName?: string
     thumbnail: string
     videoUrl?: string
-    publishDate: string
-    playCount: number
-    likeCount: number
-    commentCount: number
-    collectCount: number
+    publishDate: string | null
+    playCount: number | null
+    likeCount: number | null
+    commentCount: number | null
+    collectCount: number | null
     lastUpdated: string
 }
 

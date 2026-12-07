@@ -50,9 +50,9 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         <Suspense fallback={<div className="h-16 border-b border-white/10 bg-black/40" />}>
           <NavbarNew onMenuClick={() => setMobileNavOpen(true)} />
         </Suspense>
-        <main className="relative flex-1 overflow-y-auto p-0">
+        <main className="relative min-h-0 flex-1 overflow-y-auto p-0">
           <Suspense fallback={null}>
-            <div className="mx-auto w-full animate-in fade-in slide-in-from-bottom-4 duration-700">
+            <div className="mx-auto h-full min-h-0 w-full animate-in fade-in slide-in-from-bottom-4 duration-700">
               {children}
             </div>
           </Suspense>

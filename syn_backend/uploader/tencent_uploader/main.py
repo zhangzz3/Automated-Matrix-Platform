@@ -17,6 +17,7 @@ from config.conf import LOCAL_CHROME_PATH
 from utils.base_social_media import set_init_script, HEADLESS_FLAG
 from myUtils.browser_context import build_context_options, build_browser_args, build_firefox_args
 from myUtils.close_guide import try_close_guide
+from myUtils.cancellation import TaskCancelled, begin_publish_submission
 from utils.files_times import get_absolute_path
 from utils.log import tencent_logger
 from utils.runtime_paths import runtime_logs_dir
@@ -777,6 +778,7 @@ class TencentVideo(object):
                     publish_button = page.locator('div.form-btns button:has-text("发表")')
                 
                 if await publish_button.count():
+                    begin_publish_submission("点击视频号发表前")
                     await publish_button.dispatch_event('click') # 有时候click()会被拦截，尝试dispatch click
                     try:
                         await publish_button.click(timeout=1000)
@@ -819,6 +821,8 @@ class TencentVideo(object):
                             raise RuntimeError(f"视频号发布表单校验失败: {error_text}")
                     tencent_logger.info("  [-] 视频目前 URL: " + current_url)
                     await asyncio.sleep(0.5)
+            except TaskCancelled:
+                raise
             except Exception as e:
                 current_url = page.url
                 if "视频号发布表单校验失败" in str(e):

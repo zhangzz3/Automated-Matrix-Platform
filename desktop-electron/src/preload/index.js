@@ -18,6 +18,9 @@ const restartAllWithFallback = async () => {
 
 // 暴露安全的 API 给渲染进程
 contextBridge.exposeInMainWorld('electronAPI', {
+  dmNativeHost: {
+    setBounds: (area) => ipcRenderer.send('dm-native:shell-bounds', area)
+  },
   // Playwright 相关
   playwright: {
     getBrowserPath: () => invoke('playwright:getBrowserPath')

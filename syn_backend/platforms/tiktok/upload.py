@@ -13,6 +13,8 @@ import re
 from typing import Any, Dict, Optional
 
 from ..base import BasePlatform
+from pathlib import Path
+
 from ..path_utils import resolve_cookie_file, resolve_video_file
 
 
@@ -86,14 +88,26 @@ class TikTokUpload(BasePlatform):
         from uploader.tk_uploader.main_chrome import TiktokVideo
 
         account_file = resolve_cookie_file(account_file)
-        file_path = resolve_video_file(file_path)
+        content_type = str(kwargs.get("content_type") or "video").strip().lower()
+        image_paths = [resolve_video_file(path) for path in (kwargs.get("image_paths") or []) if str(path or "").strip()]
+        if content_type == "image":
+            if not image_paths:
+                image_paths = [resolve_video_file(file_path)]
+            missing = [path for path in image_paths if not Path(str(path)).is_file()]
+            if missing:
+                raise FileNotFoundError(f"TikTok 图文图片文件不存在: {missing}")
+            if len(image_paths) > 35:
+                raise ValueError("TikTok 图文最多支持 35 张图片")
+            file_path = image_paths[0]
+        else:
+            file_path = resolve_video_file(file_path)
         publish_value = self._parse_publish_date(publish_date)
 
         title_value = str(title or "").splitlines()[0].strip()
         normalized_tags = self._normalize_tags(tags)
         clean_description = self._clean_description(title_value, description, normalized_tags)
         upload_title = title_value
-        if clean_description:
+        if content_type != "image" and clean_description:
             upload_title = f"{upload_title}\n{clean_description}" if upload_title else clean_description
 
         uploader = TiktokVideo(
@@ -107,6 +121,10 @@ class TikTokUpload(BasePlatform):
             disable_proxy=bool(kwargs.get("disable_proxy", not kwargs.get("proxy"))),
             account_id=kwargs.get("account_id"),
             user_id=kwargs.get("user_id"),
+            content_type=content_type,
+            image_paths=image_paths,
+            music=kwargs.get("music"),
+            description=clean_description if content_type == "image" else "",
         )
         result = await uploader.main()
         if not isinstance(result, dict) or result.get("success") is not True:
@@ -122,6 +140,8 @@ class TikTokUpload(BasePlatform):
                 "title": result.get("title") or upload_title,
                 "thumbnail": result.get("thumbnail") or thumbnail_path or "",
                 "file_path": result.get("file_path") or file_path,
+                "content_type": content_type,
+                "music": result.get("music") or kwargs.get("music") or None,
                 "fingerprint_status": result.get("fingerprint_status") or "unknown",
             },
         }

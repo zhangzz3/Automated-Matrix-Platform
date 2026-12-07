@@ -130,6 +130,49 @@ def test_tiktok_uploader_passes_tags_separately(monkeypatch):
     assert captured["user_id"] == "tiktok-user-a"
 
 
+def test_tiktok_uploader_passes_photo_music_separately(monkeypatch, tmp_path):
+    captured = {}
+    image = tmp_path / "photo.png"
+    image.write_bytes(b"png")
+
+    class FakeTiktokVideo:
+        def __init__(self, title, file_path, tags, publish_date, account_file, **kwargs):
+            captured.update({"title": title, "file_path": file_path, "tags": tags, **kwargs})
+
+        async def main(self):
+            return {"success": True, "content_type": "image", "music": captured.get("music")}
+
+    monkeypatch.setitem(sys.modules, "uploader.tk_uploader.main_chrome", SimpleNamespace(TiktokVideo=FakeTiktokVideo))
+    monkeypatch.setattr(tiktok_upload_module, "resolve_cookie_file", lambda path: path)
+    monkeypatch.setattr(tiktok_upload_module, "resolve_video_file", lambda path: str(path))
+
+    result = asyncio.run(
+        tiktok_upload_module.TikTokUpload().upload(
+            account_file="account.json",
+            title="图文标题",
+            description="详细描述",
+            file_path=str(image),
+            image_paths=[str(image)],
+            content_type="image",
+            tags=[],
+            music={
+                "music_id": "123",
+                "music_name": "Test sound",
+                "music_author": "Author",
+                "duration": 12,
+                "source": "recommend",
+            },
+        )
+    )
+
+    assert result["success"] is True
+    assert captured["title"] == "图文标题"
+    assert captured["description"] == "详细描述"
+    assert captured["content_type"] == "image"
+    assert captured["image_paths"] == [str(image)]
+    assert captured["music"]["music_id"] == "123"
+
+
 def test_publish_rejects_missing_uploader_result(monkeypatch, tmp_path):
     service, task_data = _prepare_publish_service(monkeypatch, tmp_path, None)
 
@@ -275,7 +318,7 @@ def test_collection_schedule_is_isolated_from_global_schedule():
 
     scheduler.setup_collection_schedules()
 
-    assert len(scheduler.collection_scheduler.get_jobs("analytics-collection-sync")) == 6
+    assert len(scheduler.collection_scheduler.get_jobs("analytics-collection-sync")) == 7
     assert scheduler.account_scheduler.get_jobs() == []
     assert len(global_schedule.get_jobs()) == global_job_count
 
@@ -296,6 +339,7 @@ def test_empty_analytics_database_triggers_initial_collection(monkeypatch):
         "kuaishou",
         "channels",
         "tiktok",
+        "instagram",
     ]
 
 

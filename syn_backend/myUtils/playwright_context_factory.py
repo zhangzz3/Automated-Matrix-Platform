@@ -9,8 +9,15 @@ from typing import Any, Dict, Optional, Tuple
 from loguru import logger
 
 from myUtils.browser_context import build_context_options, persistent_browser_manager
+from myUtils.browser_pool import browser_pool, shared_browser_enabled
 from myUtils.fingerprint_policy import get_fingerprint_policy, resolve_proxy
 from utils.base_social_media import set_init_script
+
+# 强制 WebRTC 不与直连网络通信，避免绕过代理泄漏真实公网 IP。
+_WEBRTC_IP_GUARD_ARGS = (
+    "--webrtc-ip-handling-policy=disable_non_proxied_udp",
+    "--force-webrtc-ip-handling-policy",
+)
 
 
 def _proxy_free_env(environment: Optional[Dict[str, str]] = None) -> Dict[str, str]:
@@ -155,6 +162,13 @@ def _sanitize_launch_options(browser_choice: str, launch_opts: Dict[str, Any]) -
             "--proxy-bypass-list=*",
         }
         args = [arg for arg in args if arg not in chromium_only_args]
+    else:
+        # WebRTC 的 UDP/STUN 会绕过 HTTP/SOCKS 代理直连外网，把真实公网 IP
+        # 暴露给页面（代理形同虚设）。这两个开关强制 WebRTC 只走已代理的路径。
+        for guard in _WEBRTC_IP_GUARD_ARGS:
+            flag = guard.split("=", 1)[0]
+            if not any(str(arg).startswith(flag) for arg in args):
+                args.append(guard)
     sanitized["args"] = args
     return sanitized
 
@@ -252,6 +266,7 @@ async def create_context_with_policy(
     headless: bool,
     storage_state: Any = None,
     force_ephemeral: bool = False,
+    allow_shared_browser: bool = False,
     disable_proxy: bool = False,
     ignore_policy_proxy: bool = False,
     enable_fingerprint_init_script: bool = True,
@@ -330,6 +345,19 @@ async def create_context_with_policy(
         if proxy:
             launch_opts["proxy"] = proxy
 
+    # 共享浏览器模式下，浏览器级代理无法让不同账号走不同出口，
+    # 因此把代理下沉到 context 级（每个账号仍然各自独立出口 IP）。
+    share_browser = (
+        allow_shared_browser
+        and shared_browser_enabled()
+        and browser_pool.manages_current_loop()
+        and not use_persistent_profile
+        and browser_choice == "chromium"
+    )
+    context_proxy: Optional[Dict[str, Any]] = None
+    if share_browser and isinstance(launch_opts.get("proxy"), dict):
+        context_proxy = launch_opts.pop("proxy")
+
     context_opts = build_context_options(**(base_context_opts or {}))
     if storage_state is not None:
         context_opts["storage_state"] = storage_state
@@ -384,8 +412,17 @@ async def create_context_with_policy(
         except Exception:
             browser = None
     else:
-        browser = await browser_launcher.launch(**launch_opts)
-        context = await browser.new_context(**context_opts)
+        if share_browser:
+            if context_proxy is not None:
+                context_opts.setdefault("proxy", context_proxy)
+            browser = await browser_pool.acquire(launch_opts, context_proxy=context_opts.get("proxy"))
+        else:
+            browser = await browser_launcher.launch(**launch_opts)
+        try:
+            context = await browser.new_context(**context_opts)
+        except BaseException:
+            await browser.close()
+            raise
 
     if fingerprint and enable_fingerprint_init_script:
         try:

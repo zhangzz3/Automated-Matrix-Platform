@@ -469,6 +469,9 @@ async def generate_qrcode(
 
     **NEW**: 浣跨敤 Playwright Worker 鐙珛杩涚▼澶勭悊锛岃В鍐充簨浠跺惊鐜啿绐?
     """
+    if platform == PlatformType.INSTAGRAM:
+        account_id = str(uuid.uuid4())
+
     try:
         logger.info(f"[Login] QR generation started: platform={platform.value} account={account_id}")
         _prune_completed_login_sessions()
@@ -511,7 +514,7 @@ async def generate_qrcode(
 
         return QRCodeResponse(
             success=True,
-            message=f"{platform.value} QR code generated",
+            message="Instagram 登录窗口已打开" if platform == PlatformType.INSTAGRAM else f"{platform.value} QR code generated",
             qr_id=session_id,
             qr_image=result["qr_image"],
             expires_in=result.get("expires_in", 300)
@@ -635,6 +638,7 @@ async def _poll_and_persist_login(session_id: str, session: dict):
                 "full_state": result.get("full_state")
             }
             user_info = data["user_info"] or {}
+            allow_enrichment = platform != PlatformType.INSTAGRAM
 
             # 鈿狅笍 淇2: 浼樺寲 enrich_account 璋冪敤閫昏緫锛岄伩鍏嶄笉蹇呰鐨勪簩娆℃祻瑙堝櫒鍚姩
             # 璇存槑锛歱oll_status 涓凡缁忓湪棣栨娴忚鍣ㄤ細璇濅腑鎻愬彇浜?user_info锛?
@@ -668,7 +672,7 @@ async def _poll_and_persist_login(session_id: str, session: dict):
                         return True
                     return _placeholder_identity_reason(value, session.get("account_id")) is not None
 
-                needs_enrich = bool(full_state) and (
+                needs_enrich = allow_enrichment and bool(full_state) and (
                     _needs_real_user_id(user_info.get("user_id"))
                     or _is_blank(user_info.get("avatar"))
                     or _should_replace_name(user_info.get("name"), user_info.get("user_id"))
@@ -707,7 +711,7 @@ async def _poll_and_persist_login(session_id: str, session: dict):
                 else:
                     logger.info(f"[Login] 淇℃伅宸插畬鏁达紝璺宠繃enrich_account璋冪敤: user_id={user_info.get('user_id')}, name={user_info.get('name')}")
 
-                if (
+                if allow_enrichment and (
                     _is_blank(user_info.get('user_id'))
                     or _should_replace_name(user_info.get('name'), user_info.get('user_id'))
                     or _is_blank(user_info.get('avatar'))
@@ -737,6 +741,8 @@ async def _poll_and_persist_login(session_id: str, session: dict):
                     except Exception as fast_error:
                         logger.warning(f"[Login] Fast validator enrich failed (ignored): {fast_error}")
             except Exception as e:
+                if not allow_enrichment:
+                    raise
                 logger.warning(f"[Login] Worker enrich failed (ignored): {e}")
                 try:
                     from myUtils.fast_cookie_validator import FastCookieValidator
@@ -785,6 +791,10 @@ async def _poll_and_persist_login(session_id: str, session: dict):
                 await _save_tencent_login(session, data)
             elif platform == PlatformType.TIKTOK:
                 await _save_tiktok_login(session, data)
+            elif platform == PlatformType.INSTAGRAM:
+                persisted_id = await _save_instagram_login(session, data)
+                # Only the local backend receives Instagram session cookies.
+                result = {"status": status, "message": "Instagram 账号已保存", "account_id": persisted_id}
 
             try:
                 session["message"] = "账号信息已保存，正在关联所选代理..."
@@ -831,7 +841,7 @@ async def unified_login(
             "step1": {
                 "method": "POST", 
                 "url": f"/api/v1/auth/qrcode/generate?platform={platform.value}&account_id={account_id}", 
-                "description": "Generate QR code"
+                "description": "Open Instagram login window" if platform == PlatformType.INSTAGRAM else "Generate QR code"
             },
             "step2": {
                 "method": "GET", 
@@ -1190,6 +1200,40 @@ async def _save_tiktok_login(session: dict, login_data: dict):
     except Exception as e:
         logger.error(f"[Login] Save TikTok login failed: {e}")
         raise
+
+async def _save_instagram_login(session: dict, login_data: dict) -> str:
+    from app_new.platforms.instagram import instagram_session_user_id
+    from myUtils.cookie_manager import cookie_manager
+    from myUtils.login_status_checker import login_status_checker
+
+    full_state = login_data.get("full_state")
+    user_info = login_data.get("user_info") or {}
+    cookies = full_state.get("cookies") if isinstance(full_state, dict) else None
+    user_id = instagram_session_user_id(cookies) if isinstance(cookies, list) else None
+    if not user_id or user_id != str(user_info.get("user_id") or ""):
+        raise ValueError("Instagram 登录未完成，无法确认平台用户 ID")
+
+    previous = cookie_manager.get_account_by_user_id(user_id, platform="instagram") or {}
+    account_id = previous.get("account_id") or str(uuid.uuid5(uuid.NAMESPACE_URL, f"urn:instagram:user:{user_id}"))
+    name = user_info.get("name") or previous.get("name") or f"Instagram {user_id}"
+    avatar = user_info.get("avatar") or previous.get("avatar")
+    cookie_data = {**full_state, "user_info": {"user_id": user_id, "name": name, "avatar": avatar}}
+    cookie_manager.add_account("instagram", {
+        "id": account_id,
+        "user_id": user_id,
+        "name": name,
+        "avatar": avatar,
+        "cookie": cookie_data,
+        "note": session.get("note") or "-",
+        "status": "valid",
+    })
+    account = cookie_manager.get_account_by_user_id(user_id, platform="instagram")
+    if not account:
+        raise RuntimeError("Instagram 登录已确认，账号保存失败")
+    account_id = account["account_id"]
+    login_status_checker.update_login_status(account_id, "instagram", "logged_in")
+    return account_id
+
 
 async def _save_tencent_login(session: dict, login_data: dict):
     """Save Tencent login data."""

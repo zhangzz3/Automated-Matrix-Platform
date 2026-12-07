@@ -11,6 +11,7 @@ import time
 from config.conf import LOCAL_CHROME_PATH
 from utils.base_social_media import set_init_script, HEADLESS_FLAG
 from myUtils.browser_context import build_context_options
+from myUtils.cancellation import begin_publish_submission
 from myUtils.close_guide import try_close_guide
 from myUtils.cookie_persistence import save_storage_state_atomically
 from utils.log import xiaohongshu_logger
@@ -1132,6 +1133,7 @@ class XiaoHongShuVideo(object):
 
         selector, publish_btn = await wait_xhs_publish_button(page, publish_button_selectors)
         xiaohongshu_logger.info(f'  [+] 找到发布按钮，选择器: {selector}')
+        begin_publish_submission("点击小红书视频发布前")
         await publish_btn.click()
         publish_clicked = True
         xiaohongshu_logger.info('  [+] 已点击发布按钮')
@@ -1547,6 +1549,7 @@ class XiaoHongShuImage(object):
 
         selector, publish_btn = await wait_xhs_publish_button(page, publish_button_selectors)
         xiaohongshu_logger.info(f"  [+] 找到小红书图文发布按钮，选择器: {selector}")
+        begin_publish_submission("点击小红书图文发布前")
         await publish_btn.click()
         xiaohongshu_logger.info("  [+] 已点击小红书图文发布按钮")
         await wait_xhs_publish_result(page)

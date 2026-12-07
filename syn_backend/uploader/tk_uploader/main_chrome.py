@@ -8,6 +8,7 @@ import os
 import asyncio
 
 from config.conf import LOCAL_CHROME_PATH
+from myUtils.cancellation import TaskCancelled, begin_publish_submission
 from uploader.tk_uploader.tk_config import Tk_Locator
 from utils.base_social_media import set_init_script, HEADLESS_FLAG
 from utils.files_times import get_absolute_path
@@ -84,6 +85,10 @@ class TiktokVideo(object):
         account_id=None,
         user_id=None,
         disable_proxy=True,
+        content_type="video",
+        image_paths=None,
+        music=None,
+        description="",
     ):
         self.title = title
         self.file_path = file_path
@@ -94,6 +99,10 @@ class TiktokVideo(object):
         self.account_id = str(account_id or "").strip()
         self.user_id = str(user_id or "").strip()
         self.disable_proxy = bool(disable_proxy)
+        self.content_type = str(content_type or "video").strip().lower()
+        self.image_paths = [str(path) for path in (image_paths or []) if str(path or "").strip()]
+        self.music = music if isinstance(music, dict) else None
+        self.description = str(description or "").strip()
         self.fingerprint = None
         self.account_file = account_file
         self.local_executable_path = LOCAL_CHROME_PATH
@@ -1208,28 +1217,33 @@ class TiktokVideo(object):
 
         await self.goto_upload_page(page)
         await self.allow_cookie_banner(page)
-        tiktok_logger.info(f'[+]Uploading-------{self.title}.mp4')
+        tiktok_logger.info(f'[+]Uploading-------{self.title} ({self.content_type})')
 
         if "tiktokstudio/upload" not in page.url:
             screenshot = await self.save_debug_screenshot(page, "unexpected_upload_url")
             raise TimeoutError(f"TikTok upload page not ready: url={page.url}; screenshot={screenshot}")
 
-        try:
-            await page.wait_for_selector('iframe[data-tt="Upload_index_iframe"], div.upload-container', timeout=10000)
-            tiktok_logger.info("Either iframe or div appeared.")
-        except Exception as e:
-            tiktok_logger.error("Neither iframe nor div appeared within the timeout.")
-
         await self.choose_base_locator(page)
-        await self.wait_for_upload_controls(page)
-        await self.disable_publish_checks(page)
+        if self.content_type == "image":
+            await self.wait_for_photo_upload_controls(page)
+            await self.select_photo_files(page)
+            await self.wait_for_photo_editor(page)
+            await self.fill_photo_metadata(page)
+        else:
+            try:
+                await page.wait_for_selector('iframe[data-tt="Upload_index_iframe"], div.upload-container', timeout=10000)
+                tiktok_logger.info("Either iframe or div appeared.")
+            except Exception:
+                tiktok_logger.error("Neither iframe nor div appeared within the timeout.")
+            await self.wait_for_upload_controls(page)
+            await self.disable_publish_checks(page)
+            await self.select_video_file(page)
+            await self.disable_publish_checks(page)
+            await self.detect_upload_status(page)
+            await self.add_title_tags(page)
 
-        await self.select_video_file(page)
-        await self.disable_publish_checks(page)
-
-        # detect upload status
-        await self.detect_upload_status(page)
-        await self.add_title_tags(page)
+        if self.content_type == "image" and self.music:
+            await self.select_tiktok_music(page)
         await self.dismiss_publish_blockers(page)
         if self.thumbnail_path:
             tiktok_logger.warning("  [-] thumbnail upload skipped: TikTok current cover editor blocks publish automation.")
@@ -1243,12 +1257,16 @@ class TiktokVideo(object):
             await self.disable_publish_checks(page)
         await self.allow_cookie_banner(page)
         await self.save_debug_screenshot(page, "before_publish_click")
+        if self.content_type == "image" and self.music:
+            from platforms.tiktok.music import verify_music_on_form
+
+            await verify_music_on_form(page, self.music)
         if self.publish_date != 0:
             await self.scroll_to_publish_controls(page)
             await self.click_primary_publish_button(page)
             await page.wait_for_url(re.compile(r"/tiktokstudio/content"), timeout=20000)
             await self.verify_tiktok_publish_result(page)
-            tiktok_logger.success("  [-] video scheduled publish success")
+            tiktok_logger.success("  [-] TikTok scheduled publish success")
         else:
             await self.click_publish(page)
         await self.save_debug_screenshot(page, "after_publish_click")
@@ -1280,28 +1298,40 @@ class TiktokVideo(object):
             "thumbnail": self.thumbnail_path or "",
             "fingerprint_status": "stable" if self.fingerprint else "default",
             "file_path": self.file_path,
+            "content_type": self.content_type,
+            "music": self.music,
         }
 
     async def select_video_file(self, page):
+        # TikTok deliberately keeps this input hidden behind the styled
+        # "Select video" button.  A visibility check therefore skips the
+        # real upload control on some Studio versions.  Prefer the attached
+        # input directly and verify that the selection actually took effect.
+        try:
+            await self._wait_for_video_upload_entry(page, timeout_ms=15000)
+        except Exception as exc:
+            screenshot = await self.save_debug_screenshot(page, "video_file_input_missing")
+            raise TimeoutError(
+                "TikTok 上传页未加载真实文件控件或可用的选择视频按钮，当前页面不能开始视频上传"
+                + (f"; screenshot={screenshot}" if screenshot else "")
+            ) from exc
+
         file_input_candidates = [
-            self.locator_base.locator('input[type="file"]'),
-            page.locator('input[type="file"]'),
-            self.locator_base.locator('input[type="file"][accept*="video"]'),
-            page.locator('input[type="file"][accept*="video"]'),
+            page.locator('input[type="file"][accept*="video" i]'),
+            self.locator_base.locator('input[type="file"][accept*="video" i]'),
         ]
+        last_error = None
 
         for candidate in file_input_candidates:
             count = await candidate.count()
             for index in range(count):
                 file_input = candidate.nth(index)
                 try:
-                    if not await file_input.is_visible(timeout=500):
-                        continue
-                except Exception:
-                    pass
-                try:
-                    await file_input.set_input_files(self.file_path, timeout=15000)
-                    return
+                    await file_input.wait_for(state="attached", timeout=1500)
+                    await file_input.set_input_files(self.file_path, timeout=30000)
+                    if await self._video_file_selection_confirmed(page, file_input):
+                        return
+                    last_error = RuntimeError("TikTok 文件选择后未检测到上传状态")
                 except Exception as exc:
                     last_error = exc
 
@@ -1329,7 +1359,9 @@ class TiktokVideo(object):
                         await button.click(timeout=3000, force=True)
                     file_chooser = await fc_info.value
                     await file_chooser.set_files(self.file_path)
-                    return
+                    if await self._video_file_selection_confirmed(page):
+                        return
+                    last_error = RuntimeError("TikTok 文件选择器已返回，但页面未进入上传状态")
                 except Exception as exc:
                     last_error = exc
 
@@ -1346,50 +1378,288 @@ class TiktokVideo(object):
             + (f"; page_text={body_text}" if body_text else "")
         )
 
+    async def _wait_for_video_upload_entry(self, page, timeout_ms=15000):
+        """Wait for either TikTok's hidden file input or its real button."""
+        select_pattern = re.compile(r"^(Select video|选择视频)$", re.I)
+        deadline = asyncio.get_running_loop().time() + timeout_ms / 1000
+        while asyncio.get_running_loop().time() < deadline:
+            try:
+                buttons = page.locator("button").filter(has_text=select_pattern)
+                for index in range(await buttons.count()):
+                    if await buttons.nth(index).is_visible(timeout=300):
+                        return "button"
+            except Exception:
+                pass
+            try:
+                # The sidebar can contain an unrelated hidden file input.
+                # Only accept a video input while the upload panel itself is
+                # rendered, which is indicated by the select-video text.
+                video_input = page.locator('input[type="file"][accept*="video" i]')
+                body_text = await page.locator("body").inner_text(timeout=500)
+                has_upload_panel = bool(
+                    re.search(r"选择要上传的视频|Select video|选择视频", body_text, re.I)
+                )
+                if has_upload_panel and await video_input.count():
+                    return "input"
+            except Exception:
+                pass
+            await page.wait_for_timeout(500)
+        raise TimeoutError("TikTok 视频上传入口未就绪")
+
+    async def _video_file_selection_confirmed(self, page, file_input=None):
+        """Return whether TikTok accepted the selected video file.
+
+        The file input may disappear immediately after React takes ownership
+        of the file.  In that case the editor text is the reliable evidence;
+        when it remains attached, checking ``files.length`` is sufficient.
+        """
+        # The browser upload is asynchronous: TikTok may need several
+        # seconds for auth, chunk upload and editor hydration after
+        # ``set_input_files`` returns.  Do not treat the still-visible file
+        # input as success; wait for the actual editor/upload markers.
+        deadline = asyncio.get_running_loop().time() + 12
+        while asyncio.get_running_loop().time() < deadline:
+            try:
+                body_text = await page.locator("body").inner_text(timeout=1500)
+            except Exception:
+                body_text = ""
+            normalized = re.sub(r"\s+", " ", body_text).strip().lower()
+            uploaded_markers = (
+                ("已上传" in normalized and "替换" in normalized),
+                ("uploaded" in normalized and "replace" in normalized),
+                "详细信息" in normalized and "视频描述" in normalized,
+                "video description" in normalized and "replace" in normalized,
+                "/tiktokstudio/upload/post" in (page.url or "").lower(),
+            )
+            if any(uploaded_markers):
+                return True
+            await page.wait_for_timeout(500)
+        return False
+
+    async def wait_for_photo_upload_controls(self, page):
+        """Switch to TikTok Studio's photo mode and wait for its file input."""
+        # The Studio shell is server-rendered first and hydrates the Video /
+        # Photo tabs a few seconds later.  The video path already retries this
+        # transition; image publishing must do the same or it can inspect the
+        # initial loading spinner and fail before the tab exists.
+        photo_pattern = re.compile(r"^(Photos?|照片)$", re.I)
+        last_error = None
+        for attempt in range(1, 4):
+            try:
+                await page.wait_for_timeout(1500)
+                clicked = False
+                candidates = [
+                    page.get_by_role("tab", name=photo_pattern),
+                    page.get_by_text(photo_pattern, exact=True),
+                    page.locator(
+                        '[role="tab"], button, a, [data-e2e], div, span'
+                    ).filter(has_text=photo_pattern),
+                ]
+                # Keep polling the hydrated DOM for up to 15 seconds.  This
+                # avoids treating the transient white loading shell as a
+                # missing Photo tab.
+                deadline = asyncio.get_running_loop().time() + 15
+                while not clicked and asyncio.get_running_loop().time() < deadline:
+                    for candidate in candidates:
+                        for index in range(await candidate.count()):
+                            try:
+                                item = candidate.nth(index)
+                                if await item.is_visible(timeout=300):
+                                    await item.scroll_into_view_if_needed(timeout=1000)
+                                    await item.click(force=True, timeout=3000)
+                                    clicked = True
+                                    break
+                            except Exception:
+                                continue
+                        if clicked:
+                            break
+                    if clicked:
+                        break
+                    try:
+                        clicked = bool(await page.evaluate(
+                            """
+                            () => {
+                              const names = new Set(["photo", "photos", "照片"]);
+                              const visible = (el) => {
+                                const style = getComputedStyle(el);
+                                const rect = el.getBoundingClientRect();
+                                return style.display !== "none" &&
+                                  style.visibility !== "hidden" &&
+                                  rect.width > 0 && rect.height > 0;
+                              };
+                              const text = (el) => (el.innerText || el.textContent || "")
+                                .replace(/\\s+/g, " ").trim().toLowerCase();
+                              const matches = Array.from(document.querySelectorAll(
+                                'button, [role="tab"], a, [data-e2e], div, span'
+                              )).filter((el) => visible(el) && names.has(text(el)));
+                              matches.sort((a, b) => {
+                                const ar = a.getBoundingClientRect();
+                                const br = b.getBoundingClientRect();
+                                return (ar.width * ar.height) - (br.width * br.height);
+                              });
+                              if (!matches.length) return false;
+                              matches[0].click();
+                              return true;
+                            }
+                            """
+                        ))
+                    except Exception:
+                        clicked = False
+                    if not clicked:
+                        await page.wait_for_timeout(500)
+
+                if not clicked:
+                    raise TimeoutError("TikTok 图文入口未找到 Photos 标签")
+
+                try:
+                    await page.wait_for_url(re.compile(r"[?&]tab=photo"), timeout=10000)
+                except Exception:
+                    pass
+                await page.wait_for_timeout(1200)
+                deadline = asyncio.get_running_loop().time() + 15
+                while asyncio.get_running_loop().time() < deadline:
+                    image_input = page.locator('input[type="file"][accept*="image" i]')
+                    if await image_input.count():
+                        return
+                    # A few Studio builds omit the accept attribute; once the
+                    # photo tab is active, a generic file input is acceptable.
+                    if "tab=photo" in (page.url or "").lower() and await page.locator(
+                        'input[type="file"]'
+                    ).count():
+                        return
+                    await page.wait_for_timeout(400)
+                raise TimeoutError("TikTok 图文文件控件未出现")
+            except Exception as exc:
+                last_error = exc
+                if attempt < 3:
+                    tiktok_logger.info(
+                        "  [-] photo upload controls not ready, retrying page load (%s/3)",
+                        attempt,
+                    )
+                    try:
+                        await page.reload(wait_until="domcontentloaded", timeout=60000)
+                        await page.wait_for_timeout(3000)
+                    except Exception as reload_exc:
+                        last_error = reload_exc
+
+        screenshot = await self.save_debug_screenshot(page, "photo_upload_controls_missing")
+        raise TimeoutError(
+            "TikTok 图文上传控件未加载"
+            + (f"; screenshot={screenshot}" if screenshot else "")
+            + (f"; last_error={last_error}" if last_error else "")
+        )
+
+    async def select_photo_files(self, page):
+        paths = self.image_paths or [self.file_path]
+        input_candidates = [
+            page.locator('input[type="file"][accept*="image" i]'),
+            self.locator_base.locator('input[type="file"][accept*="image" i]'),
+            page.locator('input[type="file"]'),
+        ]
+        last_error = None
+        for candidate in input_candidates:
+            for index in range(await candidate.count()):
+                try:
+                    item = candidate.nth(index)
+                    await item.set_input_files(paths, timeout=30000)
+                    return
+                except Exception as exc:
+                    last_error = exc
+        screenshot = await self.save_debug_screenshot(page, "select_photo_failed")
+        raise TimeoutError(
+            "TikTok 图文图片上传失败"
+            + (f"; screenshot={screenshot}" if screenshot else "")
+            + (f"; last_error={last_error}" if last_error else "")
+        )
+
+    async def wait_for_photo_editor(self, page, timeout_seconds=120):
+        deadline = asyncio.get_running_loop().time() + timeout_seconds
+        while asyncio.get_running_loop().time() < deadline:
+            try:
+                body = await page.locator("body").inner_text(timeout=1500)
+            except Exception:
+                body = ""
+            if ("Add sound" in body or "添加音乐" in body) and (
+                "photo uploaded" in body or "张照片" in body
+            ):
+                return
+            await page.wait_for_timeout(1000)
+        screenshot = await self.save_debug_screenshot(page, "photo_editor_timeout")
+        raise TimeoutError(
+            "TikTok 图文编辑器加载超时"
+            + (f"; screenshot={screenshot}" if screenshot else "")
+        )
+
+    async def fill_photo_metadata(self, page):
+        """Fill TikTok photo title and long description separately."""
+        title_input = page.locator('input[placeholder="Add a catchy title"], input[placeholder*="标题"]').first
+        if await title_input.count() and await title_input.is_visible(timeout=1000):
+            await title_input.fill(self.title.splitlines()[0].strip())
+
+        editor = page.locator('div.public-DraftEditor-content[contenteditable="true"], [contenteditable="true"][role="combobox"]').first
+        if not await editor.count() or not await editor.is_visible(timeout=1500):
+            raise TimeoutError("TikTok 图文详细描述编辑器未找到")
+        await editor.click(force=True)
+        await page.keyboard.press("Control+A")
+        await page.keyboard.press("Delete")
+        if self.description:
+            await page.keyboard.insert_text(self.description)
+        for tag in self.tags:
+            clean_tag = str(tag or "").strip().lstrip("#")
+            if not clean_tag:
+                continue
+            await page.keyboard.press("Enter")
+            await page.keyboard.insert_text("#" + clean_tag)
+            await self._click_first_topic_suggestion(page)
+            await page.keyboard.press("End")
+            await page.keyboard.press("Space")
+
+    async def select_tiktok_music(self, page):
+        from platforms.tiktok.music import select_music_from_source
+
+        evidence = await select_music_from_source(page, self.music)
+        if evidence.get("verified") is not True or evidence.get("music_id") != str(self.music.get("music_id") or "").strip():
+            raise RuntimeError("TikTok 未确认选中原音乐版本，已停止发布，请重新选择背景音乐")
+        self.music = evidence
+        tiktok_logger.info(
+            "  [-] TikTok photo music selected: id={} source={} verification={}",
+            evidence.get("music_id"), evidence.get("source"), evidence.get("verification"),
+        )
+        return evidence
+
     async def wait_for_upload_controls(self, page):
         """Wait until TikTok Studio fully renders upload controls."""
-        select_patterns = [
-            re.compile(r"Select video", re.I),
-            re.compile(r"选择视频"),
-            re.compile(r"选择要上传的视频"),
-            re.compile(r"上传视频"),
-        ]
         last_error = None
 
         for attempt in range(1, 4):
             try:
-                try:
-                    await page.wait_for_load_state("networkidle", timeout=20000)
-                except Exception:
-                    await page.wait_for_load_state("domcontentloaded", timeout=20000)
-                await page.wait_for_timeout(2000)
-
-                for pattern in select_patterns:
-                    try:
-                        locator = self.locator_base.get_by_role("button", name=pattern)
-                        if await locator.count():
-                            for index in range(await locator.count()):
-                                button = locator.nth(index)
-                                if await button.is_visible(timeout=500):
-                                    return
-                    except Exception:
-                        pass
-
-                for text in select_patterns:
-                    try:
-                        locator = page.get_by_text(text)
-                        if await locator.count():
-                            return
-                    except Exception:
-                        pass
-
-                if attempt < 3:
-                    tiktok_logger.info(f"  [-] upload controls not ready, retrying page load ({attempt}/3)")
-                    await page.reload(wait_until="domcontentloaded", timeout=60000)
-                    await page.wait_for_timeout(3000)
-                    continue
+                # The visible upload panel can be server-rendered before the
+                # React file input is hydrated.  Text-only checks are not
+                # sufficient and caused a 90-second false timeout later.
+                await page.wait_for_timeout(1500)
+                await self._wait_for_video_upload_entry(page, timeout_ms=30000)
+                await page.wait_for_timeout(500)
+                video_input_count = await page.locator(
+                    'input[type="file"][accept*="video" i]'
+                ).count()
+                video_button_count = await page.locator("button").filter(
+                    has_text=re.compile(r"^(Select video|选择视频)$", re.I)
+                ).count()
+                if not video_input_count and not video_button_count:
+                    raise RuntimeError("TikTok 文件控件刚加载后消失")
+                return
             except Exception as exc:
                 last_error = exc
+                if attempt < 3:
+                    tiktok_logger.info(
+                        "  [-] upload file input not ready, retrying page load (%s/3)",
+                        attempt,
+                    )
+                    try:
+                        await page.reload(wait_until="domcontentloaded", timeout=60000)
+                        await page.wait_for_timeout(3000)
+                    except Exception as reload_exc:
+                        last_error = reload_exc
 
         screenshot = await self.save_debug_screenshot(page, "upload_controls_not_ready")
         raise TimeoutError(
@@ -1434,7 +1704,7 @@ class TiktokVideo(object):
                 for text in ("Skip", "Done", "Got it", "Close", "Next"):
                     button = page.get_by_role("button", name=re.compile(text, re.I))
                     if await button.count():
-                        await button.first().click(timeout=1000)
+                        await button.first.click(timeout=1000)
                         await page.wait_for_timeout(500)
                         break
                 else:
@@ -1948,6 +2218,8 @@ class TiktokVideo(object):
 
                 tiktok_logger.info("  [-] video publishing")
                 await asyncio.sleep(1)
+            except TaskCancelled:
+                raise
             except Exception as exc:
                 if self.is_terminal_publish_result_error(exc):
                     raise
@@ -2024,11 +2296,17 @@ class TiktokVideo(object):
 
     @staticmethod
     def get_publish_button_horizontal_bounds(viewport_width):
-        """Keep publish clicks inside TikTok Studio's main editor column."""
+        """Return the full viewport range for TikTok Studio publish controls.
+
+        TikTok has moved the primary publish button between the editor column
+        and the left edge of the page.  A fixed editor-column range can hide a
+        real, visible button, so horizontal positioning is intentionally left
+        to the DOM/text/visibility checks below.
+        """
         width = max(float(viewport_width or 1280), 1.0)
         return {
-            "min_x": max(80.0, width * 0.18),
-            "max_x": width * 0.78,
+            "min_x": 0.0,
+            "max_x": width,
         }
 
     async def click_primary_publish_button(self, page):
@@ -2094,6 +2372,7 @@ class TiktokVideo(object):
             )
             await page.mouse.move(button_box["x"], button_box["y"])
             await page.wait_for_timeout(200)
+            begin_publish_submission("点击 TikTok 预约发布前")
             await page.mouse.click(button_box["x"], button_box["y"])
             tiktok_logger.info(
                 f"  [-] TikTok scheduled publish button clicked: {button_box.get('text')} "
@@ -2180,6 +2459,7 @@ class TiktokVideo(object):
         await self.save_debug_screenshot(page, "publish_button_ready")
         await page.mouse.move(button_box["x"], button_box["y"])
         await page.wait_for_timeout(200)
+        begin_publish_submission("点击 TikTok 发布前")
         await page.mouse.click(button_box["x"], button_box["y"])
         tiktok_logger.info(f"  [-] TikTok bottom-left primary publish button clicked by mouse: {button_box.get('text')}")
         return True
@@ -2285,7 +2565,8 @@ class TiktokVideo(object):
         )
         if await video_list_locator.count():
             first_video_obj = await video_list_locator.nth(0).get_attribute('href')
-            video_id = re.search(r'video/(\d+)', first_video_obj).group(1) if first_video_obj else None
+            match = re.search(r'(?:video|photo)/(\d+)', first_video_obj or "")
+            video_id = match.group(1) if match else None
             return video_id
         return None
 

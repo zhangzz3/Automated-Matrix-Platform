@@ -98,8 +98,7 @@ class BilibiliUpload(BasePlatform):
             proxy=proxy,
         )
 
-        loop = asyncio.get_running_loop()
-        upload_ok = await loop.run_in_executor(None, uploader.upload)
+        upload_ok = await asyncio.to_thread(uploader.upload)
         if upload_ok is not True:
             raise RuntimeError("B站上传器未返回明确的成功结果")
         return {"success": True, "message": "上传成功"}

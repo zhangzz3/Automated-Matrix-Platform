@@ -1,5 +1,6 @@
 import { cn } from "@/lib/utils"
 import Image from "next/image"
+import { Instagram } from "lucide-react"
 
 export const PLATFORMS = [
     { key: "douyin", name: "抖音", code: 3, icon: "/douYin.svg", desc: "抖音矩阵多元组合", disabled: false },
@@ -8,6 +9,7 @@ export const PLATFORMS = [
     { key: "xiaohongshu", name: "小红书", code: 1, icon: "/xiaoHongShu.svg", desc: "小红书矩阵多元组合", disabled: false },
     { key: "bilibili", name: "B站", code: 5, icon: "/bilibili.svg", desc: "B站矩阵多元组合", disabled: false },
     { key: "tiktok", name: "TikTok", code: 6, icon: "/Tiktok.svg", desc: "TikTok矩阵多元组合", disabled: false },
+    { key: "instagram", name: "Instagram", code: 7, icon: null, desc: "Instagram 图文和 Reels", disabled: false },
 ] as const
 
 export type PlatformKey = typeof PLATFORMS[number]["key"]
@@ -48,17 +50,17 @@ export function PlatformSelector({ selected, onSelect, available, contentType = 
                             <div className="absolute top-2 right-2 w-2 h-2 rounded-full bg-primary shadow-[0_0_8px_rgba(var(--primary),0.5)]" />
                         )}
                         <div className="w-10 h-10 relative shrink-0 transition-transform group-hover:scale-110">
-                            <Image
+                            {platform.icon ? <Image
                                 src={platform.icon}
                                 alt={platform.name}
                                 fill
                                 className="object-contain"
-                            />
+                            /> : <Instagram aria-hidden="true" className="h-full w-full p-1 text-pink-400" />}
                         </div>
                         <div className="min-w-0">
                             <div className="font-medium text-sm text-white">{platform.name}</div>
                             <div className="text-[10px] text-white/50 truncate">
-                                {contentType === "image" ? "图文发布" : "视频发布"}
+                                {contentType === "image" ? "图文发布" : platform.key === "instagram" ? "发布 Reels" : "视频发布"}
                             </div>
                         </div>
                     </button>

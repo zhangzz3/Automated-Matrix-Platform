@@ -11,6 +11,7 @@ export async function POST(
     const incoming = await request.json().catch(() => ({}))
     const payload: Record<string, any> = {
       account_ids: incoming?.account_ids,
+      instagram_backfill: platform === "instagram" && incoming?.instagram_backfill === true ? true : undefined,
     }
 
     Object.keys(payload).forEach((key) => {

@@ -2140,6 +2140,14 @@ class CommentReplyService:
                     auto_reply_count += replied
                     auto_delete_count += deleted
 
+        interaction_jobs = {"sent": 0, "uncertain": 0, "failed": 0, "skipped": 0}
+        try:
+            from fastapi_app.services.interaction_service import dispatch_pending_jobs
+
+            interaction_jobs = await dispatch_pending_jobs()
+        except Exception as exc:  # pragma: no cover - optional interaction layer
+            logger.warning(f"[CommentReply] unified interaction jobs failed: {exc}")
+
         return {
             "account_id": account_id,
             "platform": "douyin",
@@ -2149,6 +2157,7 @@ class CommentReplyService:
             "level2_count": level2_count,
             "auto_reply_count": auto_reply_count,
             "auto_delete_count": auto_delete_count,
+            "interaction_jobs": interaction_jobs,
             "last_sync_at": now_beijing_iso(),
             "items": synced,
         }
@@ -2184,6 +2193,15 @@ class CommentReplyService:
                 normalized["status"] = "suggested"
 
         saved = self._upsert_comment(normalized)
+        # 统一互动任务只处理没有启用旧版评论自动回复开关的同步轮次，
+        # 避免同一条评论同时被两套规则重复发送。
+        if is_first_level and not auto_reply and not ai_reply and not delete_rule:
+            try:
+                from fastapi_app.services.interaction_service import process_comment_event
+
+                process_comment_event(saved)
+            except Exception as exc:  # pragma: no cover - optional interaction layer
+                logger.warning(f"[CommentReply] unified interaction event failed: {exc}")
         # Matching a rule can suggest deletion; executing it requires both opt-ins.
         if auto_delete and delete_rule and delete_rule.get("auto_delete") and saved.get("status") != "deleted":
             try:
@@ -3154,6 +3172,14 @@ class CommentReplyService:
 
     async def _send_douyin_reply(self, comment: Dict[str, Any], reply_text: str) -> Dict[str, Any]:
         account = self._find_account(comment["account_id"], "douyin")
+        normal_page_response = await self._send_douyin_normal_page_reply(
+            comment,
+            reply_text,
+            account,
+        )
+        if normal_page_response.get("send_attempted") or self._is_douyin_reply_success(normal_page_response):
+            return normal_page_response
+
         creator_response = await self._send_douyin_creator_ui_reply(comment, reply_text, account)
         if self._is_douyin_reply_success(creator_response):
             return creator_response
@@ -3190,6 +3216,122 @@ class CommentReplyService:
                 f"HTTP {response.get('http_status')}。请给该账号配置抖音开放平台评论管理权限后再发送。"
             )
         return response
+
+    async def _send_douyin_normal_page_reply(
+        self,
+        comment: Dict[str, Any],
+        reply_text: str,
+        account: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """Reply through the logged-in www.douyin.com comment panel.
+
+        The keyword worker already calls ``reply_to_comment``.  Keeping this
+        normal-page path inside that sender makes keyword replies use the same
+        visible comment controls as a user, while leaving the creator-center
+        and official API fallbacks available for accounts that cannot render
+        the public video page.
+        """
+        from utils.playwright_provider import async_playwright
+
+        video_id = str(comment.get("video_id") or "").strip()
+        if not video_id:
+            return {
+                "provider": "douyin_web_ui",
+                "reply_method": "normal_page_dom",
+                "http_status": 0,
+                "error": "missing video_id",
+            }
+
+        storage_state = account.get("cookie") or cookie_manager._read_cookie_file(
+            account.get("cookie_file") or ""
+        )
+        if not storage_state:
+            return {
+                "provider": "douyin_web_ui",
+                "reply_method": "normal_page_dom",
+                "http_status": 0,
+                "error": "account storage_state is missing",
+            }
+
+        playwright = await async_playwright().start()
+        browser = context = None
+        send_attempted = False
+        try:
+            browser, context = await self._create_douyin_account_context(
+                playwright, account=account, storage_state=storage_state,
+            )
+            page = await context.new_page()
+            await page.goto(f"https://www.douyin.com/video/{video_id}", wait_until="domcontentloaded")
+            tab = page.get_by_text(re.compile(r"^评论\s*[（(]\d+")).first
+            if await tab.count() or await page.locator('[data-e2e="comment-item"]:visible').count() == 0:
+                try:
+                    await tab.click(timeout=8000)
+                except Exception:
+                    from fastapi_app.api.v1.account_warmup.router import _open_comment_panel
+
+                    if not await _open_comment_panel(page):
+                        raise ValueError("作品评论面板未打开")
+
+            nickname = str(comment.get("commenter_name") or "").strip()
+            original = str(comment.get("comment_text") or "").strip()
+            if not nickname or not original:
+                raise ValueError("缺少目标评论的昵称或正文")
+            rows = page.locator('[data-e2e="comment-item"]:visible')
+            target = rows.filter(has=page.get_by_text(nickname, exact=True)).filter(
+                has=page.get_by_text(original, exact=True)
+            )
+            await target.first.wait_for(state="visible", timeout=6000)
+            if await target.count() != 1:
+                raise ValueError("存在多条相同评论，无法唯一定位")
+            await target.get_by_text("回复", exact=True).click(timeout=5000)
+            await target.get_by_text("回复中", exact=True).wait_for(timeout=4000)
+            editor = page.locator('[contenteditable="true"]:visible')
+            await editor.fill(reply_text)
+            await target.get_by_text("回复中", exact=True).wait_for(timeout=2000)
+            async with page.expect_response(
+                lambda r: r.request.method == "POST" and "/comment/publish" in r.url,
+                timeout=15000,
+            ) as receipt:
+                send_attempted = True
+                await editor.press("Enter")
+            response = await receipt.value
+            data = await response.json()
+            posted = data.get("comment") or {}
+            if (response.status != 200 or data.get("status_code") != 0
+                    or str(posted.get("reply_id")) != str(comment["comment_id"])
+                    or posted.get("text") != reply_text or not posted.get("cid")):
+                raise ValueError("平台回执未确认目标评论及回复正文")
+            return {
+                "provider": "douyin_web_ui", "reply_method": "normal_page_dom",
+                "http_status": response.status, "status_code": 0, "verified": True,
+                "reply_id": str(posted["cid"]), "parent_id": str(posted["reply_id"]),
+            }
+        except Exception as exc:
+            dom_error = str(exc)
+        finally:
+            if context is not None:
+                try:
+                    await context.close()
+                except Exception:
+                    pass
+            if browser is not None:
+                try:
+                    await browser.close()
+                except Exception:
+                    pass
+            try:
+                await playwright.stop()
+            except Exception:
+                pass
+
+        return {
+            "provider": "douyin_web_ui",
+            "reply_method": "normal_page_dom",
+            "http_status": 0,
+            "verified": False,
+            "send_attempted": send_attempted,
+            "error": dom_error or "normal page DOM reply failed",
+        }
 
     async def _delete_douyin_comment(self, comment: Dict[str, Any]) -> Dict[str, Any]:
         account = self._find_account(comment["account_id"], "douyin")
@@ -3449,42 +3591,53 @@ class CommentReplyService:
             try:
                 await self._open_douyin_creator_comment_page(page)
                 await page.wait_for_timeout(12000)
-                browser_api_response = await self._send_douyin_creator_browser_api_reply(page, comment, reply_text)
-                if self._is_douyin_reply_success(browser_api_response):
-                    return browser_api_response
+
+                dom_error = ""
                 await self._select_douyin_creator_comment_video(page, comment)
-                comment_block = await self._locate_douyin_creator_comment(page, comment)
                 try:
-                    existing_text = await comment_block.inner_text(timeout=5000)
-                    if reply_text in existing_text and "作者" in existing_text:
-                        return {
-                            "provider": "douyin_creator_ui",
-                            "http_status": 200,
-                            "status_code": 0,
-                            "reply_method": "creator_ui",
-                            "already_replied": True,
-                            "message": "creator UI already shows this reply text",
-                        }
-                except Exception:
-                    pass
-                await comment_block.locator(".item-M3fSkJ").filter(has_text="回复").click(timeout=10000)
-                await page.wait_for_timeout(800)
-                editor = comment_block.locator('[contenteditable="true"][placeholder^="回复"]').first
-                await editor.click(timeout=10000)
-                await page.keyboard.type(reply_text, delay=60)
-                await page.wait_for_timeout(500)
-                send_buttons = comment_block.locator("text=发送")
-                send_count = await send_buttons.count()
-                if send_count <= 0:
-                    raise ValueError("creator reply send button not found")
-                await send_buttons.nth(send_count - 1).click(timeout=10000)
-                send_clicked = True
-                try:
-                    await page.wait_for_timeout(8000)
-                except Exception as exc:
-                    if self._is_target_closed_error(exc):
-                        raise RuntimeError("已点击发送，但浏览器随后关闭，未能确认平台回复结果") from exc
-                    raise
+                    comment_block = await self._locate_douyin_creator_comment(
+                        page,
+                        comment,
+                        scroll_to_match=True,
+                    )
+                    if await self._creator_reply_is_visible(comment_block, reply_text):
+                        return self._creator_dom_success(
+                            reply_text,
+                            already_replied=True,
+                            message="creator UI already shows this reply text",
+                        )
+
+                    await self._click_creator_reply_button(comment_block)
+                    await page.wait_for_timeout(800)
+                    editor = await self._find_creator_reply_editor(comment_block)
+                    await self._fill_creator_reply_editor(editor, reply_text, page)
+                    await page.wait_for_timeout(500)
+                    await self._click_creator_send_button(comment_block, page)
+                    send_clicked = True
+                    dom_result = await self._verify_creator_dom_reply(
+                        page,
+                        comment,
+                        reply_text,
+                        comment_block,
+                    )
+                    if self._is_douyin_reply_success(dom_result):
+                        return dom_result
+                    dom_error = str(dom_result.get("error") or "评论区未确认回复")
+                except Exception as exc:  # noqa: BLE001
+                    dom_error = str(exc)
+
+                # DOM is the primary path. The page-owned API is retained as a
+                # bounded fallback for layouts where the comment is rendered but
+                # the reply controls are temporarily unavailable.
+                browser_api_response = await self._send_douyin_creator_browser_api_reply(
+                    page,
+                    comment,
+                    reply_text,
+                )
+                if self._is_douyin_reply_success(browser_api_response):
+                    browser_api_response.setdefault("dom_error", dom_error)
+                    return browser_api_response
+                browser_api_error = str(browser_api_response.get("error") or "")
             finally:
                 try:
                     if account.get("cookie_file"):
@@ -3513,12 +3666,17 @@ class CommentReplyService:
             payload = data if isinstance(data, dict) else {"raw": data}
             payload.setdefault("provider", "douyin_creator_ui")
             payload.setdefault("http_status", publish_event.get("status"))
-            payload.setdefault("reply_method", "creator_ui")
+            payload.setdefault("reply_method", "creator_dom")
             return payload
         return {
             "provider": "douyin_creator_ui",
             "http_status": 0,
-            "error": "未捕获到与当前作品、评论和回复文字匹配的成功响应",
+            "reply_method": "creator_dom",
+            "error": (
+                "评论 DOM 回复未确认，且页面接口回退失败"
+                + (f"：{dom_error}" if dom_error else "")
+                + (f"；{browser_api_error}" if browser_api_error else "")
+            ),
             "send_clicked": send_clicked,
         }
 
@@ -3691,19 +3849,243 @@ class CommentReplyService:
                 return ""
         return parsed.strftime("发布于%Y年%m月%d日 %H:%M")
 
-    async def _locate_douyin_creator_comment(self, page: Any, comment: Dict[str, Any]) -> Any:
-        commenter = str(comment.get("commenter_name") or "").strip()
-        text = str(comment.get("comment_text") or "").strip()
-        blocks = page.locator(".container-sXKyMs")
-        locator = blocks
-        if commenter:
-            locator = locator.filter(has_text=commenter)
-        if text:
-            locator = locator.filter(has_text=text)
-        count = await locator.count()
-        if count <= 0:
-            raise ValueError(f"creator comment not found: commenter={commenter}, text={text}")
-        return locator.first
+    @staticmethod
+    def _normalize_comment_match_text(value: Any) -> str:
+        return re.sub(r"\s+", " ", str(value or "").replace("\u200b", "")).strip().casefold()
+
+    async def _creator_reply_is_visible(self, comment_block: Any, reply_text: str) -> bool:
+        try:
+            block_text = await comment_block.inner_text(timeout=3000)
+        except TypeError:
+            block_text = await comment_block.inner_text()
+        except Exception:
+            return False
+        normalized_block = str(block_text or "")
+        return (
+            str(reply_text or "").strip() in normalized_block
+            and ("作者" in normalized_block or "回复" in normalized_block)
+        )
+
+    async def _click_creator_reply_button(self, comment_block: Any) -> None:
+        for selector in (".item-M3fSkJ", '[role="button"]', "button"):
+            controls = comment_block.locator(selector)
+            try:
+                count = await controls.count()
+            except Exception:
+                continue
+            for index in range(int(count)):
+                control = controls.nth(index)
+                try:
+                    label = str(await control.inner_text(timeout=1500) or "").strip()
+                except Exception:
+                    continue
+                if label == "回复" or ("回复" in label and "回复内容" not in label):
+                    await control.click(timeout=10000)
+                    return
+        try:
+            await comment_block.get_by_text("回复", exact=True).click(timeout=10000)
+            return
+        except Exception as exc:
+            raise ValueError("creator reply button not found") from exc
+
+    async def _find_creator_reply_editor(self, comment_block: Any) -> Any:
+        for selector in (
+            '[contenteditable="true"][placeholder^="回复"]',
+            '[contenteditable="true"]',
+            'textarea[placeholder*="回复"]',
+        ):
+            editor = comment_block.locator(selector).first
+            try:
+                if await editor.count() > 0:
+                    return editor
+            except Exception:
+                continue
+        raise ValueError("creator reply editor not found")
+
+    async def _fill_creator_reply_editor(self, editor: Any, reply_text: str, page: Any) -> None:
+        try:
+            await editor.fill(reply_text)
+            return
+        except Exception:
+            await editor.click(timeout=10000)
+            await page.keyboard.type(reply_text, delay=60)
+
+    async def _click_creator_send_button(self, comment_block: Any, page: Any) -> None:
+        for selector in ('button', '[role="button"]', "text=发送"):
+            buttons = comment_block.locator(selector)
+            try:
+                count = await buttons.count()
+            except Exception:
+                continue
+            for index in range(int(count) - 1, -1, -1):
+                button = buttons.nth(index)
+                try:
+                    label = str(await button.inner_text(timeout=1500) or "").strip()
+                except Exception:
+                    continue
+                if label == "发送" or "发送" in label:
+                    await button.click(timeout=10000)
+                    return
+        try:
+            await page.get_by_role("button", name="发送", exact=True).click(timeout=10000)
+            return
+        except Exception as exc:
+            raise ValueError("creator reply send button not found") from exc
+
+    @staticmethod
+    def _creator_dom_success(
+        reply_text: str,
+        *,
+        already_replied: bool = False,
+        message: str = "creator DOM reply confirmed",
+    ) -> Dict[str, Any]:
+        return {
+            "provider": "douyin_creator_ui",
+            "http_status": 200,
+            "status_code": 0,
+            "reply_method": "creator_dom",
+            "verified": True,
+            "already_replied": already_replied,
+            "content": reply_text,
+            "message": message,
+        }
+
+    async def _verify_creator_dom_reply(
+        self,
+        page: Any,
+        comment: Dict[str, Any],
+        reply_text: str,
+        comment_block: Any,
+    ) -> Dict[str, Any]:
+        for _ in range(12):
+            if await self._creator_reply_is_visible(comment_block, reply_text):
+                return self._creator_dom_success(reply_text)
+
+            try:
+                fresh_block = await self._locate_douyin_creator_comment(
+                    page,
+                    comment,
+                    scroll_to_match=False,
+                )
+                comment_block = fresh_block
+                if await self._creator_reply_is_visible(comment_block, reply_text):
+                    return self._creator_dom_success(reply_text)
+            except Exception:
+                pass
+            await page.wait_for_timeout(1000)
+
+        return {
+            "provider": "douyin_creator_ui",
+            "http_status": 0,
+            "reply_method": "creator_dom",
+            "verified": False,
+            "error": "已点击发送，但评论区未确认回复内容",
+        }
+
+    async def _locate_douyin_creator_comment(
+        self,
+        page: Any,
+        comment: Dict[str, Any],
+        *,
+        scroll_to_match: bool = True,
+    ) -> Any:
+        target_comment_id = str(comment.get("comment_id") or "").strip()
+        target_commenter_id = str(comment.get("commenter_id") or "").strip()
+        target_commenter = self._normalize_comment_match_text(comment.get("commenter_name"))
+        target_text = self._normalize_comment_match_text(comment.get("comment_text"))
+        selectors = (
+            '[data-comment-id]',
+            '[data-cid]',
+            '[data-e2e="comment-item"]',
+            '[class*="comment-item"]',
+            ".container-sXKyMs",
+            '[data-e2e*="comment"]',
+        )
+        rounds = 13 if scroll_to_match else 1
+
+        for round_index in range(rounds):
+            for selector in selectors:
+                blocks = page.locator(selector)
+                try:
+                    count = min(int(await blocks.count()), 200)
+                except Exception:
+                    continue
+                if count <= 0:
+                    continue
+
+                try:
+                    metadata = await blocks.evaluate_all(
+                        """
+                        (nodes) => nodes.map((el, index) => {
+                            const values = [];
+                            const collect = (node) => {
+                                if (!node) return;
+                                for (const name of [
+                                    'data-comment-id', 'data-cid', 'data-id',
+                                    'data-user-id', 'data-sec-uid', 'data-uid'
+                                ]) {
+                                    const value = node.getAttribute(name);
+                                    if (value) values.push(String(value));
+                                }
+                            };
+                            collect(el);
+                            el.querySelectorAll('[data-comment-id], [data-cid], [data-user-id], [data-sec-uid], [data-uid]')
+                                .forEach(collect);
+                            return {
+                                index,
+                                text: String(el.innerText || el.textContent || ''),
+                                values,
+                            };
+                        })
+                        """
+                    )
+                except Exception:
+                    metadata = []
+
+                best_index = None
+                best_score = 0
+                for item in metadata if isinstance(metadata, list) else []:
+                    if not isinstance(item, dict):
+                        continue
+                    values = {str(value).strip() for value in item.get("values") or [] if str(value).strip()}
+                    node_text = self._normalize_comment_match_text(item.get("text"))
+                    score = 0
+                    if target_comment_id and target_comment_id in values:
+                        score += 1000
+                    if target_commenter_id and target_commenter_id in values:
+                        score += 500
+                    if target_text and target_text in node_text:
+                        score += 100
+                    if target_commenter and target_commenter in node_text:
+                        score += 40
+                    if score > best_score:
+                        best_index = int(item.get("index") or 0)
+                        best_score = score
+                if best_index is not None and best_score > 0:
+                    result = blocks.nth(best_index)
+                    try:
+                        await result.scroll_into_view_if_needed(timeout=3000)
+                    except Exception:
+                        pass
+                    return result
+
+            if round_index + 1 >= rounds:
+                break
+            try:
+                await page.mouse.wheel(0, 900)
+            except Exception:
+                try:
+                    await page.keyboard.press("PageDown")
+                except Exception:
+                    pass
+            await page.wait_for_timeout(350)
+
+        raise ValueError(
+            "COMMENT_NOT_VISIBLE: creator comment not found "
+            f"comment_id={target_comment_id or '-'}, "
+            f"commenter={comment.get('commenter_name') or '-'}, "
+            f"text={comment.get('comment_text') or '-'}"
+        )
 
     def _pick_douyin_creator_publish_event(
         self,

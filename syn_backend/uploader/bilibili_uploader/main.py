@@ -7,6 +7,7 @@ from biliup.plugins.bili_webup import BiliBili, Data
 from biliup.plugins import bili_webup as bili_webup_module
 
 from utils.log import bilibili_logger
+from myUtils.cancellation import begin_publish_submission
 from .cookie_refresher import refresh_bilibili_cookies, to_biliup_cookie_format
 
 
@@ -184,6 +185,7 @@ class BilibiliUploader(object):
                     self.data.append(video_part)
 
                     # 提交视频
+                    begin_publish_submission("提交 B 站投稿前")
                     ret = bili.submit()
                     if ret.get('code') == 0:
                         bilibili_logger.success(f'[+] {self.file.name}上传 成功')

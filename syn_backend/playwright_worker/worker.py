@@ -18,12 +18,15 @@ import traceback
 import json
 import ipaddress
 import re
+from contextlib import AsyncExitStack, asynccontextmanager
+from dataclasses import dataclass
 from datetime import datetime, timezone
+from hashlib import sha256
 from urllib.parse import urlparse, parse_qs
 from pathlib import Path
 from typing import Dict, Any
 from loguru import logger
-from fastapi import FastAPI
+from fastapi import Body, FastAPI
 from pydantic import BaseModel, Field
 from fastapi.responses import JSONResponse
 import uvicorn
@@ -250,6 +253,7 @@ from app_new.platforms.kuaishou import KuaishouAdapter
 from app_new.platforms.xiaohongshu import XiaohongshuAdapter
 from app_new.platforms.bilibili import BilibiliAdapter
 from app_new.platforms.tiktok import TikTokAdapter
+from app_new.platforms.instagram import INSTAGRAM_HOME_URL, InstagramAdapter, inspect_instagram_session
 from app_new.platforms.base import LoginStatus
 
 # 创建 FastAPI 应用
@@ -291,6 +295,7 @@ PLATFORM_ADAPTERS = {
     "bilibili": BilibiliAdapter,
     "tiktok": TikTokAdapter,
     "tk": TikTokAdapter,
+    "instagram": InstagramAdapter,
 }
 
 
@@ -330,6 +335,14 @@ class DouyinMusicListRequest(BaseModel):
     limit: int = Field(default=20, ge=1, le=50)
 
 
+class TikTokMusicListRequest(BaseModel):
+    storage_state: Dict[str, Any] = Field(default_factory=dict, description="TikTok账号 storage_state")
+    account_id: str | None = Field(default=None, description="账号ID")
+    image_paths: list[str] = Field(default_factory=list, description="用于建立图文编辑上下文的图片路径")
+    source: str = Field(default="all", description="recommend/fav/recent/all")
+    limit: int = Field(default=20, ge=1, le=50)
+
+
 class CreatorSecUidRequest(BaseModel):
     platform: str = Field(..., description="platform name (douyin only)")
     storage_state: Dict[str, Any] = Field(..., description="Playwright storage_state JSON")
@@ -348,6 +361,7 @@ _PLATFORM_PROFILE_URL = {
     "bilibili": "https://member.bilibili.com/platform/home",
     "tiktok": "https://www.tiktok.com/tiktokstudio/content",
     "tk": "https://www.tiktok.com/tiktokstudio/content",
+    "instagram": INSTAGRAM_HOME_URL,
 }
 
 _CHANNELS_LOGIN_TEXT_MARKERS = (
@@ -511,8 +525,10 @@ _ACCOUNT_VIDEO_DOMAINS = {
     "bilibili": ("bilibili.com",),
     "channels": ("channels.weixin.qq.com",),
     "tiktok": ("tiktok.com",),
+    "instagram": ("instagram.com",),
 }
 _ACCOUNT_VIDEO_AUTH_COOKIES = {
+    "instagram": {"sessionid"},
     "douyin": {"sessionid", "sessionid_ss", "sid_guard", "uid_tt", "uid_tt_ss"},
     "kuaishou": {
         "passtoken",
@@ -537,6 +553,7 @@ _ACCOUNT_VIDEO_LOGIN_TEXT = {
     "bilibili": ("密码登录", "短信登录", "扫码登录", "请先登录"),
 }
 _ACCOUNT_VIDEO_CONTENT_SELECTORS = {
+    "instagram": ("article", "video", "main img"),
     "douyin": ("video", "[data-e2e*='video']", "#root"),
     "kuaishou": ("video", "[class*='work']", "#app"),
     "xiaohongshu": ("video", ".note-detail-mask", ".note-container", ".note-content", ".interaction-container", "#app"),
@@ -558,6 +575,8 @@ def _account_video_host_matches(platform: str, host: str) -> bool:
 
 
 def _account_video_path_matches(platform: str, path: str) -> bool:
+    if platform == "instagram":
+        return bool(re.fullmatch(r"/(?:[A-Za-z0-9_.]{1,30}/)?(?:p|reels?)/[A-Za-z0-9_-]+/?", path))
     normalized_path = str(path or "/").lower()
     allowed_prefixes = {
         "douyin": ("/video/", "/note/", "/creator-micro/content/manage"),
@@ -838,6 +857,21 @@ def _normalize_bilibili_storage_state(storage_state: Any) -> Dict[str, Any]:
     return {"cookies": cookies, "origins": []}
 
 
+async def _classify_instagram_login_state(page, context, navigation_status: int) -> tuple[str, str]:
+    if navigation_status and not 200 <= navigation_status < 400:
+        return "error", f"Instagram 页面返回 HTTP {navigation_status}"
+    for _ in range(10):
+        status, _user_info = await inspect_instagram_session(page, context)
+        if status == "logged_in":
+            return "logged_in", "Instagram 登录状态已确认"
+        if status == "login_required":
+            return "session_expired", "Instagram 登录状态已失效，请重新登录"
+        if status == "verification":
+            return "error", "Instagram 需要人工安全验证，请重新打开登录窗口"
+        await asyncio.sleep(0.5)
+    return "error", "Instagram 未显示已登录的账号界面"
+
+
 _CREATOR_LOGIN_TEXT = {
     "kuaishou": (
         "登录即可享受", "登录后查看更多", "扫码登录", "验证码登录", "请先登录", "快手号登录",
@@ -961,6 +995,8 @@ async def _classify_account_video_state(
         return "error", "目标地址不是受支持的平台视频或作品管理页面"
     if not _account_video_path_matches(platform, final_path):
         return "error", "浏览器没有停留在目标视频或作品管理页面"
+    if platform == "instagram" and target_path.rstrip("/").split("/")[-1] != final_path.rstrip("/").split("/")[-1]:
+        return "error", "Instagram 跳转到了其他作品"
 
     try:
         cookies = await context.cookies()
@@ -1327,6 +1363,8 @@ async def open_creator_center(req: OpenCreatorCenterRequest):
                 profile_url,
                 navigation_status,
             )
+        elif platform_code == "instagram":
+            login_state, login_reason = await _classify_instagram_login_state(page, context, navigation_status)
         else:
             login_state, login_reason = "not_checked", ""
 
@@ -1734,6 +1772,7 @@ async def _check_single_account_login_worker(account_id: str, platform: str, coo
         "bilibili": "https://member.bilibili.com/platform/home",
         "tiktok": "https://www.tiktok.com/tiktokstudio/content",
         "tk": "https://www.tiktok.com/tiktokstudio/content",
+        "instagram": INSTAGRAM_HOME_URL,
     }
 
     creator_url = creator_urls.get(platform)
@@ -1779,6 +1818,7 @@ async def _check_single_account_login_worker(account_id: str, platform: str, coo
             headless=True,
             storage_state=storage_state,
             force_ephemeral=True,
+            disable_proxy=platform == "instagram" and bool(network.get("disable_proxy")),
             ignore_policy_proxy=bool(network.get("proxy")),
             launch_kwargs=launch_kwargs,
         )
@@ -1811,6 +1851,8 @@ async def _check_single_account_login_worker(account_id: str, platform: str, coo
                 login_state, reason = await _classify_tiktok_login_state(
                     page, context, creator_url, navigation_status
                 )
+            elif platform == "instagram":
+                login_state, reason = await _classify_instagram_login_state(page, context, navigation_status)
             else:
                 login_state, reason = await _classify_creator_login_state(
                     platform, page, context, creator_url, navigation_status
@@ -2110,6 +2152,7 @@ async def generate_qrcode(
     account_id: str,
     headless: bool | None = None,
     proxy_json: str | None = None,
+    proxy_data: dict[str, str] | None = Body(default=None),
 ):
     """
     生成登录二维码
@@ -2132,13 +2175,13 @@ async def generate_qrcode(
 
         if headless is None:
             headless = _env_bool("PLAYWRIGHT_HEADLESS", True)
-        if platform.lower() in {"douyin", "tiktok", "tk", "tencent", "channels", "kuaishou"} and headless:
+        if platform.lower() in {"douyin", "tiktok", "tk", "tencent", "channels", "kuaishou", "instagram"} and headless:
             logger.info(f"[Worker] Forcing visible browser for {platform} QR login")
             headless = False
 
         proxy = None
-        if proxy_json:
-            parsed_proxy = json.loads(proxy_json)
+        if proxy_json or isinstance(proxy_data, dict):
+            parsed_proxy = proxy_data if isinstance(proxy_data, dict) else json.loads(proxy_json)
             if not isinstance(parsed_proxy, dict) or not str(parsed_proxy.get("server") or "").strip():
                 raise ValueError("登录代理配置无效")
             proxy = {
@@ -2249,6 +2292,164 @@ async def list_douyin_music(req: DouyinMusicListRequest):
         if pw:
             with contextlib.suppress(Exception):
                 await pw.stop()
+
+
+@asynccontextmanager
+async def _open_tiktok_music_editor(req: TikTokMusicListRequest, image_paths: list[str], network: dict):
+    from utils.playwright_provider import async_playwright
+    from myUtils.playwright_context_factory import create_context_with_policy
+    from platforms.tiktok.music import prepare_photo_editor
+
+    pw = browser = context = None
+    try:
+        pw = await async_playwright().start()
+        launch_kwargs: Dict[str, Any] = {"args": ["--no-sandbox"]}
+        if network.get("proxy"):
+            launch_kwargs["proxy"] = network["proxy"]
+        browser, context, _, _ = await create_context_with_policy(
+            pw,
+            platform="tiktok",
+            account_id=req.account_id,
+            headless=True,
+            storage_state=req.storage_state,
+            force_ephemeral=True,
+            disable_proxy=bool(network.get("disable_proxy", not network.get("proxy"))) and not network.get("proxy"),
+            ignore_policy_proxy=bool(network.get("proxy")),
+            enable_fingerprint_init_script=False,
+            enable_stealth_init_script=False,
+            launch_kwargs=launch_kwargs,
+        )
+        page = await context.new_page()
+        await prepare_photo_editor(page, image_paths)
+        yield page
+    finally:
+        if context:
+            with contextlib.suppress(Exception):
+                await context.close()
+        if browser:
+            with contextlib.suppress(Exception):
+                await browser.close()
+        if pw:
+            with contextlib.suppress(Exception):
+                await pw.stop()
+
+
+@dataclass
+class _TikTokMusicEditor:
+    account_key: bytes
+    photos: tuple[tuple[str, int, int], ...]
+    page: Any
+    resources: AsyncExitStack
+    expires_at: float
+
+
+_TIKTOK_MUSIC_EDITOR_IDLE_SECONDS = 180
+_tiktok_music_editor: _TikTokMusicEditor | None = None
+_tiktok_music_editor_lock = asyncio.Lock()
+
+
+async def _close_tiktok_music_editor() -> None:
+    global _tiktok_music_editor
+    editor, _tiktok_music_editor = _tiktok_music_editor, None
+    if editor is not None:
+        closing = asyncio.create_task(editor.resources.aclose())
+        try:
+            await asyncio.shield(closing)
+        except asyncio.CancelledError:
+            await closing
+            raise
+
+
+async def _read_tiktok_music(req: TikTokMusicListRequest, source: str, image_paths: list[str], network: dict):
+    from myUtils.fingerprint_policy import get_fingerprint_policy
+    from platforms.tiktok.music import close_music_picker, read_music_list
+
+    global _tiktok_music_editor
+    # Concurrent reads use separate pages so switching tabs cannot disrupt an ongoing read.
+    if not req.account_id or _tiktok_music_editor_lock.locked():
+        async with _open_tiktok_music_editor(req, image_paths, network) as page:
+            return await read_music_list(page, source, req.limit), False
+
+    policy = get_fingerprint_policy(req.account_id, "tiktok")
+    settings = json.dumps([req.account_id, req.storage_state, network, policy], sort_keys=True)
+    account_key = sha256(settings.encode()).digest()
+    photo_metadata = []
+    for path in image_paths:
+        stat = Path(path).stat()
+        photo_metadata.append((path, stat.st_mtime_ns, stat.st_size))
+    photos = tuple(photo_metadata)
+    loop = asyncio.get_running_loop()
+
+    async with _tiktok_music_editor_lock:
+        editor = _tiktok_music_editor
+        if (
+            editor is not None and editor.expires_at > loop.time() and editor.account_key == account_key
+            and (not photos or editor.photos == photos) and not editor.page.is_closed()
+        ):
+            try:
+                data = await read_music_list(editor.page, source, req.limit, fresh_response_timeout=8)
+                reusable = await close_music_picker(editor.page)
+            except asyncio.CancelledError:
+                await _close_tiktok_music_editor()
+                raise
+            except Exception as exc:
+                logger.info("[Worker] TikTok music editor refresh retry ({}).", type(exc).__name__)
+            else:
+                if reusable:
+                    editor.expires_at = loop.time() + _TIKTOK_MUSIC_EDITOR_IDLE_SECONDS
+                else:
+                    await _close_tiktok_music_editor()
+                return data, True
+
+        await _close_tiktok_music_editor()
+        async with AsyncExitStack() as resources:
+            page = await resources.enter_async_context(_open_tiktok_music_editor(req, image_paths, network))
+            data = await read_music_list(page, source, req.limit)
+            if await close_music_picker(page):
+                _tiktok_music_editor = _TikTokMusicEditor(
+                    account_key, photos, page, resources.pop_all(), loop.time() + _TIKTOK_MUSIC_EDITOR_IDLE_SECONDS,
+                )
+            return data, False
+
+
+@app.post("/tiktok/music/list")
+async def list_tiktok_music(req: TikTokMusicListRequest):
+    """Read the account's music in a temporary editor and reuse a ready editor briefly."""
+    if not req.storage_state:
+        return JSONResponse(status_code=400, content={"success": False, "error": "缺少 TikTok 账号登录态"})
+
+    source = str(req.source or "all").strip().lower()
+    if source not in {"recommend", "fav", "recent", "all"}:
+        return JSONResponse(status_code=400, content={"success": False, "error": "不支持的 TikTok 音乐分类"})
+
+    from myUtils.account_network import resolve_account_network
+    from platforms.path_utils import resolve_video_file
+
+    image_paths = []
+    if source in {"all", "recommend"}:
+        image_paths = [str(resolve_video_file(path)) for path in req.image_paths if str(path or "").strip()]
+        if not image_paths:
+            return JSONResponse(status_code=400, content={"success": False, "error": "缺少 TikTok 图文图片素材"})
+        missing = [path for path in image_paths if not Path(path).is_file()]
+        if missing:
+            return JSONResponse(status_code=400, content={
+                "success": False,
+                "error": f"TikTok 图文图片文件不存在: {missing[:3]}",
+            })
+
+    clock = asyncio.get_running_loop()
+    started = clock.time()
+    try:
+        network = resolve_account_network(req.account_id, platform="tiktok")
+        data, reused = await _read_tiktok_music(req, source, image_paths, network)
+        logger.info(
+            "[Worker] TikTok music source={} editor_reused={} songs={} elapsed_ms={}",
+            source, reused, data["total"], round((clock.time() - started) * 1000),
+        )
+        return {"success": True, "data": data}
+    except Exception as exc:
+        logger.error(f"[Worker] TikTok music list failed: {exc}", exc_info=True)
+        return JSONResponse(status_code=500, content={"success": False, "error": "读取 TikTok 音乐失败，请查看服务日志"})
 
 
 @app.get("/qrcode/status/{session_id}")
@@ -2458,6 +2659,10 @@ async def startup_event():
                     finally:
                         async with sessions_lock:
                             sessions.pop(sid, None)
+                if not _tiktok_music_editor_lock.locked():
+                    async with _tiktok_music_editor_lock:
+                        if _tiktok_music_editor is not None and _tiktok_music_editor.expires_at <= now:
+                            await _close_tiktok_music_editor()
                 await asyncio.sleep(15)
             except asyncio.CancelledError:
                 raise
@@ -2480,6 +2685,9 @@ async def shutdown_event():
         with contextlib.suppress(asyncio.CancelledError):
             await _cleanup_task
         _cleanup_task = None
+
+    async with _tiktok_music_editor_lock:
+        await _close_tiktok_music_editor()
 
     async with sessions_lock:
         items = list(sessions.items())

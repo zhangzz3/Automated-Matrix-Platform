@@ -14,6 +14,7 @@ from typing import List, Dict, Optional
 import json
 
 from myUtils.exceptions import CaptchaRequiredException, AccountBlockedException
+from myUtils.cancellation import publish_submitted, publish_task_id, raise_if_cancelled
 from myUtils.cookie_manager import cookie_manager
 from loguru import logger
 from platforms.registry import get_uploader_by_platform_code
@@ -50,7 +51,7 @@ class BatchPublishService:
         """Backward-compatible proxy accessor backed by the strict network resolver."""
         return self._resolve_account_network(account_id).get("proxy")
 
-    async def handle_single_publish(self, data: Dict) -> Dict:
+    async def handle_single_publish(self, data: Dict, *, task_id=None) -> Dict:
         """处理单个发布任务"""
         platform = data.get('platform')
         account_id = data.get('account_id')
@@ -80,6 +81,9 @@ class BatchPublishService:
         logger.info(f"   描述: {description}")
         logger.info(f"   标签: {tags}")
         logger.info(f"   视频: {video_path}")
+
+        # 检查点①：任务刚开始，用户已取消则直接停止（浏览器都不会打开）
+        raise_if_cancelled(task_id, stage="发布任务启动前")
 
         # 检查必需字段是否为 None
         if content_type == "image":
@@ -174,7 +178,22 @@ class BatchPublishService:
                     raise FileNotFoundError(f"视频文件不存在: {video_path}") from e
                 upload_kwargs["file_path"] = video_path
 
-            result = await uploader.upload(**upload_kwargs)
+            # 始终透传 task_id：上传器需要在点击发布前检查取消标记
+            if task_id:
+                upload_kwargs.update(task_id=task_id, task_data=data, account=account_info)
+            elif platform == 7:
+                upload_kwargs.update(task_data=data, account=account_info)
+
+            # 检查点②：即将启动浏览器，用户已取消则不再打开
+            raise_if_cancelled(task_id, stage="启动浏览器上传前")
+
+            cancellation_context = publish_task_id.set(task_id)
+            submission_context = publish_submitted.set(False)
+            try:
+                result = await uploader.upload(**upload_kwargs)
+            finally:
+                publish_submitted.reset(submission_context)
+                publish_task_id.reset(cancellation_context)
 
             # 检查结果中是否包含验证码标识
             if result is None:
@@ -186,11 +205,14 @@ class BatchPublishService:
                 logger.warning(f"[Publish] 检测到验证码: {account_id} @ platform_{platform}")
                 # 标记账号状态为需要验证
                 cookie_manager.update_account(account_id, status='needs_verification')
-                raise CaptchaRequiredException(
+                error = CaptchaRequiredException(
                     message=result.get('error', '需要人工处理验证码'),
                     account_id=account_id,
                     platform=platform
                 )
+                if result.get("diagnostic"):
+                    error.diagnostic = result["diagnostic"]
+                raise error
 
             # 检查账号是否被封禁
             if result.get('account_blocked'):
@@ -201,6 +223,8 @@ class BatchPublishService:
                     platform=platform
                 )
 
+            if platform == 7 and result.get("status") == "pending_confirmation":
+                return result
             if result.get('success') is True:
                 logger.info(f"[Publish] 发布成功: {account_id} @ platform_{platform}")
                 # 更新账号状态为正常

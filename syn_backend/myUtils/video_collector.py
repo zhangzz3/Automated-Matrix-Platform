@@ -45,6 +45,8 @@ from myUtils.analytics_db import (
     build_platform_video_url,
     ensure_analytics_schema,
     upsert_video_analytics_by_key,
+    read_instagram_history_progress,
+    save_instagram_history_progress,
 )
 from myUtils.functional_route_manager import functional_route_manager
 from myUtils.cookie_manager import cookie_manager
@@ -3336,6 +3338,7 @@ class VideoDataCollector:
         self,
         account_ids: Optional[List[str]] = None,
         platform_filter: Optional[str] = None,
+        instagram_backfill: bool = False,
     ) -> Dict[str, Any]:
         """Collect videos for all valid accounts, optionally filtered."""
         from myUtils.cookie_manager import cookie_manager
@@ -3411,6 +3414,35 @@ class VideoDataCollector:
                         result = await self.collect_channels_data(cookie_file, account_id)
                 elif platform == "tiktok":
                     result = await self.collect_tiktok_data(cookie_file, account_id)
+                elif platform == "instagram":
+                    from platforms.instagram.analytics import read_instagram_analytics
+
+                    try:
+                        checkpoint = read_instagram_history_progress(DB_PATH, account_id) if instagram_backfill else None
+                        progress = json.loads(checkpoint) if checkpoint is not None else None
+                        videos, complete = await read_instagram_analytics(account, backfill_progress=progress)
+                        for video in videos:
+                            data = {
+                                **dict.fromkeys(("play_count", "like_count", "comment_count", "collect_count", "share_count")),
+                                **video,
+                                "account_id": account_id,
+                                "title": video.get("title") or "Instagram 作品",
+                            }
+                            upsert_video_analytics_by_key(
+                                DB_PATH, platform="instagram", video_id=video["video_id"], data=data,
+                                snapshot_day=now_beijing_naive().date().isoformat(),
+                            )
+                        if progress is not None:
+                            save_instagram_history_progress(DB_PATH, account_id, checkpoint, progress)
+                        result = {"success": True, "count": len(videos), "partial": not complete}
+                        if instagram_backfill:
+                            result["history_complete"] = complete
+                        if not complete:
+                            result["message"] = "Instagram 仅返回了部分作品，已同步可读取的数据"
+                    except Exception as exc:
+                        logger.warning(f"[Instagram Collector] {type(exc).__name__}")
+                        error = str(exc) if isinstance(exc, ValueError) else "Instagram 主页连接或读取失败，请检查账号网络后刷新"
+                        result = {"success": False, "error": error}
 
                 if result:
                     results["total"] += 1

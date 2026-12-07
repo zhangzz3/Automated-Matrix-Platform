@@ -39,6 +39,8 @@ from .douyin_outbound_comments.router import router as douyin_outbound_comments_
 from .douyin_traffic.router import router as douyin_traffic_router
 from .douyin_search_outreach.router import router as douyin_search_outreach_router
 from .douyin_link_search.router import router as douyin_link_search_router
+from .dm.router import router as dm_router
+from .interaction.router import router as interaction_router
 
 # 导入平台路由
 from .platforms.douyin.router import router as douyin_router
@@ -53,6 +55,8 @@ api_router = APIRouter()
 
 # 注册子路由
 api_router.include_router(accounts_router, prefix="/accounts", tags=["账号管理"])
+api_router.include_router(dm_router, prefix="/dm", tags=["私信"])
+api_router.include_router(interaction_router)
 api_router.include_router(campaigns_router, tags=["计划管理"])  # router 已自带 /campaigns 前缀
 api_router.include_router(auth_router, tags=["认证登录"])  # router 已自带 /auth 前缀
 api_router.include_router(files_router, tags=["文件管理"])  # router 已自带 /files 前缀

@@ -10,7 +10,8 @@ const methodNames = [
   'getBackendBaseUrl', 'getBackendPort', 'getBackendApiBaseUrl',
   'getConfiguredPlaywrightWorkerPort', 'getPlaywrightWorkerPort',
   'syncManagedServicePortsFromStatus', 'getSupervisorStatus', 'resolveManagedPort',
-  'prepareManagedServicePorts', 'waitForSupervisorServices', 'refreshFrontendBackendUrl',
+  'prepareManagedServicePorts', 'waitForSupervisorServices', 'refreshFrontendBackendUrl', 'restartExternalBackend',
+  'scheduleAppRestart',
 ];
 const methods = methodNames.map(name => {
   const match = new RegExp(`^  (?:async )?${name}\\(`, 'm').exec(source);
@@ -21,14 +22,39 @@ const methods = methodNames.map(name => {
   return source.slice(match.index, match.index + match[0].length + next.index);
 });
 const env = {};
+let restartSpawn;
 const context = {
-  process: { env, platform: 'test' }, URL, setTimeout, clearTimeout,
+  process: { env, platform: 'test', execPath: 'electron' }, URL, setTimeout, clearTimeout, path,
   log: { info() {}, warn() {} },
+  app: { getAppPath: () => root },
+  spawn: (command, args, options) => {
+    restartSpawn = { command, args, options, unrefed: false };
+    return { unref: () => { restartSpawn.unrefed = true; } };
+  },
 };
 vm.createContext(context);
 vm.runInContext(`class DesktopProbe {\n${methods.join('\n')}\n}\nglobalThis.Probe = DesktopProbe`, context);
 
 async function main() {
+  const restartProbe = new context.Probe();
+  restartProbe.isDev = true;
+  restartProbe.runtimeSettings = { browserHeadless: true, automationRuntime: 'patchright' };
+  restartProbe.applyPlatformBrowserPreferenceEnv = () => {};
+  for (const mode of [
+    {},
+    { SYNAPSE_START_SERVICES: '1', SYNAPSE_START_FRONTEND: '1' },
+    { SYNAPSE_USE_EXTERNAL_STACK: '1', SYNAPSE_START_SERVICES: '0', SYNAPSE_START_FRONTEND: '0' },
+  ]) {
+    Object.assign(env, mode);
+    restartProbe.scheduleAppRestart();
+    assert.equal(restartSpawn.command, 'electron');
+    assert.equal(restartSpawn.unrefed, true);
+    for (const key of ['SYNAPSE_USE_EXTERNAL_STACK', 'SYNAPSE_START_SERVICES', 'SYNAPSE_START_FRONTEND']) {
+      assert.equal(restartSpawn.options.env[key], mode[key], `restart must preserve ${key}`);
+      delete env[key];
+    }
+  }
+
   const probe = new context.Probe();
   Object.assign(env, { SYN_BACKEND_PORT: '7000', SYN_BACKEND_URL: 'http://127.0.0.1:7000' });
   probe.backendPort = 7000;
@@ -69,6 +95,41 @@ async function main() {
   await assert.rejects(probe.waitForSupervisorServices(10, 0), /Timed out/);
   probe.isSynapseBackendOnPort = async () => true;
   assert.equal(await probe.waitForSupervisorServices(100, 0), true);
+
+  const backendProbe = new context.Probe();
+  backendProbe.backendPort = 7000;
+  backendProbe.getBackendPort = () => 7000;
+  backendProbe.buildServiceEnv = () => ({});
+  backendProbe.isPortInUse = async () => true;
+  backendProbe.isSynapseBackendOnPort = async () => true;
+  backendProbe.listListeningPidsByPort = () => [];
+  backendProbe.startBackend = () => assert.fail('must not start over an unidentified port owner');
+  await assert.rejects(backendProbe.restartExternalBackend(), /无法识别端口/);
+
+  backendProbe.listListeningPidsByPort = () => [42];
+  backendProbe.getProcessDetails = () => ({ commandLine: 'python -m uvicorn fastapi_app.main:app' });
+  backendProbe.terminateProcessByPid = () => false;
+  await assert.rejects(backendProbe.restartExternalBackend(), /无法停止端口/);
+
+  let oldBackendListening = true;
+  let newBackendStarted = false;
+  backendProbe.isPortInUse = async () => oldBackendListening;
+  backendProbe.isSynapseBackendOnPort = async () => oldBackendListening || newBackendStarted;
+  backendProbe.terminateProcessByPid = pid => {
+    assert.equal(pid, 42);
+    oldBackendListening = false;
+    return true;
+  };
+  backendProbe.startBackend = () => {
+    assert.equal(oldBackendListening, false);
+    newBackendStarted = true;
+    return { exitCode: null, signalCode: null, on() {} };
+  };
+  await backendProbe.restartExternalBackend();
+  assert.equal(newBackendStarted, true);
+
+  backendProbe.startBackend = () => ({ exitCode: 1, signalCode: null, on() {} });
+  await assert.rejects(backendProbe.restartExternalBackend(), /新后端进程已退出/);
 
   let starts = 0;
   let kills = 0;

@@ -86,8 +86,7 @@ class DouyinSearchOutreachServiceTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_collect_candidates_browses_each_keyword_before_switching(self):
         task = self._task(max_videos_per_keyword=2)
-        with patch.object(self.service, "_has_active_warmup", return_value=False):
-            _, run_id = self.service._prepare_run(task["id"])
+        _, run_id = self.service._prepare_run(task["id"])
 
         cards = {
             "育儿": [{"aweme_id": "101", "video_url": "https://www.douyin.com/video/101"}],
@@ -120,8 +119,7 @@ class DouyinSearchOutreachServiceTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_collect_candidates_comments_selected_video_before_next_keyword_search(self):
         task = self._task(send_count_per_run=2, max_videos_per_keyword=2)
-        with patch.object(self.service, "_has_active_warmup", return_value=False):
-            _, run_id = self.service._prepare_run(task["id"])
+        _, run_id = self.service._prepare_run(task["id"])
 
         cards = {
             "育儿": [
@@ -345,8 +343,7 @@ class DouyinSearchOutreachServiceTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_send_selected_video_comments_current_search_modal_without_researching(self):
         task = self._task(send_count_per_run=1)
-        with patch.object(self.service, "_has_active_warmup", return_value=False):
-            _, run_id = self.service._prepare_run(task["id"])
+        _, run_id = self.service._prepare_run(task["id"])
         video = {
             "aweme_id": "1001",
             "video_url": "https://www.douyin.com/video/1001",
@@ -379,8 +376,7 @@ class DouyinSearchOutreachServiceTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_send_selected_video_rejects_modal_for_another_video_before_comment(self):
         task = self._task(send_count_per_run=1)
-        with patch.object(self.service, "_has_active_warmup", return_value=False):
-            _, run_id = self.service._prepare_run(task["id"])
+        _, run_id = self.service._prepare_run(task["id"])
         video = {
             "aweme_id": "1001",
             "video_url": "https://www.douyin.com/video/1001",
@@ -418,8 +414,7 @@ class DouyinSearchOutreachServiceTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_send_selected_video_comments_without_pausing_playback(self):
         task = self._task(send_count_per_run=1)
-        with patch.object(self.service, "_has_active_warmup", return_value=False):
-            _, run_id = self.service._prepare_run(task["id"])
+        _, run_id = self.service._prepare_run(task["id"])
         video = {
             "aweme_id": "1001",
             "video_url": "https://www.douyin.com/video/1001",
@@ -705,7 +700,6 @@ class DouyinSearchOutreachServiceTests(unittest.IsolatedAsyncioTestCase):
             return {"task": self.service.get_task(task_id), "run": self.service.get_run(run_id), "results": {"items": []}}
 
         with (
-            patch.object(self.service, "_has_active_warmup", return_value=False),
             patch.object(self.service, "_execute_run", new=AsyncMock(side_effect=fake_execute)),
         ):
             started = await self.service.start_task(task["id"])
@@ -716,8 +710,7 @@ class DouyinSearchOutreachServiceTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_stop_run_marks_queued_run_cancelled(self):
         task = self._task()
-        with patch.object(self.service, "_has_active_warmup", return_value=False):
-            _, run_id = self.service._prepare_run(task["id"])
+        _, run_id = self.service._prepare_run(task["id"])
 
         background_task = asyncio.create_task(asyncio.sleep(60))
         self.service._running_tasks[run_id] = background_task
@@ -730,8 +723,7 @@ class DouyinSearchOutreachServiceTests(unittest.IsolatedAsyncioTestCase):
 
     def test_delete_task_rejects_queued_run(self):
         task = self._task()
-        with patch.object(self.service, "_has_active_warmup", return_value=False):
-            self.service._prepare_run(task["id"])
+        self.service._prepare_run(task["id"])
 
         with self.assertRaisesRegex(ValueError, "任务正在运行"):
             self.service.delete_task(task["id"])
@@ -742,8 +734,7 @@ class DouyinSearchOutreachServiceTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_execute_run_stops_after_first_failed_comment(self):
         task = self._task(send_count_per_run=2)
-        with patch.object(self.service, "_has_active_warmup", return_value=False):
-            _, run_id = self.service._prepare_run(task["id"])
+        _, run_id = self.service._prepare_run(task["id"])
 
         class _Context:
             async def new_page(self):
@@ -785,8 +776,7 @@ class DouyinSearchOutreachServiceTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_execute_run_stops_after_published_unconfirmed_without_counting_failure(self):
         task = self._task(send_count_per_run=2)
-        with patch.object(self.service, "_has_active_warmup", return_value=False):
-            _, run_id = self.service._prepare_run(task["id"])
+        _, run_id = self.service._prepare_run(task["id"])
 
         class _Context:
             async def new_page(self):
@@ -837,8 +827,7 @@ class DouyinSearchOutreachServiceTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_stop_during_completed_send_keeps_cancelled_status_and_sent_count(self):
         task = self._task(send_count_per_run=1)
-        with patch.object(self.service, "_has_active_warmup", return_value=False):
-            _, run_id = self.service._prepare_run(task["id"])
+        _, run_id = self.service._prepare_run(task["id"])
 
         class _Context:
             async def new_page(self):

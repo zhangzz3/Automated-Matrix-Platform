@@ -46,6 +46,7 @@ const PLATFORM_MAP: Record<number, string> = {
     4: "快手",
     5: "B站",
     6: "TikTok",
+    7: "Instagram",
 }
 
 export default function PublishTasksPage() {

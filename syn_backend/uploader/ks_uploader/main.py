@@ -10,6 +10,7 @@ from config.conf import LOCAL_CHROME_PATH
 from utils.base_social_media import set_init_script, HEADLESS_FLAG
 from myUtils.browser_context import build_context_options
 from myUtils.close_guide import try_close_guide
+from myUtils.cancellation import TaskCancelled, begin_publish_submission, raise_if_cancelled
 from utils.files_times import get_absolute_path
 from utils.log import kuaishou_logger
 from utils.runtime_paths import runtime_logs_dir
@@ -829,6 +830,7 @@ class KSVideo(object):
         kuaishou_logger.info("[发布] 步骤1: 点击发布按钮...")
         publish_button = page.get_by_text("发布", exact=True)
         if await publish_button.count() > 0:
+            raise_if_cancelled(None, "打开快手发布设置前")
             await publish_button.click()
             kuaishou_logger.success("[发布] 已点击发布按钮，等待发布设置对话框...")
             await asyncio.sleep(2)
@@ -874,10 +876,13 @@ class KSVideo(object):
                     try:
                         btn = page.locator(selector)
                         if await btn.count() > 0:
+                            begin_publish_submission("确认快手发布前")
                             await btn.first.click()
                             kuaishou_logger.success(f"[发布] 已点击对话框发布按钮: {selector}")
                             clicked = True
                             break
+                    except TaskCancelled:
+                        raise
                     except Exception:
                         continue
 
@@ -885,6 +890,7 @@ class KSVideo(object):
                     kuaishou_logger.warning("[发布] 未找到对话框发布按钮，尝试查找确认发布按钮...")
                     confirm_button = page.get_by_text("确认发布")
                     if await confirm_button.count() > 0:
+                        begin_publish_submission("确认快手发布前")
                         await confirm_button.click()
                         kuaishou_logger.success("[发布] 已点击确认发布按钮")
             else:
@@ -892,9 +898,12 @@ class KSVideo(object):
                 kuaishou_logger.warning("[发布] 未检测到发布设置对话框，尝试直接确认发布...")
                 confirm_button = page.get_by_text("确认发布")
                 if await confirm_button.count() > 0:
+                    begin_publish_submission("确认快手发布前")
                     await confirm_button.click()
                     kuaishou_logger.success("[发布] 已点击确认发布按钮（旧流程）")
 
+        except TaskCancelled:
+            raise
         except Exception as e:
             kuaishou_logger.error(f"[发布] 发布设置对话框处理失败: {e}")
             await _debug_dump(page, "kuaishou_publish_dialog_error")

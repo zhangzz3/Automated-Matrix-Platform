@@ -99,7 +99,7 @@ type Persona = {
   updated_at: string
 }
 
-type WarmupPlatform = "douyin" | "xiaohongshu" | "kuaishou" | "tiktok"
+type WarmupPlatform = "douyin" | "xiaohongshu" | "kuaishou" | "tiktok" | "instagram"
 
 type WarmupAccount = {
   account_id: string
@@ -140,7 +140,7 @@ type WarmupRecord = {
   active_stage?: WarmupStage
   warmup_day?: number
   stage_label?: string
-  status: "queued" | "running" | "finished" | "failed" | "cancelled" | "pending"
+  status: "queued" | "running" | "finished" | "failed" | "cancelled" | "pending" | "skipped"
   content_note: string
   summary: string
   action_counts: Record<string, number>
@@ -162,6 +162,8 @@ type Summary = {
   finished: number
   mode: string
   warmup_concurrency?: number
+  recommended_concurrency?: number
+  capacity_note?: string
   warmup_active?: number
   warmup_queued?: number
 }
@@ -180,7 +182,7 @@ const warmupSectionLabels: Record<WarmupSection, { title: string; description: s
   },
   bindings: {
     title: "账号关联",
-    description: "把抖音、小红书、快手和TikTok账号绑定到不同人设，形成独立执行策略",
+    description: "按平台关联账号与人设，配置独立执行策略",
   },
   operate: {
     title: "养号操作",
@@ -290,6 +292,8 @@ const stageRuleLabels = [
   { key: "kuaishou_4_7", group: "快手账号养号规则", label: "4-7 天预览规则" },
   { key: "tiktok_1_3", group: "TikTok账号养号规则", label: "1-3 天预览规则" },
   { key: "tiktok_4_7", group: "TikTok账号养号规则", label: "4-7 天预览规则" },
+  { key: "instagram_1_3", group: "Instagram 账号养号规则", label: "1-3 天预览规则" },
+  { key: "instagram_4_7", group: "Instagram 账号养号规则", label: "4-7 天预览规则" },
 ] as const
 
 type StageRuleKey = (typeof stageRuleLabels)[number]["key"]
@@ -319,10 +323,16 @@ const platformStageRuleGroups = [
     description: "TikTok账号执行养号任务时，只读取这里配置的两个阶段规则。",
     stages: [stageRuleLabels[6], stageRuleLabels[7]],
   },
+  {
+    key: "instagram",
+    title: "Instagram 账号养号策略",
+    description: "Instagram 账号按对应阶段执行这里的浏览和互动规则。直播和发布时间用于策略预览。",
+    stages: [stageRuleLabels[8], stageRuleLabels[9]],
+  },
 ] as const
 
 function cloneDefaultStageRule(stageKey?: string): StageRuleForm {
-  return { ...(stageKey?.startsWith("tiktok_") ? defaultTikTokStageRule : defaultStageRule) }
+  return { ...(/^(tiktok|instagram)_/.test(stageKey || "") ? defaultTikTokStageRule : defaultStageRule) }
 }
 
 function lines(value: string) {
@@ -577,6 +587,7 @@ function getRecordStatusLabel(record: WarmupRecord) {
   if (record.status === "running") return "运行中"
   if (record.status === "finished") return "已完成"
   if (record.status === "cancelled") return "已停止"
+  if (record.status === "skipped") return "已跳过"
   if (record.status === "pending") return "待执行"
   return "失败"
 }
@@ -586,6 +597,7 @@ function getRecordStatusClass(record: WarmupRecord) {
   if (record.status === "running") return "bg-blue-500/15 text-blue-200"
   if (record.status === "finished") return "bg-emerald-500/15 text-emerald-200"
   if (record.status === "failed") return "bg-red-500/15 text-red-200"
+  if (record.status === "skipped") return "bg-zinc-500/20 text-zinc-200"
   return "bg-zinc-500/20 text-zinc-200"
 }
 
@@ -627,6 +639,7 @@ const platformLabels: Record<WarmupPlatform, string> = {
   xiaohongshu: "小红书",
   kuaishou: "快手",
   tiktok: "TikTok",
+  instagram: "Instagram",
 }
 
 const recordPageSizeOptions = [10, 20, 50]
@@ -641,6 +654,7 @@ function platformBadgeClass(platform?: WarmupPlatform | string) {
     platform === "xiaohongshu" && "bg-rose-500/15 text-rose-200",
     platform === "kuaishou" && "bg-amber-500/15 text-amber-200",
     platform === "tiktok" && "bg-white/10 text-white/80",
+    platform === "instagram" && "bg-fuchsia-500/15 text-fuchsia-200",
   )
 }
 
@@ -668,6 +682,7 @@ function AccountWarmupPageContent() {
   const [summary, setSummary] = useState<Summary | null>(null)
   const [warmupConcurrencyInput, setWarmupConcurrencyInput] = useState("5")
   const [savingWarmupConcurrency, setSavingWarmupConcurrency] = useState(false)
+  const [probingCapacity, setProbingCapacity] = useState(false)
   const warmupConcurrencyEditing = useRef(false)
   const [personas, setPersonas] = useState<Persona[]>([])
   const [accounts, setAccounts] = useState<WarmupAccount[]>([])
@@ -675,6 +690,7 @@ function AccountWarmupPageContent() {
   const [records, setRecords] = useState<WarmupRecord[]>([])
   const [loading, setLoading] = useState(false)
   const [stopAllBusy, setStopAllBusy] = useState(false)
+  const refreshInFlight = useRef(false)
   const [form, setForm] = useState(defaultForm)
   const [stageRules, setStageRules] = useState<Record<StageRuleKey, StageRuleForm>>({
     douyin_1_3: cloneDefaultStageRule(),
@@ -685,6 +701,8 @@ function AccountWarmupPageContent() {
     kuaishou_4_7: cloneDefaultStageRule(),
     tiktok_1_3: cloneDefaultStageRule("tiktok_1_3"),
     tiktok_4_7: cloneDefaultStageRule("tiktok_4_7"),
+    instagram_1_3: cloneDefaultStageRule("instagram_1_3"),
+    instagram_4_7: cloneDefaultStageRule("instagram_4_7"),
   })
   const [bindingAccountIds, setBindingAccountIds] = useState<string[]>([])
   const [bindingAccountSearch, setBindingAccountSearch] = useState("")
@@ -748,6 +766,8 @@ function AccountWarmupPageContent() {
   }, [toast])
 
   const refreshRecords = useCallback(async () => {
+    if (refreshInFlight.current) return
+    refreshInFlight.current = true
     try {
       const [summaryRes, recordRes] = await Promise.all([
         api<{ data: Summary }>("summary"),
@@ -760,6 +780,8 @@ function AccountWarmupPageContent() {
       setRecords(recordRes.data || [])
     } catch (error) {
       console.warn("刷新养号记录失败", error)
+    } finally {
+      refreshInFlight.current = false
     }
   }, [])
 
@@ -767,22 +789,19 @@ function AccountWarmupPageContent() {
     loadAll()
   }, [loadAll])
 
-  const runningRecordKey = useMemo(
-    () =>
-      records
-        .filter((record) => record.status === "running" || isQueuedRecord(record))
-        .map((record) => `${record.id}:${record.updated_at || record.started_at || ""}`)
-        .join("|"),
-    [records],
+  const activeWarmupCount = Math.max(
+    records.filter((record) => record.status === "running" || isQueuedRecord(record)).length,
+    (summary?.warmup_active ?? 0) + (summary?.warmup_queued ?? 0),
   )
+  const shouldPollRecords = activeSection === "operate" || activeWarmupCount > 0
 
   useEffect(() => {
-    if (!runningRecordKey) return
+    if (!shouldPollRecords) return
     const timer = window.setInterval(() => {
       refreshRecords()
     }, 1500)
     return () => window.clearInterval(timer)
-  }, [refreshRecords, runningRecordKey])
+  }, [refreshRecords, shouldPollRecords])
 
   useEffect(() => {
     if (!detailRecord) return
@@ -796,6 +815,11 @@ function AccountWarmupPageContent() {
     () => bindings.filter((item) => selectedStartBindingIds.includes(item.id)),
     [bindings, selectedStartBindingIds],
   )
+  const selectedWarmupRecords = useMemo(() => selectedStartBindings.flatMap(binding => {
+    const matching = records.filter(record => record.account_id === binding.account_id)
+    const current = matching.find(record => record.status === "running" || isQueuedRecord(record)) ?? matching[0]
+    return current ? [current] : []
+  }), [selectedStartBindings, records])
 
   const saveWarmupConcurrency = async () => {
     const maxConcurrency = Number(warmupConcurrencyInput)
@@ -821,10 +845,6 @@ function AccountWarmupPageContent() {
   }
   const runningAccountIds = useMemo(
     () => new Set(records.filter((record) => record.status === "running" || isQueuedRecord(record)).map((record) => record.account_id)),
-    [records],
-  )
-  const activeWarmupCount = useMemo(
-    () => records.filter((record) => record.status === "running" || isQueuedRecord(record)).length,
     [records],
   )
   const startableBindings = useMemo(
@@ -1015,6 +1035,7 @@ function AccountWarmupPageContent() {
       xhsBindings: bindings.filter((binding) => binding.platform === "xiaohongshu").length,
       kuaishouBindings: bindings.filter((binding) => binding.platform === "kuaishou").length,
       tiktokBindings: bindings.filter((binding) => binding.platform === "tiktok").length,
+      instagramBindings: bindings.filter((binding) => binding.platform === "instagram").length,
       recentRecords: records.slice(0, 5),
     }
   }, [bindings, records])
@@ -1039,6 +1060,8 @@ function AccountWarmupPageContent() {
       kuaishou_4_7: cloneDefaultStageRule(),
       tiktok_1_3: cloneDefaultStageRule("tiktok_1_3"),
       tiktok_4_7: cloneDefaultStageRule("tiktok_4_7"),
+      instagram_1_3: cloneDefaultStageRule("instagram_1_3"),
+      instagram_4_7: cloneDefaultStageRule("instagram_4_7"),
     })
   }
 
@@ -1234,6 +1257,7 @@ function AccountWarmupPageContent() {
       toast({ title: "已发送停止指令" })
       await loadAll()
     } catch (error) {
+      await refreshRecords()
       toast({
         title: "停止失败",
         description: error instanceof Error ? error.message : String(error),
@@ -1336,6 +1360,7 @@ function AccountWarmupPageContent() {
                 浏览 {detailRecord.action_counts?.view ?? 0} / 赞 {detailRecord.action_counts?.like ?? 0} / 藏{" "}
                 {detailRecord.action_counts?.favorite ?? 0} / 评 {detailRecord.action_counts?.comment ?? 0} / 关{" "}
                 {detailRecord.action_counts?.follow ?? 0}
+                {detailRecord.platform === "instagram" && ` / 浏览评论区 ${detailRecord.action_counts?.browse_comment ?? 0}`}
               </div>
               <pre className="whitespace-pre-wrap break-words rounded-lg border border-white/10 bg-black/40 p-4 text-sm leading-6 text-white/80">
                 {getRecordDisplayNote(detailRecord)}
@@ -1407,6 +1432,11 @@ function AccountWarmupPageContent() {
               <CardContent className="border-t border-white/10 pt-3 text-sm text-white/55">
                 养号浏览器队列：{summary?.warmup_active ?? dashboard.running}/{summary?.warmup_concurrency ?? 5} 个运行中，
                 等待 {summary?.warmup_queued ?? records.filter((record) => isQueuedRecord(record)).length} 个
+                {summary?.recommended_concurrency ? (
+                  <span className="ml-2 text-white/40">
+                    （本机建议并发 {summary.recommended_concurrency}，超过会排队）
+                  </span>
+                ) : null}
               </CardContent>
             </Card>
 
@@ -1420,6 +1450,7 @@ function AccountWarmupPageContent() {
                 <RuleRow label="小红书账号">{dashboard.xhsBindings} 个关联</RuleRow>
                 <RuleRow label="快手账号">{dashboard.kuaishouBindings} 个关联</RuleRow>
                 <RuleRow label="TikTok账号">{dashboard.tiktokBindings} 个关联</RuleRow>
+                <RuleRow label="Instagram 账号">{dashboard.instagramBindings} 个关联</RuleRow>
               </CardContent>
             </Card>
           </div>
@@ -1584,7 +1615,7 @@ function AccountWarmupPageContent() {
               <DialogContent className="max-h-[90vh] max-w-5xl overflow-y-auto" onInteractOutside={(event) => event.preventDefault()}>
                 <DialogHeader>
                   <DialogTitle>{editingPersona ? "编辑人设" : "增加人设"}</DialogTitle>
-                  <DialogDescription>{editingPersona ? "修改后会覆盖当前人设配置，已关联账号会继续使用这套规则。" : "填写基础信息、文案库和抖音/小红书/快手/TikTok不同阶段规则。"}</DialogDescription>
+                  <DialogDescription>{editingPersona ? "修改后会覆盖当前人设配置，已关联账号会继续使用这套规则。" : "填写基础信息、文案库和各平台的阶段规则。"}</DialogDescription>
                 </DialogHeader>
                 <PersonaFormFields form={form} setForm={setForm} stageRules={stageRules} updateStageRule={updateStageRule} />
                 <DialogFooter>
@@ -1864,6 +1895,51 @@ function AccountWarmupPageContent() {
                         {savingWarmupConcurrency ? "保存中..." : "确定"}
                       </Button>
                     </div>
+                    {summary?.recommended_concurrency ? (
+                      <p className={
+                        Number(warmupConcurrencyInput) > summary.recommended_concurrency
+                          ? "mt-1 text-xs text-amber-300"
+                          : "mt-1 text-xs text-white/40"
+                      }>
+                        {summary.capacity_note || `本机建议并发 ${summary.recommended_concurrency}`}
+                        {Number(warmupConcurrencyInput) > summary.recommended_concurrency
+                          ? "；当前设置偏高，超出部分会排队，可能导致机器卡顿"
+                          : ""}
+                      </p>
+                    ) : null}
+                    <div className="mt-1 flex flex-wrap items-center gap-2">
+                      <Button
+                        type="button"
+                        variant="outline"
+                        className="h-7 px-2 text-xs"
+                        disabled={probingCapacity}
+                        onClick={async () => {
+                          setProbingCapacity(true)
+                          try {
+                            const res = await api<{ data: { per_account_mb: number; recommended_concurrency: number } }>("capacity-probe", {
+                              method: "POST",
+                              body: JSON.stringify({ accounts: 3, seconds: 45 }),
+                            })
+                            toast({
+                              title: "本机测速完成",
+                              description: `每账号约 ${res.data.per_account_mb}MB，建议并发 ${res.data.recommended_concurrency} 个`,
+                            })
+                            await refreshRecords()
+                          } catch (error) {
+                            toast({
+                              title: "测速失败",
+                              description: error instanceof Error ? error.message : String(error),
+                              variant: "destructive",
+                            })
+                          } finally {
+                            setProbingCapacity(false)
+                          }
+                        }}
+                      >
+                        {probingCapacity ? "测速中（约 1 分钟）…" : "检测本机能力"}
+                      </Button>
+                      <span className="text-xs text-white/35">实开 3 个静默浏览器，实测每账号真实占用</span>
+                    </div>
                   </Field>
                   <div className="flex flex-col gap-2">
                     <Button onClick={startRecord} className="w-full gap-2">
@@ -1880,8 +1956,31 @@ function AccountWarmupPageContent() {
                       <Square className="h-4 w-4" />
                       {stopAllBusy ? "停止中..." : `停止全部养号${activeWarmupCount > 0 ? `（${activeWarmupCount}）` : ""}`}
                     </Button>
+                    {activeWarmupCount === 0 && (
+                      <p className="text-center text-xs text-white/50">当前没有运行或排队的养号任务</p>
+                    )}
                   </div>
                 </div>
+                {selectedWarmupRecords.length > 0 && (
+                  <div className="mt-4 divide-y divide-white/10 border-t border-white/10">
+                    {selectedWarmupRecords.map(record => (
+                      <div key={record.id} className="flex items-center justify-between gap-4 py-3">
+                        <div className="min-w-0 space-y-1">
+                          <div className="flex flex-wrap items-center gap-2 text-sm">
+                            <span>{record.account_name || platformLabel(record.platform)}</span>
+                            <Badge className={getRecordStatusClass(record)}>{getRecordStatusLabel(record)}</Badge>
+                          </div>
+                          <p className="break-words text-xs text-white/55">{getRecordDisplayNote(record)}</p>
+                        </div>
+                        {(record.status === "running" || isQueuedRecord(record)) && (
+                          <Button variant="outline" size="sm" className="shrink-0" onClick={() => void cancelRecord(record.id)}>
+                            停止该账号
+                          </Button>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
               </CardContent>
             </Card>
 
@@ -2147,6 +2246,7 @@ function AccountWarmupPageContent() {
                         <SelectItem value="finished">已完成</SelectItem>
                         <SelectItem value="failed">失败</SelectItem>
                         <SelectItem value="cancelled">已停止</SelectItem>
+                        <SelectItem value="skipped">已跳过</SelectItem>
                       </SelectContent>
                     </Select>
                   </Field>
@@ -2213,6 +2313,7 @@ function AccountWarmupPageContent() {
                           浏览 {record.action_counts?.view ?? 0} / 赞 {record.action_counts?.like ?? 0} / 藏{" "}
                           {record.action_counts?.favorite ?? 0} / 评 {record.action_counts?.comment ?? 0} / 关{" "}
                           {record.action_counts?.follow ?? 0}
+                          {record.platform === "instagram" && ` / 浏览评论区 ${record.action_counts?.browse_comment ?? 0}`}
                         </div>
                         <div className="mt-1 text-xs text-white/35">
                           {record.finished_at

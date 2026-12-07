@@ -1,4 +1,4 @@
-﻿import { NextResponse } from "next/server"
+import { NextResponse } from "next/server"
 import crypto from "crypto"
 
 import { backendBaseUrl } from "@/lib/env"
@@ -11,6 +11,7 @@ const platformDisplay: Record<string, string> = {
   "4": "快手",
   "5": "B站",
   "6": "TikTok",
+  "7": "Instagram",
 }
 
 const normalizeScheduleValue = (value: unknown): string | undefined => {
@@ -56,6 +57,7 @@ const parseJsonRecord = (value: unknown): Record<string, unknown> => {
 
 const normalizeStatus = (value: unknown, schedule?: string): TaskStatus => {
   const raw = typeof value === "string" ? value.toLowerCase() : ""
+  if (raw === "pending_confirmation") return raw
   if (raw === "error" || raw === "failed" || raw === "fail") return "error"
   if (raw === "cancelled") return "cancelled"
   if (raw === "success" || raw === "published" || raw === "done") {
@@ -64,6 +66,26 @@ const normalizeStatus = (value: unknown, schedule?: string): TaskStatus => {
   if (raw === "running") return "running"
   if (raw === "scheduled") return "scheduled"
   return "pending"
+}
+
+const instagramTaskDetails = (platform: string, status: TaskStatus, result: unknown, error: unknown) => {
+  const data = parseJsonRecord(result)
+  const diagnostic = parseJsonRecord(data.diagnostic)
+  const errorText = typeof error === "string" ? error : undefined
+  if (platform !== "Instagram") return { status, result: errorText }
+  const pending = status === "pending_confirmation" || errorText?.includes("Instagram 已进入分享步骤，但未确认发布结果")
+  const url = typeof data.video_url === "string" && /^https:\/\/www\.instagram\.com\/(p|reel)\/[A-Za-z0-9_-]+\/$/.test(data.video_url)
+    ? data.video_url : undefined
+  return {
+    status: pending ? "pending_confirmation" as const : status,
+    result: pending ? String(data.message || "分享结果待确认，请核对 Instagram 主页") : errorText,
+    publishUrl: url,
+    diagnostic: data.diagnostic ? {
+      stage: typeof diagnostic.stage === "string" ? diagnostic.stage : undefined,
+      page_message: typeof diagnostic.page_message === "string" ? diagnostic.page_message : undefined,
+      screenshot: typeof diagnostic.screenshot === "string" ? diagnostic.screenshot : undefined,
+    } : undefined,
+  }
 }
 
 const resolvePlatformName = (value: unknown): string => {
@@ -115,10 +137,11 @@ const normalizeMaterialType = (value: unknown): "video" | "image" => (
 
 
 const buildSummaryFromTasks = (tasks: TaskRecord[]) => {
-  const summary = { scheduled: 0, success: 0, error: 0, pending: 0, total: tasks.length }
+  const summary = { scheduled: 0, success: 0, error: 0, pending: 0, total: tasks.length, cancelled: 0 }
   tasks.forEach((task) => {
     if (task.status === "success") summary.success += 1
     else if (task.status === "error") summary.error += 1
+    else if (task.status === "cancelled") summary.cancelled += 1
     else if (task.status === "scheduled") summary.scheduled += 1
     else summary.pending += 1
   })
@@ -243,10 +266,9 @@ const formatTaskQueueRow = (row: any, accountMap: Map<string, string>, materialM
     materialId: materialId || undefined,
     materialType,
     previewPath: previewPath || undefined,
-    status,
     createdAt: (row?.created_at as string) ?? new Date().toISOString(),
     scheduledAt: schedule ? String(schedule) : undefined,
-    result: undefined,
+    ...instagramTaskDetails(resolvePlatformName(platformRaw), status, row?.result, row?.error_message),
     source: "queue" as const,
   }
 }
@@ -361,10 +383,9 @@ const fetchPublishHistory = async (accountMap: Map<string, string>, materialMap:
             : "") ||
           ""
         ) || undefined,
-        status,
         createdAt: (row?.created_at as string) ?? new Date().toISOString(),
         scheduledAt: schedule,
-        result: (row?.error_message as string) ?? undefined,
+        ...instagramTaskDetails(platformName, status, row?.result_metrics, row?.error_message),
         source: "history" as const,
       }
     })
@@ -456,7 +477,12 @@ export async function GET() {
     }
 
     // 实时 Redis 记录优先，历史表只补充 Redis 已过期的任务，避免重复显示。
-    const queueTasks = queueData?.tasks ?? []
+    const historyRecords = historyData?.tasks ?? []
+    const queueTasks = (queueData?.tasks ?? []).map(task => {
+      if (task.platform !== "Instagram" || task.status === "success") return task
+      return historyRecords.find(record => isSameTaskRecord(task, record)
+        && ["pending_confirmation", "success"].includes(record.status)) ?? task
+    })
     const historyTasks = (historyData?.tasks ?? []).filter(
       (historyTask) => !queueTasks.some((queueTask) => isSameTaskRecord(queueTask, historyTask))
     )

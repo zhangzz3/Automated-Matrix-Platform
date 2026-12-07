@@ -259,6 +259,11 @@ class ManualTaskManager:
 
             task_data = dict(metadata)
             task_data.pop("_manual_retry_task_id", None)
+            if str(task_data.get("platform")) == "7":
+                from platforms.instagram.publish_state import LEGACY_UNCONFIRMED, blocking_attempt
+
+                if LEGACY_UNCONFIRMED in str(row["reason"] or "") or blocking_attempt(task_data):
+                    raise ManualTaskRetryError("Instagram 发布待确认，请先核对原作品", 409)
             if not (task_data.get("platform") and task_data.get("account_id")
                     and (task_data.get("file_id") or task_data.get("video_path"))):
                 raise ManualTaskRetryError("原任务缺少账号、平台或素材信息，请重新创建发布任务")

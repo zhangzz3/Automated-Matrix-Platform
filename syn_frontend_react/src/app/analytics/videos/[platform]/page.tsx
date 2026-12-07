@@ -63,6 +63,15 @@ const PLATFORMS_CONFIG: Record<string, {
         ],
         metrics: ["views", "likes", "comments", "shares", "collects"]
     },
+    instagram: {
+        label: "Instagram",
+        color: "from-neutral-900 to-neutral-990",
+        stats: [
+            { label: "总点赞", key: "likes", icon: Heart, color: "text-pink-400" },
+            { label: "总评论", key: "comments", icon: MessageCircle, color: "text-cyan-400" },
+        ],
+        metrics: ["likes", "comments"]
+    },
     tiktok: {
         label: "TikTok",
         color: "from-neutral-900 to-neutral-990",
@@ -227,11 +236,11 @@ export default function PlatformVideosPage() {
 
     const normalizeVideo = useCallback((video: any) => ({
         ...video,
-        views: video.views || video.playCount || video.play_count || 0,
-        likes: video.likes || video.likeCount || video.like_count || 0,
-        comments: video.comments || video.commentCount || video.comment_count || 0,
-        shares: video.shares || video.shareCount || video.share_count || 0,
-        collects: video.collects || video.collectCount || video.collect_count || video.favorites || 0,
+        views: video.views ?? video.playCount ?? video.play_count ?? (platform === "instagram" ? null : 0),
+        likes: video.likes ?? video.likeCount ?? video.like_count ?? (platform === "instagram" ? null : 0),
+        comments: video.comments ?? video.commentCount ?? video.comment_count ?? (platform === "instagram" ? null : 0),
+        shares: video.shares ?? video.shareCount ?? video.share_count ?? (platform === "instagram" ? null : 0),
+        collects: video.collects ?? video.collectCount ?? video.collect_count ?? video.favorites ?? (platform === "instagram" ? null : 0),
         coins: video.coins || 0,
         danmaku: video.danmaku || 0,
         publish_time: video.publish_time || video.publishTime || video.publishDate || video.publish_date || "",
@@ -391,13 +400,13 @@ export default function PlatformVideosPage() {
 
     const videoCount = videos.length || summary?.totalVideos || 0
 
-    const handleCollect = async () => {
+    const handleCollect = async (backfill = false) => {
         setIsCollecting(true)
         try {
             const res = await fetch(`/api/analytics/collect/${platform}`, {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ mode: "accounts", platform }),
+                body: JSON.stringify({ mode: "accounts", platform, instagram_backfill: backfill }),
             })
             const data = await res.json()
             const result = data?.data || {}
@@ -405,7 +414,10 @@ export default function PlatformVideosPage() {
 
             if (res.ok && data?.success !== false && successCount > 0) {
                 toast({
-                    title: `${config.label} 数据采集完成`,
+                    title: backfill
+                        ? (result.details?.every((item: { history_complete?: boolean }) => item.history_complete)
+                            ? "Instagram 历史作品已补齐" : "Instagram 历史补采进度已保存")
+                        : `${config.label} 数据采集完成`,
                     description: collectionResultDescription(result),
                     duration: Number(result?.failed || 0) > 0 ? 30000 : undefined,
                 })
@@ -425,7 +437,8 @@ export default function PlatformVideosPage() {
         }
     }
 
-    const formatNumber = (num: number) => {
+    const formatNumber = (num: number | null) => {
+        if (num == null) return "—"
         if (num >= 10000) return (num / 10000).toFixed(1) + "万"
         return num.toLocaleString()
     }
@@ -532,7 +545,7 @@ export default function PlatformVideosPage() {
         <div className="space-y-8 px-4 py-4 md:px-6 md:py-6 animate-in fade-in duration-500">
             <PageHeader
                 title={`${config.label} 数据分析`}
-                description={`针对 ${config.label} 平台的视频表现进行深度追踪与对比`}
+                description={platform === "instagram" ? "查看账号发布的图文和 Reels，以及作品可读取的互动指标" : `针对 ${config.label} 平台的视频表现进行深度追踪与对比`}
                 actions={
                     <div className="flex items-center gap-3">
                         <Button
@@ -543,8 +556,13 @@ export default function PlatformVideosPage() {
                             <BarChart3 className="mr-2 h-4 w-4" />
                             明细表格
                         </Button>
+                        {platform === "instagram" && (
+                            <Button variant="outline" disabled={isCollecting} onClick={() => handleCollect(true)}>
+                                补采历史作品
+                            </Button>
+                        )}
                         <Button
-                            onClick={handleCollect}
+                            onClick={() => handleCollect()}
                             disabled={isCollecting}
                             className={cn(
                                 "bg-gradient-to-r text-white shadow-lg transition-all duration-300 hover:scale-105 rounded-xl",

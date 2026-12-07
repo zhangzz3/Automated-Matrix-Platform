@@ -151,7 +151,8 @@ export function VideoDataTable({ data, isLoading }: VideoDataTableProps) {
         }))
     }
 
-    const formatNumber = (num: number) => {
+    const formatNumber = (num: number | null) => {
+        if (num == null) return "—"
         if (num >= 10000) return (num / 10000).toFixed(1) + 'w'
         return num.toLocaleString()
     }

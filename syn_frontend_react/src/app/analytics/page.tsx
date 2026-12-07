@@ -3,7 +3,7 @@ import { PageHeader } from "@/components/layout/page-scaffold"
 
 import { useEffect, useMemo, useState, useRef, useCallback } from "react"
 import { useQuery } from "@tanstack/react-query"
-import { Calendar, Download, Play, Heart, MessageCircle, Bookmark, X, Check, Search, Filter as FilterIcon, RefreshCw } from "lucide-react"
+import { Calendar, Download, Play, Heart, MessageCircle, Bookmark, X, Check, Search, Filter as FilterIcon, RefreshCw, Instagram } from "lucide-react"
 import Image from "next/image"
 
 import { Button } from "@/components/ui/button"
@@ -28,6 +28,7 @@ const PLATFORMS = [
     { value: "bilibili", label: "B站", icon: "/bilibili.svg" },
     { value: "channels", label: "视频号", icon: "/shiPingHao.svg" },
     { value: "tiktok", label: "TikTok", icon: "/Tiktok.svg" },
+    { value: "instagram", label: "Instagram", icon: null },
 ]
 
 const TIME_PRESETS = [
@@ -557,7 +558,7 @@ export default function AnalyticsPage() {
                             isActive={chartMetric === "collect"}
                         />
                         <StatsCard
-                            title="视频总数"
+                            title="作品总数"
                             value={summary.totalVideos.toString()}
                             icon={<Calendar className="h-4 w-4" />}
                             color="orange"
@@ -659,13 +660,13 @@ export default function AnalyticsPage() {
                                                     : "bg-black/30 border-white/10 text-white/50 hover:bg-white/5"
                                             )}
                                         >
-                                            <Image
+                                            {platform.icon ? <Image
                                                 src={platform.icon}
                                                 alt={platform.label}
                                                 width={16}
                                                 height={16}
                                                 className="object-contain"
-                                            />
+                                            /> : <Instagram aria-hidden="true" className="size-4" />}
                                             {platform.label}
                                         </button>
                                     )
@@ -766,13 +767,13 @@ export default function AnalyticsPage() {
                                                         )}
                                                     </div>
                                                     <div className="absolute -bottom-0.5 -right-0.5 w-4 h-4 rounded-full bg-neutral-900 border border-white/10 flex items-center justify-center p-0.5">
-                                                        <Image
+                                                        {platformValue === "instagram" ? <Instagram aria-hidden="true" className="size-3" /> : <Image
                                                             src={platformIcon}
                                                             alt={platformLabel}
                                                             width={12}
                                                             height={12}
                                                             className="object-contain"
-                                                        />
+                                                        />}
                                                     </div>
                                                 </div>
                                                 <div className={cn("text-sm font-medium truncate", isSelected ? "text-primary" : "text-white")}>

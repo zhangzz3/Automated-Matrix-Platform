@@ -110,6 +110,11 @@ def ensure_analytics_schema(db_path: Path):
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_video_analytics_platform ON video_analytics(platform)")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_video_analytics_publish_date ON video_analytics(publish_date)")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_analytics_history_video_id ON analytics_history(video_analytics_id)")
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS instagram_history_progress (
+                account_id TEXT PRIMARY KEY, checkpoint TEXT NOT NULL
+            )
+        """)
         
         conn.commit()
 
@@ -199,7 +204,7 @@ def _build_filter_clause(
         conditions.append("publish_date >= ?")
         params.append(start_date)
     if end_date:
-        conditions.append("publish_date <= ?")
+        conditions.append("(CASE WHEN platform = 'instagram' THEN substr(publish_date, 1, 10) ELSE publish_date END) <= ?")
         params.append(end_date)
 
     return "WHERE " + " AND ".join(conditions), params
@@ -272,12 +277,12 @@ def get_analytics_videos(
                 platform,
                 thumbnail,
                 video_url as videoUrl,
-                COALESCE(
+                CASE WHEN platform = 'instagram' THEN NULLIF(publish_date, '') ELSE COALESCE(
                     NULLIF(publish_date, ''),
                     substr(NULLIF(collected_at, ''), 1, 10),
                     substr(NULLIF(last_updated, ''), 1, 10),
                     date('now')
-                ) as publishDate,
+                ) END as publishDate,
                 play_count as playCount,
                 like_count as likeCount,
                 comment_count as commentCount,
@@ -323,12 +328,12 @@ def get_chart_data(
     # publish_date may contain either a date or a full timestamp. Grouping by
     # the raw value creates multiple chart points for the same visible day.
     event_date = """
-        COALESCE(
+        CASE WHEN platform = 'instagram' THEN NULLIF(substr(publish_date, 1, 10), '') ELSE COALESCE(
             NULLIF(substr(publish_date, 1, 10), ''),
             NULLIF(substr(collected_at, 1, 10), ''),
             NULLIF(substr(last_updated, 1, 10), ''),
             date('now')
-        )
+        ) END
     """
     bucket_expressions = {
         "day": "event_date",
@@ -348,6 +353,7 @@ def get_chart_data(
         where_clause, params = _build_filter_clause(
             None, None, None, platforms, account_ids
         )
+        where_clause += f" AND ({event_date}) IS NOT NULL"
         if start_date:
             where_clause += f" AND ({event_date}) >= ?"
             params.append(start_date)
@@ -445,7 +451,9 @@ def update_video_analytics(db_path: Path, video_id: int, data: Dict):
         ))
 
 
-def upsert_video_analytics_by_key(db_path: Path, *, platform: str, video_id: str, data: Dict) -> int:
+def upsert_video_analytics_by_key(
+    db_path: Path, *, platform: str, video_id: str, data: Dict, snapshot_day: Optional[str] = None,
+) -> int:
     """
     Insert or update a video_analytics row by (platform, video_id).
     Returns row id.
@@ -516,6 +524,8 @@ def upsert_video_analytics_by_key(db_path: Path, *, platform: str, video_id: str
                     row_id,
                 ),
             )
+            if snapshot_day:
+                _store_daily_snapshot(conn, row_id, snapshot_day, data)
             conn.commit()
             return row_id
 
@@ -546,8 +556,80 @@ def upsert_video_analytics_by_key(db_path: Path, *, platform: str, video_id: str
                 raw_json,
             ),
         )
+        row_id = cursor.lastrowid
+        if snapshot_day:
+            _store_daily_snapshot(conn, row_id, snapshot_day, data)
         conn.commit()
-        return cursor.lastrowid
+        return row_id
+
+
+def _store_daily_snapshot(conn, row_id, day, data):
+    fields = ("play_count", "like_count", "comment_count", "collect_count", "share_count")
+    values = [data.get(field) for field in fields]
+    today = conn.execute("""
+        SELECT id FROM analytics_history WHERE video_analytics_id = ?
+        AND recorded_at >= ? AND recorded_at < date(?, '+1 day')
+        ORDER BY id DESC LIMIT 1
+    """, (row_id, day, day)).fetchone()
+    if today:
+        assignments = ", ".join(f"{field} = COALESCE(?, {field})" for field in fields)
+        conn.execute(f"UPDATE analytics_history SET {assignments} WHERE id = ?", [*values, today[0]])
+    else:
+        conn.execute("""
+            INSERT INTO analytics_history (
+                video_analytics_id, play_count, like_count, comment_count, collect_count, share_count, recorded_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+        """, (row_id, *values, day))
+
+
+def read_instagram_history_progress(db_path, account_id):
+    with sqlite3.connect(db_path) as conn:
+        row = conn.execute("SELECT checkpoint FROM instagram_history_progress WHERE account_id = ?", (account_id,)).fetchone()
+    return row[0] if row else "{}"
+
+
+def save_instagram_history_progress(db_path, account_id, previous, progress):
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("""
+            INSERT INTO instagram_history_progress(account_id, checkpoint) VALUES (?, ?)
+            ON CONFLICT(account_id) DO UPDATE SET checkpoint = excluded.checkpoint
+            WHERE instagram_history_progress.checkpoint = ?
+        """, (account_id, json.dumps(progress), previous))
+
+
+def get_instagram_daily_deltas(db_path, *, account_ids=None, start_date=None, end_date=None):
+    fields = {
+        "play_count": "playCount", "like_count": "likeCount",
+        "comment_count": "commentCount", "collect_count": "collectCount",
+    }
+    where, params = _build_filter_clause(platform="instagram", account_ids=account_ids)
+    lag_fields = ", ".join(
+        f"{field} - LAG({field}) OVER ordered AS {alias}" for field, alias in fields.items()
+    )
+    sums = ", ".join(f"SUM({alias}) AS {alias}" for alias in fields.values())
+    with sqlite3.connect(db_path) as conn:
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute(f"""
+            WITH snapshots AS (
+                SELECT h.*, substr(h.recorded_at, 1, 10) AS day,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY h.video_analytics_id, substr(h.recorded_at, 1, 10) ORDER BY h.id DESC
+                       ) AS within_day
+                FROM analytics_history h
+                JOIN (SELECT id FROM video_analytics {where}) v ON h.video_analytics_id = v.id
+            ), deltas AS (
+                SELECT day, LAG(day) OVER ordered AS previous_day, {lag_fields}
+                FROM snapshots WHERE within_day = 1
+                WINDOW ordered AS (PARTITION BY video_analytics_id ORDER BY day)
+            )
+            SELECT day AS date, {sums}
+            FROM deltas
+            WHERE day = date(previous_day, '+1 day') AND (? IS NULL OR day >= ?) AND (? IS NULL OR day <= ?)
+            GROUP BY day
+            HAVING {" OR ".join(f"SUM({alias}) IS NOT NULL" for alias in fields.values())}
+            ORDER BY day
+        """, [*params, start_date, start_date, end_date, end_date]).fetchall()
+    return [dict(row) for row in rows]
 
 
 def record_analytics_history(db_path: Path, video_analytics_id: int):

@@ -49,6 +49,7 @@ const platformTabs: { label: string; value: PlatformKey }[] = [
   { label: "小红书", value: "xiaohongshu" },
   { label: "B站", value: "bilibili" },
   { label: "TikTok", value: "tiktok" },
+  { label: "Instagram", value: "instagram" },
 ]
 
 const platformLabelMap: Record<PlatformKey, string> = {
@@ -59,6 +60,7 @@ const platformLabelMap: Record<PlatformKey, string> = {
   xiaohongshu: "小红书",
   bilibili: "B站",
   tiktok: "TikTok",
+  instagram: "Instagram",
 }
 
 // Explicit sentinel so the backend can distinguish a user-requested local test
@@ -156,6 +158,7 @@ function AccountPageContent() {
   const [isStatusChecking, setIsStatusChecking] = useState(false)
   const [dialogOpen, setDialogOpen] = useState(false)
   const [formState, setFormState] = useState<AccountFormState>({ name: "", note: "", platform: "kuaishou" })
+  const isInstagramLogin = formState.platform === "instagram"
   const [bindingStatus, setBindingStatus] = useState<"idle" | "pending" | "code" | "confirming" | "saving" | "success" | "error">("idle")
   const [qrImage, setQrImage] = useState<string | null>(null)
   const [loginMessage, setLoginMessage] = useState("")
@@ -166,6 +169,7 @@ function AccountPageContent() {
   const pollIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null)
   const pollTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const activeSessionRef = useRef<string | null>(null)
+  const loginAttemptRef = useRef(0)
 
   const stopPolling = useCallback(() => {
     if (pollIntervalRef.current) {
@@ -180,6 +184,7 @@ function AccountPageContent() {
   }, [])
 
   const cancelActiveLoginSession = useCallback(async () => {
+    loginAttemptRef.current += 1
     const sessionId = activeSessionRef.current
     stopPolling()
     if (!sessionId) return
@@ -321,57 +326,41 @@ function AccountPageContent() {
       return
     }
 
-    await cancelActiveLoginSession()
+    const cancellation = cancelActiveLoginSession()
+    const attempt = loginAttemptRef.current
+    await cancellation
+    if (attempt !== loginAttemptRef.current) return
     setBindingStatus("pending")
-      setQrImage(null)
-      setLoginMessage("")
+    setQrImage(null)
+    setLoginMessage("")
 
     const currentLoginId = formState.name || `account_${Date.now()}`
+    const platform = formState.platform === "channels" ? "tencent" : formState.platform === "all" ? "douyin" : formState.platform
 
     try {
       // Step 1: 查询最佳登录方式
-      const platformMap: Record<PlatformKey, string> = {
-        all: "douyin",
-        kuaishou: "kuaishou",
-        douyin: "douyin",
-        channels: "tencent",
-        xiaohongshu: "xiaohongshu",
-        bilibili: "bilibili",
-        tiktok: "tiktok",
-      }
-
-      const platform = platformMap[formState.platform]
       const unifiedUrl = `/api/v1/auth/login/unified?platform=${platform}&account_id=${encodeURIComponent(currentLoginId)}`
 
       const unifiedRes = await fetch(unifiedUrl)
-      const unifiedData = await unifiedRes.json()
+      if (attempt !== loginAttemptRef.current) return
+      if (!unifiedRes.ok) throw new Error("登录服务暂时不可用")
 
-      await startApiLogin(currentLoginId)
+      await startApiLogin(platform, currentLoginId, attempt)
     } catch (error) {
+      if (attempt !== loginAttemptRef.current) return
       console.error('Login initialization failed:', error)
       setBindingStatus("error")
       toast({
         variant: "destructive",
         title: "登录初始化失败",
-        description: "二维码获取失败，请重试或联系管理员",
+        description: isInstagramLogin ? "无法打开 Instagram 登录窗口，请重试。" : "二维码获取失败，请重试或联系管理员",
       })
     }
   }
 
-  const startApiLogin = async (loginId: string) => {
+  const startApiLogin = async (platform: string, loginId: string, attempt: number) => {
     try {
       // Step 1: 生成二维码
-      const platformMap: Record<PlatformKey, string> = {
-        all: "douyin",
-        kuaishou: "kuaishou",
-        douyin: "douyin",
-        channels: "tencent",
-        xiaohongshu: "xiaohongshu",
-        bilibili: "bilibili",
-        tiktok: "tiktok",
-      }
-
-      const platform = platformMap[formState.platform]
       const loginNetworkQuery = selectedLoginProxyId === LOCAL_DIRECT_LOGIN_PROXY
         ? ""
         : `&ip_id=${encodeURIComponent(selectedLoginProxyId)}`
@@ -391,22 +380,31 @@ function AccountPageContent() {
         console.error("Failed to parse QR response", err, rawText)
       }
 
+      if (attempt !== loginAttemptRef.current) {
+        if (qrData?.qr_id) {
+          await fetch(`/api/v1/auth/sessions/${encodeURIComponent(qrData.qr_id)}`, { method: "DELETE" })
+        }
+        return
+      }
       if (!qrRes.ok || !qrData?.success) {
+        const detail = qrData?.detail
         const msg =
-          qrData?.detail ||
+          (typeof detail === "string" ? detail : detail?.error) ||
           qrData?.error ||
           qrData?.message ||
           rawText ||
           `请求失败（状态码 ${qrRes.status}）`
-        throw new Error(msg || "生成二维码失败")
+        throw new Error(msg || (isInstagramLogin ? "打开 Instagram 登录窗口失败" : "生成二维码失败"))
       }
 
       // Step 2: 显示二维码；快手走有头浏览器登录，不再把二维码塞进弹窗里。
       const isKuaishou = formState.platform === "kuaishou"
-      setQrImage(isKuaishou ? null : qrData.qr_image)
+      setQrImage(isKuaishou || isInstagramLogin ? null : qrData.qr_image)
       setBindingStatus("code")
       setLoginMessage(
-        isKuaishou
+        isInstagramLogin
+          ? "请在新开的 Instagram 浏览器窗口完成登录和安全验证"
+          : isKuaishou
           ? "快手已打开有头浏览器，请在弹出的浏览器窗口完成扫码登录"
           : "请使用手机扫码，并在手机端确认登录"
       )
@@ -445,14 +443,14 @@ function AccountPageContent() {
           if (statusData.status === 'confirmed') {
             stopPolling()
             setBindingStatus("success")
-            setLoginMessage("账号已保存，正在刷新账号列表，无需重复扫码。")
+            setLoginMessage(isInstagramLogin ? "账号已保存，正在刷新账号列表。" : "账号已保存，正在刷新账号列表，无需重复扫码。")
             const proxyBinding = statusData.data?.proxy_binding
             toast({
               variant: proxyBinding?.bound === false ? "destructive" : "success",
-              title: proxyBinding?.bound === false ? "账号已登录，代理绑定失败" : "扫码已确认",
+              title: proxyBinding?.bound === false ? "账号已登录，代理绑定失败" : isInstagramLogin ? "Instagram 已登录" : "扫码已确认",
               description: proxyBinding?.bound === false
                 ? (proxyBinding.error || "请到 IP 资源池手动核对绑定关系。")
-                : "账号已绑定，登录代理已自动关联。",
+                : proxyBinding?.bound ? "账号已绑定，登录代理已自动关联。" : "账号已绑定。",
             })
 
             // Refresh account list right away.
@@ -474,7 +472,7 @@ function AccountPageContent() {
               toast({
                 variant: "success",
                 title: "账号已添加",
-                description: proxyBinding?.bound === false ? "账号信息已同步，请处理代理绑定提示。" : "账号信息与登录代理已同步。",
+                description: proxyBinding?.bound === false ? "账号信息已同步，请处理代理绑定提示。" : "账号信息已同步。",
               })
             }, 500)
           } else if (statusData.status === 'scanned') {
@@ -491,16 +489,16 @@ function AccountPageContent() {
             setBindingStatus("saving")
             setLoginMessage(statusData.message || "登录已确认，正在保存账号，请稍候...")
           } else if (statusData.status === 'waiting' && lastPhase === 'waiting') {
-            setLoginMessage(statusData.message?.includes("小红书主站")
+            setLoginMessage(isInstagramLogin || statusData.message?.includes("小红书主站")
               ? statusData.message : "正在等待平台检测登录，请在打开的浏览器中完成登录。")
           } else if (statusData.status === 'expired') {
             stopPolling()
             setBindingStatus("error")
-            setLoginMessage("二维码已过期，请重新获取二维码。")
+            setLoginMessage(isInstagramLogin ? statusData.message || "请重新打开 Instagram 登录窗口。" : "二维码已过期，请重新获取二维码。")
             toast({
               variant: "destructive",
-              title: "二维码已过期",
-              description: "请重新获取二维码。",
+              title: isInstagramLogin ? "登录窗口已关闭或过期" : "二维码已过期",
+              description: isInstagramLogin ? "请重新打开登录窗口。" : "请重新获取二维码。",
             })
           } else if (statusData.status === 'failed') {
             stopPolling()
@@ -537,11 +535,12 @@ function AccountPageContent() {
           title: "登录超时",
           description: lastPhase === "saving" ? "请先检查账号列表，不要重复登录。" : "请检查浏览器中的登录状态。",
         })
-      }, 300000)
+      }, isInstagramLogin ? (Number(qrData.expires_in) || 600) * 1000 : 300000)
 
     } catch (error) {
+      if (attempt !== loginAttemptRef.current) return
       console.error('API login error:', error)
-      const message = error instanceof Error ? error.message : "登录请求失败，请重新获取二维码。"
+      const message = error instanceof Error ? error.message : isInstagramLogin ? "请重新打开 Instagram 登录窗口。" : "登录请求失败，请重新获取二维码。"
       setLoginMessage(message)
       setBindingStatus("error")
       toast({
@@ -575,8 +574,8 @@ function AccountPageContent() {
 
     if (bindingStatus !== "success") {
       toast({
-        title: "等待扫码完成",
-        description: "请先点击“获取二维码”并在手机端确认登录",
+        title: isInstagramLogin ? "等待 Instagram 登录完成" : "等待扫码完成",
+        description: isInstagramLogin ? "请打开 Instagram 登录窗口并完成登录。" : "请先点击“获取二维码”并在手机端确认登录",
       })
       return
     }
@@ -750,7 +749,7 @@ function AccountPageContent() {
                     </button>
                   </TooltipTrigger>
                   <TooltipContent side="top" className="border-white/10 bg-black text-white">
-                    跳转创作中心
+                    {row.original.platform === "instagram" ? "打开 Instagram" : "跳转创作中心"}
                   </TooltipContent>
                 </Tooltip>
               </TooltipProvider>
@@ -937,8 +936,8 @@ function AccountPageContent() {
               </DialogTrigger>
               <DialogContent>
                 <DialogHeader>
-                  <DialogTitle>{formState.id ? "编辑账号" : "扫码绑定账号"}</DialogTitle>
-                  <DialogDescription>支持选择平台、昵称并通过扫码或浏览器完成绑定</DialogDescription>
+                  <DialogTitle>{formState.id ? "编辑账号" : "添加账号"}</DialogTitle>
+                  <DialogDescription>选择平台和登录网络后完成绑定</DialogDescription>
                 </DialogHeader>
                 <div className="space-y-4">
                   <div className="space-y-2">
@@ -962,6 +961,7 @@ function AccountPageContent() {
                         <SelectItem value="xiaohongshu">小红书</SelectItem>
                         <SelectItem value="bilibili">B站</SelectItem>
                         <SelectItem value="tiktok">TikTok</SelectItem>
+                        <SelectItem value="instagram">Instagram</SelectItem>
                       </SelectContent>
                     </Select>
                   </div>
@@ -993,7 +993,7 @@ function AccountPageContent() {
                           )}
                         </SelectContent>
                       </Select>
-                      <p className="text-xs text-white/50">选择代理时，扫码、确认与账号信息读取全程使用该代理，成功后自动绑定；本地直连仅用于测试，不绑定 IP。</p>
+                      <p className="text-xs text-white/50">所选代理用于完成登录并在登录成功后绑定账号。本地直连仅用于测试。</p>
                     </div>
                   )}
                   <div className="space-y-2">
@@ -1007,10 +1007,12 @@ function AccountPageContent() {
                   {!formState.id && (
                     <div className="rounded-2xl border border-white/10 bg-black p-4">
                       <p className="text-sm font-semibold">
-                        {formState.platform === "kuaishou" ? "浏览器登录" : "二维码登录"}
+                        {isInstagramLogin || formState.platform === "kuaishou" ? "浏览器登录" : "二维码登录"}
                       </p>
                       <p className="text-xs text-white/60">
-                        {bindingStatus === "saving" || bindingStatus === "success"
+                        {isInstagramLogin
+                          ? "请在 Instagram 官方窗口输入账号密码并完成网站要求的验证。"
+                          : bindingStatus === "saving" || bindingStatus === "success"
                           ? "平台登录已确认，无需再次扫码"
                           : bindingStatus === "confirming"
                             ? "扫码已完成，等待平台确认"
@@ -1019,45 +1021,53 @@ function AccountPageContent() {
                       <div className="mt-4 flex flex-col items-center justify-center gap-3 py-4">
                         {bindingStatus === "idle" && (
                           <Button variant="secondary" onClick={startBinding}>
-                            <QrCode className="h-4 w-4" />
-                            获取二维码
+                            {isInstagramLogin ? <ExternalLink className="h-4 w-4" /> : <QrCode className="h-4 w-4" />}
+                            {isInstagramLogin ? "打开 Instagram 登录" : "获取二维码"}
                           </Button>
                         )}
                         {bindingStatus === "pending" && (
                           <div className="flex flex-col items-center gap-2 text-sm text-white/70 w-full px-8">
                             <Loader2 className="h-6 w-6 animate-spin text-white" />
-                            <span>正在初始化二维码...</span>
+                            <span>{isInstagramLogin ? "正在打开 Instagram 登录窗口…" : "正在初始化二维码..."}</span>
                             <Progress value={33} className="w-full h-1 mt-2" />
                           </div>
                         )}
                         {bindingStatus === "code" && (
                           <div className="flex flex-col items-center gap-3">
-                            {formState.platform !== "kuaishou" && qrImage ? (
-                              <img
-                                src={qrImage}
-                                alt="登录二维码"
-                                className="h-40 w-40 rounded-2xl border border-white/10 bg-black p-3 object-contain"
-                                onError={() => {
-                                  setLoginMessage(`${platformLabelMap[formState.platform]} 登录浏览器已打开，请在弹出的浏览器窗口完成扫码确认`)
-                                }}
-                              />
+                            {isInstagramLogin ? (
+                              <p role="status" className="max-w-xs text-center text-sm text-white/70">
+                                {loginMessage || "请在 Instagram 窗口完成登录。"}
+                              </p>
                             ) : (
-                              <div className="flex h-40 w-40 items-center justify-center rounded-2xl border border-white/10 bg-black p-3 text-center text-xs text-white/60">
-                                {formState.platform === "kuaishou"
-                                  ? "快手浏览器已打开，请在弹出的窗口完成扫码确认"
-                                  : "登录浏览器已打开，请在弹出的窗口完成扫码确认"}
-                              </div>
-                            )}
-                            <p className="text-xs text-white/60">
-                              {formState.platform === "kuaishou"
-                                ? "请在快手浏览器窗口中完成扫码"
-                                : `请使用 ${platformLabelMap[formState.platform]} App 扫码`}
-                            </p>
-                            {loginMessage && (
-                              <p className="max-w-xs text-center text-xs text-amber-200">{loginMessage}</p>
+                              <>
+                                {formState.platform !== "kuaishou" && qrImage ? (
+                                  <img
+                                    src={qrImage}
+                                    alt="登录二维码"
+                                    className="h-40 w-40 rounded-2xl border border-white/10 bg-black p-3 object-contain"
+                                    onError={() => {
+                                      setLoginMessage(`${platformLabelMap[formState.platform]} 登录浏览器已打开，请在弹出的浏览器窗口完成扫码确认`)
+                                    }}
+                                  />
+                                ) : (
+                                  <div className="flex h-40 w-40 items-center justify-center rounded-2xl border border-white/10 bg-black p-3 text-center text-xs text-white/60">
+                                    {formState.platform === "kuaishou"
+                                      ? "快手浏览器已打开，请在弹出的窗口完成扫码确认"
+                                      : "登录浏览器已打开，请在弹出的窗口完成扫码确认"}
+                                  </div>
+                                )}
+                                <p className="text-xs text-white/60">
+                                  {formState.platform === "kuaishou"
+                                    ? "请在快手浏览器窗口中完成扫码"
+                                    : `请使用 ${platformLabelMap[formState.platform]} App 扫码`}
+                                </p>
+                                {loginMessage && (
+                                  <p className="max-w-xs text-center text-xs text-amber-200">{loginMessage}</p>
+                                )}
+                              </>
                             )}
                             <Button size="sm" variant="ghost" className="rounded-xl bg-white/10" onClick={startBinding}>
-                              刷新二维码
+                              {isInstagramLogin ? "重新打开登录窗口" : "刷新二维码"}
                             </Button>
                           </div>
                         )}
@@ -1073,7 +1083,7 @@ function AccountPageContent() {
                             <Loader2 className="h-7 w-7 animate-spin text-emerald-200" />
                             <p className="text-sm font-semibold text-emerald-100">登录已确认，正在保存账号</p>
                             <p className="text-xs text-emerald-100/70">{loginMessage}</p>
-                            <p className="text-xs text-emerald-100/70">浏览器自动关闭属于正常流程，无需再次扫码，完成后自动刷新账号列表。</p>
+                            <p className="text-xs text-emerald-100/70">{isInstagramLogin ? "完成后会自动刷新账号列表。" : "浏览器自动关闭属于正常流程，无需再次扫码，完成后自动刷新账号列表。"}</p>
                           </div>
                         )}
                         {bindingStatus === "success" && (
@@ -1084,9 +1094,9 @@ function AccountPageContent() {
                         )}
                         {bindingStatus === "error" && (
                           <div className="flex flex-col items-center gap-2 rounded-2xl border border-red-500/30 bg-red-500/10 p-3 text-sm text-red-100">
-                            <span>{loginMessage || "连接出错，请重新获取二维码"}</span>
+                            <span>{loginMessage || (isInstagramLogin ? "连接出错，请重新打开登录窗口" : "连接出错，请重新获取二维码")}</span>
                             <Button size="sm" variant="ghost" className="rounded-xl bg-white/10" onClick={startBinding}>
-                              重新获取
+                              {isInstagramLogin ? "重新打开登录窗口" : "重新获取"}
                             </Button>
                           </div>
                         )}
@@ -1095,7 +1105,11 @@ function AccountPageContent() {
                   )}
                 </div>
                 <DialogFooter>
-                  <Button variant="ghost" className="rounded-2xl border border-white/10 bg-white/5" onClick={() => setDialogOpen(false)}>
+                  <Button variant="ghost" className="rounded-2xl border border-white/10 bg-white/5" onClick={() => {
+                    void cancelActiveLoginSession()
+                    setDialogOpen(false)
+                    resetDialogState()
+                  }}>
                     取消
                   </Button>
                   <Button

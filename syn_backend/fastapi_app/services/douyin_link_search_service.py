@@ -8,7 +8,7 @@ import re
 import socket
 import sqlite3
 import time
-from contextlib import closing
+from contextlib import closing, nullcontext
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 from urllib.parse import urljoin, urlparse
@@ -22,6 +22,7 @@ from fastapi_app.services.comment_image_service import (
     decode_comment_templates,
     normalize_comment_templates,
 )
+from fastapi_app.services.outreach_scheduler import ScheduledOutreach
 from myUtils.cookie_manager import cookie_manager
 
 DB_PATH = Path(settings.DATABASE_PATH)
@@ -334,8 +335,10 @@ def extract_aweme_id(value: Any) -> str:
     return parse_douyin_link(value)[0]
 
 
-class DouyinLinkSearchService:
+class DouyinLinkSearchService(ScheduledOutreach):
     """Open one Douyin video per account by searching its link on the homepage."""
+
+    task_table = "douyin_link_search_tasks"
 
     def __init__(self, db_path: Path = DB_PATH) -> None:
         self.db_path = Path(db_path)
@@ -416,6 +419,7 @@ class DouyinLinkSearchService:
                 """
             )
             # Lightweight migrations for databases created by earlier builds.
+            self._ensure_schedule_columns(conn)
             self._ensure_column(conn, "douyin_link_search_tasks", "comment_templates_json", "TEXT NOT NULL DEFAULT '[]'")
             self._ensure_column(conn, "douyin_link_search_results", "comment_text", "TEXT")
             self._ensure_column(conn, "douyin_link_search_results", "image_paths_json", "TEXT")
@@ -641,8 +645,11 @@ class DouyinLinkSearchService:
         return self.get_task(task_id)
 
     def delete_task(self, task_id: int) -> None:
-        task = self.get_task(task_id)
-        with closing(self._connect()) as conn:
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            task = conn.execute("SELECT status FROM douyin_link_search_tasks WHERE id = ?", (task_id,)).fetchone()
+            if task is None:
+                raise ValueError("链接搜索任务不存在")
             active_run = conn.execute(
                 "SELECT id FROM douyin_link_search_runs "
                 "WHERE task_id = ? AND status IN (?, ?, ?) LIMIT 1",
@@ -653,13 +660,11 @@ class DouyinLinkSearchService:
                     "waiting_verification",
                 ),
             ).fetchone()
-        if active_run is not None or str(task["status"]) in ACTIVE_RUN_STATUSES:
-            raise ValueError("任务正在运行或等待人工验证，请先停止")
-        with closing(self._connect()) as conn:
+            if active_run is not None or str(task["status"]) in ACTIVE_RUN_STATUSES:
+                raise ValueError("任务正在运行或等待人工验证，请先停止")
             conn.execute("DELETE FROM douyin_link_search_results WHERE task_id = ?", (int(task_id),))
             conn.execute("DELETE FROM douyin_link_search_runs WHERE task_id = ?", (int(task_id),))
             conn.execute("DELETE FROM douyin_link_search_tasks WHERE id = ?", (int(task_id),))
-            conn.commit()
 
     # ------------------------------------------------------------------ runs
     def list_runs(self, task_id: int, *, limit: int = 100) -> Dict[str, Any]:
@@ -689,10 +694,10 @@ class DouyinLinkSearchService:
             ).fetchall()
         return {"total": len(rows), "items": [dict(row) for row in rows]}
 
-    def _create_run(self, task: Dict[str, Any]) -> int:
+    def _create_run(self, task: Dict[str, Any], *, transaction: sqlite3.Connection | None = None) -> int:
         now = now_beijing_iso()
         total = len(task["links"]) * len(task["account_ids"])
-        with closing(self._connect()) as conn:
+        with (nullcontext(transaction) if transaction is not None else closing(self._connect())) as conn:
             cursor = conn.execute(
                 """
                 INSERT INTO douyin_link_search_runs (
@@ -721,22 +726,27 @@ class DouyinLinkSearchService:
                             now,
                         ),
                     )
-            conn.commit()
-        return run_id
+            if transaction is None:
+                conn.commit()
+        try:
+            from fastapi_app.services import interaction_store
 
-    def _has_active_run(self, account_ids: Iterable[str]) -> bool:
-        placeholders = ",".join("?" for _ in account_ids)
-        if not placeholders:
-            return False
-        with closing(self._connect()) as conn:
-            rows = conn.execute(
-                "SELECT account_ids_json FROM douyin_link_search_tasks "
-                "WHERE status IN ('queued','running','waiting_verification')"
-            ).fetchall()
-        busy: set[str] = set()
-        for row in rows:
-            busy.update(_json_list(row["account_ids_json"]))
-        return any(str(account_id) in busy for account_id in account_ids)
+            for account_id in task["account_ids"]:
+                for link in task["links"]:
+                    aweme_id = extract_aweme_id(link)
+                    if not aweme_id:
+                        continue
+                    interaction_store.upsert_lead(
+                        platform="douyin",
+                        owner_account_id=str(account_id),
+                        target_user_key=f"video:{aweme_id}",
+                        source="link_search",
+                        source_id=aweme_id,
+                        payload={"link": link, "aweme_id": aweme_id},
+                    )
+        except Exception as exc:  # pragma: no cover - optional lead layer
+            logger.warning(f"[DouyinLinkSearch] lead ingest failed: {exc}")
+        return run_id
 
     def recover_interrupted_runs(self) -> int:
         """Mark runs left active by a previous process as interrupted."""
@@ -808,51 +818,53 @@ class DouyinLinkSearchService:
         for row in rows:
             await self._close_kept_browsers(int(row["id"]))
 
-    async def start_task(self, task_id: int) -> Dict[str, Any]:
+    async def start_task(self, task_id: int, *, scheduled_at: str | None = None) -> Dict[str, Any]:
         task = self.get_task(task_id)
-        if str(task["status"]) in ACTIVE_RUN_STATUSES:
-            raise ValueError("该任务已有链接搜索运行中")
-        if self._has_active_run(task["account_ids"]):
-            raise ValueError("选中账号已有链接搜索任务正在运行，请先停止")
-        # A new run means the operator is done inspecting the previous windows.
-        await self.close_task_browsers(task_id)
-        run_id = self._create_run(task)
-        self._update_task(task_id, status="queued", last_error=None, last_run_id=run_id)
 
-        async def execute() -> None:
-            try:
-                await self._execute_run(task_id, run_id)
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:  # noqa: BLE001
-                logger.warning(f"[DouyinLinkSearch] run={run_id} failed: {exc}")
-            finally:
-                self._running_tasks.pop(run_id, None)
-                self._stop_flags.pop(run_id, None)
+        def prepare():
+            with closing(self._connect()) as conn, conn:
+                conn.execute("BEGIN IMMEDIATE")
+                self._check_start(conn, task_id, scheduled_at, task["account_ids"])
+                run_id = self._create_run(task, transaction=conn)
+                conn.execute(
+                    "UPDATE douyin_link_search_tasks SET status = 'queued', last_error = NULL, last_run_id = ?, "
+                    "scheduled_at = NULL, schedule_error = NULL, schedule_wait_reason = NULL, updated_at = ? WHERE id = ?",
+                    (run_id, now_beijing_iso(), task_id),
+                )
+            return {"task": self.get_task(task_id), "run": self.get_run(run_id)}
 
-        self._running_tasks[run_id] = asyncio.create_task(execute())
-        return {"task": self.get_task(task_id), "run": self.get_run(run_id)}
+        async def execute(run_id):
+            await self.close_task_browsers(task_id)
+            await self._execute_run(task_id, run_id)
+
+        return await self._start_with_account_leases(task["account_ids"], prepare, execute)
 
     async def stop_run(self, run_id: int) -> Dict[str, Any]:
         run = self.get_run(run_id)
         if str(run["status"]) not in {"queued", "running", "waiting_verification"}:
             raise ValueError(f"当前运行状态为 {run['status']}，不能停止")
+        if self._stop_flags.get(run_id):
+            raise ValueError("当前运行正在停止")
         self._stop_flags[int(run_id)] = True
-        self._update_run(
-            run_id,
-            status="cancelled",
-            stopped_reason="用户已停止链接搜索任务",
-            finished_at=now_beijing_iso(),
-        )
-        self._update_task(int(run["task_id"]), status="ready")
-        task = self._running_tasks.get(int(run_id))
-        if task and not task.done():
-            task.cancel()
-            try:
-                await task
-            except (asyncio.CancelledError, Exception):  # noqa: BLE001
-                pass
-        await self._close_kept_browsers(run_id)
+        try:
+            task = self._running_tasks.get(int(run_id))
+            if task and not task.done():
+                task.cancel()
+                try:
+                    await task
+                except (asyncio.CancelledError, Exception):  # noqa: BLE001
+                    pass
+            await self._close_kept_browsers(run_id)
+        finally:
+            self._update_run(
+                run_id,
+                status="cancelled",
+                stopped_reason="用户已停止链接搜索任务",
+                finished_at=now_beijing_iso(),
+            )
+            self._update_task(int(run["task_id"]), status="ready")
+            self._stop_flags.pop(run_id, None)
+            self._running_tasks.pop(run_id, None)
         return self.get_run(run_id)
 
     # ------------------------------------------------------------------ execution
@@ -918,7 +930,7 @@ class DouyinLinkSearchService:
         finally:
             self._finalize_pending_results(run_id)
             counts = self._result_counts(run_id)
-            if str(self.get_run(run_id)["status"]) != "cancelled":
+            if not self._stop_flags.get(run_id) and str(self.get_run(run_id)["status"]) != "cancelled":
                 self._update_run(
                     run_id,
                     status="completed",
@@ -1006,6 +1018,11 @@ class DouyinLinkSearchService:
         account_id = str(account.get("account_id"))
         playwright = browser = context = page = None
         entered_count = 0
+        active_result_id = 0
+
+        def log_lifecycle(event: str, result_id: int) -> None:
+            logger.info(f"[DouyinLinkSearch] lifecycle run={run_id} result={result_id} event={event}")
+
         try:
             try:
                 playwright, browser, context, _, _ = await self._open_browser_staggered(
@@ -1016,6 +1033,9 @@ class DouyinLinkSearchService:
                     launch_lock=launch_lock,
                     launch_state=launch_state,
                 )
+                context.on("close", lambda *_: log_lifecycle("context_closed", active_result_id))
+                if browser is not None:
+                    browser.on("disconnected", lambda *_: log_lifecycle("browser_disconnected", active_result_id))
                 # Open the homepage first so the session is warm, then handle
                 # every link in its own freshly opened tab.
                 warm_page = await context.new_page()
@@ -1033,7 +1053,10 @@ class DouyinLinkSearchService:
                 result_id = int(row["id"])
                 if str(row["status"]) != "pending":
                     continue
+                active_result_id = result_id
                 search_page = await context.new_page()
+                search_page.on("close", lambda *_, item_id=result_id: log_lifecycle("page_closed", item_id))
+                search_page.on("crash", lambda *_, item_id=result_id: log_lifecycle("page_crashed", item_id))
                 entered = False
                 keep_tab = False
                 try:
@@ -1068,6 +1091,7 @@ class DouyinLinkSearchService:
                         )
                         extra_images = extra.get("image_paths") or []
                         if comment_status == "failed":
+                            log_lifecycle("comment_result_failed", result_id)
                             screenshot = await self._save_error_screenshot(
                                 search_page, f"run_{run_id}_result_{result_id}_failed"
                             )
@@ -1108,9 +1132,11 @@ class DouyinLinkSearchService:
                 finally:
                     if not keep_tab:
                         try:
+                            log_lifecycle("app_result_page_cleanup_requested", result_id)
                             await search_page.close()
                         except Exception:
                             pass
+                    active_result_id = 0
         except Exception as exc:  # noqa: BLE001 - isolate one account's failure
             logger.warning(
                 f"[DouyinLinkSearch] account={account_id} run={run_id} aborted: {exc}"
@@ -1125,6 +1151,8 @@ class DouyinLinkSearchService:
                     (playwright, browser, context)
                 )
             else:
+                if context is not None or browser is not None:
+                    log_lifecycle("app_account_cleanup_requested", 0)
                 for closer in (context, browser):
                     try:
                         if closer is not None:
@@ -1140,6 +1168,7 @@ class DouyinLinkSearchService:
     async def _close_kept_browsers(self, run_id: int) -> None:
         kept = self._kept_browsers.pop(int(run_id), [])
         for playwright, browser, context in kept:
+            logger.info(f"[DouyinLinkSearch] lifecycle run={run_id} result=0 event=app_kept_browser_cleanup_requested")
             for closer in (context, browser):
                 try:
                     if closer is not None:

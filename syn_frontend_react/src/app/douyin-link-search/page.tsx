@@ -1,9 +1,10 @@
 "use client"
 
 import { useCallback, useEffect, useMemo, useState } from "react"
-import { ExternalLink, Play, Plus, RefreshCw, Search, Square, Trash2 } from "lucide-react"
+import { Copy, ExternalLink, Play, Plus, RefreshCw, Search, Square, Trash2 } from "lucide-react"
 
 import { PageHeader } from "@/components/layout/page-scaffold"
+import { OutreachScheduleControls, OutreachScheduleInfo, outreachTaskStatus, type OutreachSchedule } from "@/components/outreach-schedule-controls"
 import {
   createEmptyDouyinCommentTemplate,
   DouyinCommentImagePreview,
@@ -13,6 +14,7 @@ import {
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
@@ -28,9 +30,14 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { Textarea } from "@/components/ui/textarea"
 import { useToast } from "@/components/ui/use-toast"
+import {
+  canCopyLinkSearchDiagnostics,
+  formatLinkSearchDiagnostics,
+  type LinkSearchDiagnosticDetails,
+} from "@/lib/link-search-diagnostics"
 
 type Account = { account_id?: string; id?: string; name?: string; original_name?: string; user_id?: string; platform?: string }
-type Task = {
+type Task = OutreachSchedule & {
   id: number
   name: string
   links: string[]
@@ -113,6 +120,9 @@ function accountName(account: Account) { return String(account.name || account.o
 function statusLabel(status: string) {
   return ({
     ready: "待启动",
+    scheduled: "已定时",
+    waiting_account: "等待账号空闲",
+    schedule_failed: "定时失败",
     queued: "已排队",
     running: "执行中",
     waiting_verification: "等待人工验证",
@@ -127,9 +137,10 @@ function statusLabel(status: string) {
 }
 function statusTone(status: string) {
   if (status === "waiting_verification") return "border-amber-400/40 bg-amber-400/10 text-amber-100"
-  if (["running", "queued"].includes(status)) return "border-cyan-400/40 bg-cyan-400/10 text-cyan-100"
+  if (["running", "queued", "scheduled"].includes(status)) return "border-cyan-400/40 bg-cyan-400/10 text-cyan-100"
   if (status === "completed" || status === "entered" || status === "sent") return "border-emerald-400/40 bg-emerald-400/10 text-emerald-100"
-  if (status === "failed") return "border-red-400/40 bg-red-400/10 text-red-100"
+  if (status === "failed" || status === "schedule_failed") return "border-red-400/40 bg-red-400/10 text-red-100"
+  if (status === "waiting_account") return "border-amber-400/40 bg-amber-400/10 text-amber-100"
   if (status === "cancelled" || status === "unconfirmed") return "border-amber-400/40 bg-amber-400/10 text-amber-100"
   return "border-white/15 bg-white/[0.04] text-white/60"
 }
@@ -201,6 +212,8 @@ export default function DouyinLinkSearchPage() {
   const [detailResult, setDetailResult] = useState<Result | null>(null)
   const [screenshotData, setScreenshotData] = useState<string | null>(null)
   const [screenshotLoading, setScreenshotLoading] = useState(false)
+  const [diagnosticsLoading, setDiagnosticsLoading] = useState(false)
+  const [diagnosticsReport, setDiagnosticsReport] = useState<string | null>(null)
 
   const douyinAccounts = useMemo(() => accounts.filter((item) => item.platform === "douyin"), [accounts])
   const accountNameById = useMemo(() => {
@@ -292,14 +305,14 @@ export default function DouyinLinkSearchPage() {
   useEffect(() => { setResultPage(1) }, [selectedRunId, resultFilter])
   useEffect(() => { setTaskPage(1) }, [taskQuery])
   useEffect(() => {
-    if (!runs.some((run) => isActiveRun(run.status))) return
+    if (!tasks.some((task) => task.scheduled_at || isActiveTask(task.status)) && !runs.some((run) => isActiveRun(run.status))) return
     const timer = window.setInterval(() => {
       void loadTasks()
       if (selectedTaskId) void loadRuns(selectedTaskId)
       if (selectedRunId) void loadResults(selectedRunId)
     }, 3000)
     return () => window.clearInterval(timer)
-  }, [loadResults, loadRuns, loadTasks, runs, selectedRunId, selectedTaskId])
+  }, [loadResults, loadRuns, loadTasks, runs, selectedRunId, selectedTaskId, tasks])
 
   const refresh = useCallback(async () => {
     await loadTasks()
@@ -399,6 +412,39 @@ export default function DouyinLinkSearchPage() {
     }
   }
 
+  const openDiagnostics = async (run: Run) => {
+    setDiagnosticsLoading(true)
+    try {
+      const electron = (window as Window & {
+        electronAPI?: { app?: { getInfo?: () => Promise<{ version?: string }> } }
+      }).electronAPI
+      const [resultsData, appInfo, details] = await Promise.all([
+        apiFetch<{ items: Result[] }>(`/api/douyin-link-search/runs/${run.id}/results?limit=2000`, {
+          signal: AbortSignal.timeout(5000),
+        }).catch(() => null),
+        Promise.resolve().then(() => electron?.app?.getInfo?.()).catch(() => undefined),
+        apiFetch<LinkSearchDiagnosticDetails>(`/api/douyin-link-search/runs/${run.id}/diagnostics`, {
+          signal: AbortSignal.timeout(12000),
+        }).catch(() => null),
+      ])
+      const items = Array.isArray(resultsData?.items) ? resultsData.items : null
+      setDiagnosticsReport(formatLinkSearchDiagnostics(run, items, appInfo?.version, details))
+    } finally {
+      setDiagnosticsLoading(false)
+    }
+  }
+
+  const copyDiagnostics = async () => {
+    if (!diagnosticsReport) return
+    try {
+      await navigator.clipboard.writeText(diagnosticsReport)
+      toast({ title: "诊断信息已复制" })
+      setDiagnosticsReport(null)
+    } catch {
+      toast({ title: "无法访问剪贴板", description: "请选中报告文字后按 Ctrl+C 复制。", variant: "destructive" })
+    }
+  }
+
   const loadScreenshot = async (path: string) => {
     setScreenshotData(null)
     setScreenshotLoading(true)
@@ -444,7 +490,7 @@ export default function DouyinLinkSearchPage() {
                 >
                   <div className="flex items-center justify-between gap-2">
                     <span className="truncate text-sm font-medium">{task.name}</span>
-                    <Badge variant="outline" className={statusTone(task.status)}>{statusLabel(task.status)}</Badge>
+                    <Badge variant="outline" className={statusTone(outreachTaskStatus(task))}>{statusLabel(outreachTaskStatus(task))}</Badge>
                   </div>
                   <div className="mt-2 h-1.5 w-full overflow-hidden rounded bg-white/10">
                     <div className="h-full bg-cyan-300/70" style={{ width: `${percent}%` }} />
@@ -469,14 +515,21 @@ export default function DouyinLinkSearchPage() {
                 <div className="min-w-0">
                   <div className="flex items-center gap-2">
                     <span className="truncate text-lg font-semibold">{selectedTask.name}</span>
-                    <Badge variant="outline" className={statusTone(selectedTask.status)}>{statusLabel(selectedTask.status)}</Badge>
+                    <Badge variant="outline" className={statusTone(outreachTaskStatus(selectedTask))}>{statusLabel(outreachTaskStatus(selectedTask))}</Badge>
                   </div>
                   <div className="mt-1 text-xs text-white/45">
                     {selectedTask.account_ids.length} 个账号 · {selectedTask.links.length} 条链接 · 并行 {selectedTask.parallel_limit}
                   </div>
+                  <OutreachScheduleInfo task={selectedTask} />
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
-                  <Button size="sm" onClick={() => void startTask()} disabled={busy || isActiveTask(selectedTask.status)}><Play className="mr-1 h-4 w-4" />启动</Button>
+                  <Button size="sm" onClick={() => void startTask()} disabled={busy || isActiveTask(selectedTask.status) || Boolean(selectedTask.scheduled_at)}><Play className="mr-1 h-4 w-4" />启动</Button>
+                  <OutreachScheduleControls key={selectedTask.id} task={selectedTask} disabled={busy || isActiveTask(selectedTask.status)} save={async (scheduledAt) => {
+                    await apiFetch(`/api/douyin-link-search/tasks/${selectedTask.id}/schedule`, {
+                      method: "POST", body: JSON.stringify({ scheduled_at: scheduledAt }),
+                    })
+                    await refresh()
+                  }} />
                   {selectedRun && isActiveRun(selectedRun.status) ? <Button size="sm" variant="outline" onClick={() => void stopRun(selectedRun.id)} disabled={busy}><Square className="mr-1 h-4 w-4" />停止</Button> : null}
                   <Button size="sm" variant="outline" onClick={() => void deleteTask()} disabled={busy || isActiveTask(selectedTask.status)}><Trash2 className="mr-1 h-4 w-4" />删除</Button>
                 </div>
@@ -514,6 +567,11 @@ export default function DouyinLinkSearchPage() {
                       <div className="flex flex-wrap items-center gap-2">
                         <Badge variant="outline" className={statusTone(latestRun.status)}>{statusLabel(latestRun.status)}</Badge>
                         <span className="text-xs text-white/45">运行 #{runNo(latestRun.id)} · {latestRun.started_at}</span>
+                        {canCopyLinkSearchDiagnostics(latestRun) ? (
+                          <Button size="sm" variant="outline" className="ml-auto" disabled={diagnosticsLoading} onClick={() => void openDiagnostics(latestRun)}>
+                            <Copy className="mr-1 h-3 w-3" />复制诊断信息
+                          </Button>
+                        ) : null}
                       </div>
                       <div className="mt-2 text-white/70">总数 {latestRun.total_count} · 完成 {latestRun.success_count} · 失败 {latestRun.failed_count}</div>
                       {latestRun.stopped_reason ? <div className="mt-2 text-xs text-amber-200">{latestRun.stopped_reason}</div> : null}
@@ -547,6 +605,11 @@ export default function DouyinLinkSearchPage() {
                           <TableCell className="whitespace-nowrap text-xs text-white/50">{run.started_at}</TableCell>
                           <TableCell className="text-right">
                             {isActiveRun(run.status) ? <Button size="sm" variant="outline" onClick={(event) => { event.stopPropagation(); void stopRun(run.id) }} disabled={busy}><Square className="mr-1 h-3 w-3" />停止</Button> : null}
+                            {canCopyLinkSearchDiagnostics(run) ? (
+                              <Button size="sm" variant="outline" disabled={diagnosticsLoading} onClick={(event) => { event.stopPropagation(); void openDiagnostics(run) }}>
+                                <Copy className="mr-1 h-3 w-3" />复制诊断信息
+                              </Button>
+                            ) : null}
                           </TableCell>
                         </TableRow>
                       ))}
@@ -768,6 +831,24 @@ export default function DouyinLinkSearchPage() {
           ) : null}
         </SheetContent>
       </Sheet>
+      <Dialog open={diagnosticsReport !== null} onOpenChange={(open) => { if (!open) setDiagnosticsReport(null) }}>
+        <DialogContent className="w-[calc(100%_-_2rem)] sm:max-w-3xl">
+          <DialogHeader>
+            <DialogTitle>链接搜索诊断信息</DialogTitle>
+            <DialogDescription>预览失败明细和本次运行的日志节选，复制后可手动发送给技术支持。</DialogDescription>
+          </DialogHeader>
+          <Textarea
+            aria-label="诊断报告内容"
+            readOnly
+            rows={20}
+            value={diagnosticsReport ?? ""}
+            className="max-h-[45vh] resize-none font-mono text-xs"
+          />
+          <DialogFooter>
+            <Button onClick={() => void copyDiagnostics()}><Copy className="mr-1 h-4 w-4" />复制</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </main>
   )
 }

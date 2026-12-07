@@ -25,7 +25,8 @@ const statusTabs = [
   { label: "待执行", value: "pending" },
   { label: "定时", value: "scheduled" },
   { label: "运行中", value: "running" },
-  // { label: "被取消", value: "cancelled" },
+  { label: "发布待确认", value: "pending_confirmation" },
+  { label: "已取消", value: "cancelled" },
   { label: "成功", value: "success" },
   { label: "失败", value: "error" },
 ]
@@ -129,6 +130,22 @@ export default function TasksPage() {
   } = useQuery({
     queryKey: ["tasks"],
     queryFn: () => fetcher<TasksResponse>(`/api/tasks`, tasksResponseSchema),
+    refetchInterval: (query) => {
+      const tasks = query.state.data?.data
+      if (tasks?.some(task => task.status === "running")) return 3000
+      return tasks?.some(task => task.status === "pending_confirmation") ? 12000 : false
+    },
+  })
+
+  const verifyInstagram = useMutation({
+    mutationFn: async (id: string) => {
+      const res = await fetch(`${backendBaseUrl}/api/v1/tasks/status/${encodeURIComponent(id)}/verify-instagram`, { method: "POST" })
+      const data = await res.json()
+      if (!res.ok) throw new Error(data.detail || "暂时无法核查")
+      return data
+    },
+    onSuccess: () => toast({ title: "已提交核查" }),
+    onError: (err) => toast({ title: err.message, variant: "destructive" }),
   })
 
   // 获取人工任务
@@ -311,7 +328,7 @@ export default function TasksPage() {
     }
   })
 
-  // 批量取消任务（支持强制取消running状态）
+  // 批量提交取消请求
   const batchCancelMutation = useMutation({
     mutationFn: async ({ taskIds, force }: { taskIds: string[], force: boolean }) => {
       console.log(`[Tasks] Batch cancelling tasks (force=${force}):`, taskIds)
@@ -445,7 +462,10 @@ export default function TasksPage() {
 
   const scheduledCount = summary?.scheduled ?? tasks.filter((task) => task.status === "scheduled").length
   const successCount = summary?.success ?? tasks.filter((task) => task.status === "success").length
-  const errorCount = summary?.error ?? tasks.filter((task) => task.status === "error").length
+  // 已取消不计入“发布成功”，归到“失败/异常”里一起提醒用户关注
+  const errorCount =
+    (summary?.error ?? tasks.filter((task) => task.status === "error").length) +
+    (summary?.cancelled ?? tasks.filter((task) => task.status === "cancelled").length)
 
   const platformLabels: Record<string, string> = {
     douyin: "抖音",
@@ -540,26 +560,11 @@ export default function TasksPage() {
                 <Button
                   variant="outline"
                   className="rounded-2xl border-orange-500/50 bg-orange-500/10 text-orange-200 hover:bg-orange-500/20"
-                  onClick={() => {
-                    console.log("[Tasks] Batch cancel button clicked", selectedTaskIds)
-                    batchCancelMutation.mutate({ taskIds: selectedTaskIds, force: false })
-                  }}
+                  onClick={() => batchCancelMutation.mutate({ taskIds: selectedTaskIds, force: true })}
                   disabled={batchCancelMutation.isPending}
                 >
                   <Ban className="h-4 w-4 mr-2" />
                   取消任务 ({selectedTaskIds.length})
-                </Button>
-                <Button
-                  variant="outline"
-                  className="rounded-2xl border-red-500/50 bg-red-500/10 text-red-200 hover:bg-red-500/20"
-                  onClick={() => {
-                    console.log("[Tasks] Batch force cancel button clicked", selectedTaskIds)
-                    batchCancelMutation.mutate({ taskIds: selectedTaskIds, force: true })
-                  }}
-                  disabled={batchCancelMutation.isPending}
-                >
-                  <Ban className="h-4 w-4 mr-2" />
-                  强制取消 ({selectedTaskIds.length})
                 </Button>
                 <Button
                   variant="outline"
@@ -811,8 +816,12 @@ export default function TasksPage() {
                               className={
                                 task.status === "success"
                                   ? "bg-emerald-500/20 text-emerald-200"
+                                  : task.status === "pending_confirmation"
+                                    ? "bg-amber-500/20 text-amber-200"
                                   : task.status === "error"
                                     ? "bg-red-500/20 text-red-200"
+                                    : task.status === "cancelled"
+                                      ? "bg-red-500/10 text-red-300"
                                     : task.status === "scheduled"
                                       ? "bg-amber-500/20 text-amber-200"
                                       : task.status === "running"
@@ -820,19 +829,41 @@ export default function TasksPage() {
                                         : "bg-white/10 text-white"
                               }
                             >
-                              {task.status === "scheduled"
+                              {task.status === "pending_confirmation" ? "发布待确认" : task.status === "scheduled"
                                 ? "已定时"
                                 : task.status === "success"
                                   ? "成功"
                                   : task.status === "error"
                                     ? "失败"
+                                    : task.status === "cancelled"
+                                      ? "已取消"
                                     : task.status === "running"
                                       ? "运行中"
                                       : "等待中"}
                             </Badge>
+                            {(task.status === "pending_confirmation" || task.diagnostic) && (
+                              <div className="mt-2 max-w-60 space-y-1 text-xs text-white/60">
+                                {task.diagnostic?.stage && <p>{task.diagnostic.stage}</p>}
+                                {task.diagnostic?.page_message && <p>{task.diagnostic.page_message}</p>}
+                                {task.result && <p>{task.result}</p>}
+                                {task.diagnostic?.screenshot && (
+                                  <a className="text-blue-300 hover:underline" target="_blank" rel="noreferrer"
+                                    href={`${backendBaseUrl}/api/v1/tasks/status/${encodeURIComponent(task.id)}/diagnostic`}>
+                                    查看截图
+                                  </a>
+                                )}
+                              </div>
+                            )}
                           </TableCell>
                           <TableCell className="text-right">
                             <div className="flex justify-end gap-2">
+                              {task.publishUrl && <Button size="sm" variant="ghost" asChild>
+                                <a href={task.publishUrl} target="_blank" rel="noreferrer">查看作品</a>
+                              </Button>}
+                              {task.status === "pending_confirmation" && (
+                                <Button size="sm" variant="ghost" disabled={verifyInstagram.isPending}
+                                  onClick={() => verifyInstagram.mutate(task.id)}>核查结果</Button>
+                              )}
                               {task.status === "error" && (
                                 <Button
                                   variant="ghost"
@@ -867,28 +898,9 @@ export default function TasksPage() {
                                 <Button
                                   variant="ghost"
                                   size="sm"
-                                  onClick={() => {
-                                    console.log("[Tasks] Force cancel clicked", task.id, task)
-                                    console.log("[Tasks] cancelTaskMutation object:", cancelTaskMutation)
-                                    console.log("[Tasks] About to call mutate")
-                                    try {
-                                      cancelTaskMutation.mutate({ taskId: task.id, force: true })
-                                      console.log("[Tasks] mutate called successfully")
-                                    } catch (err) {
-                                      console.error("[Tasks] Error calling mutate:", err)
-                                    }
-                                    // Temporarily removed confirm for testing
-                                    // const confirmed = confirm("⚠️ 确定强制取消正在运行的任务吗？")
-                                    // console.log("[Tasks] Confirm result:", confirmed)
-                                    // if (confirmed) {
-                                    //   console.log("[Tasks] Calling cancelTaskMutation with force=true", task.id)
-                                    //   cancelTaskMutation.mutate({ taskId: task.id, force: true })
-                                    // } else {
-                                    //   console.log("[Tasks] User cancelled force cancel action")
-                                    // }
-                                  }}
+                                  onClick={() => cancelTaskMutation.mutate({ taskId: task.id, force: true })}
                                   disabled={cancelTaskMutation.isPending}
-                                  title="强制取消运行中的任务（测试版-无确认）"
+                                  title="请求停止运行中的任务"
                                 >
                                   <Ban className="h-4 w-4 text-red-400" />
                                 </Button>

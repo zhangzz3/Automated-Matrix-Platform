@@ -19,6 +19,7 @@ from utils.video_probe import probe_video_metadata
 from ..base import BasePlatform
 from ..path_utils import resolve_cookie_file, resolve_video_file
 from utils.runtime_paths import runtime_logs_dir
+from myUtils.cancellation import TaskCancelled, begin_publish_submission, raise_if_cancelled
 
 logger = logging.getLogger(__name__)
 
@@ -523,6 +524,7 @@ class DouyinUpload(BasePlatform):
                     account_name=account_name_for_verification,
                     task_title=title,
                     cover_aspect_ratio=cover_aspect_ratio,
+                    task_id=kwargs.get("task_id"),
                 )
 
                 # 保存Cookie
@@ -544,6 +546,8 @@ class DouyinUpload(BasePlatform):
                     }
                 }
                 
+        except TaskCancelled:
+            raise
         except Exception as e:
             logger.exception(f"[DouyinUpload] 上传失败: {e}")
             try:
@@ -1906,11 +1910,13 @@ class DouyinUpload(BasePlatform):
         account_name: Optional[str] = None,
         task_title: Optional[str] = None,
         cover_aspect_ratio: Optional[str] = None,
+        task_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """点击发布按钮"""
         logger.info("[DouyinUpload] 准备点击发布按钮...")
         await self._dismiss_blocking_overlays(page)
-
+        # 检查点③-预检：点提交前先看是否已取消（省掉最长 60 秒的无谓等待）
+        raise_if_cancelled(task_id, stage="准备点击发布按钮前")
         # 等待发布按钮可用
         max_wait = 60
         start = time.monotonic()
@@ -1931,6 +1937,8 @@ class DouyinUpload(BasePlatform):
                 if await publish_button.count() and await publish_button.is_visible():
                     try:
                         if await publish_button.is_enabled():
+                            # 检查点③：真正提交前的最后一刻。此处之后视频已发往平台，无法撤回
+                            begin_publish_submission("点击抖音发布按钮前", task_id)
                             await publish_button.click(timeout=5000)
                             logger.info("[DouyinUpload] 已点击发布按钮，等待跳转...")
 
@@ -1974,6 +1982,8 @@ class DouyinUpload(BasePlatform):
                                 evidence["confirmation"] = "success_text"
                                 return evidence
                             logger.warning("[DouyinUpload] 发布后未检测到跳转，继续等待...")
+                    except TaskCancelled:
+                        raise
                     except Exception as e:
                         message = str(e) or repr(e)
                         if any(marker in message for marker in (
@@ -1988,6 +1998,8 @@ class DouyinUpload(BasePlatform):
                         logger.debug(f"[DouyinUpload] 发布按钮不可用: {e}")
 
                 await asyncio.sleep(1)
+            except TaskCancelled:
+                raise
             except Exception as e:
                 message = str(e) or repr(e)
                 if any(marker in message for marker in (

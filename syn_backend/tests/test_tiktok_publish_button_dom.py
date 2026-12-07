@@ -35,9 +35,7 @@ class _Page:
 def test_publish_button_bounds_match_current_tiktok_studio_columns():
     bounds = TiktokVideo.get_publish_button_horizontal_bounds(1920)
 
-    assert bounds["min_x"] > 198
-    assert bounds["min_x"] < 585 < bounds["max_x"]
-    assert bounds["max_x"] < 1510
+    assert bounds == {"min_x": 0.0, "max_x": 1920.0}
 
 
 def test_immediate_publish_accepts_button_in_main_editor_column(monkeypatch):
@@ -55,7 +53,7 @@ def test_immediate_publish_accepts_button_in_main_editor_column(monkeypatch):
     assert page.searches[0]["names"] == ["发布", "Post", "Publish"]
 
 
-def test_immediate_publish_rejects_sidebar_candidate(monkeypatch):
+def test_immediate_publish_accepts_left_edge_candidate(monkeypatch):
     uploader = object.__new__(TiktokVideo)
     uploader.publish_date = 0
     page = _Page(candidate_x=100)
@@ -65,5 +63,5 @@ def test_immediate_publish_rejects_sidebar_candidate(monkeypatch):
 
     monkeypatch.setattr(uploader, "save_debug_screenshot", _save_debug_screenshot)
 
-    assert asyncio.run(uploader.click_primary_publish_button(page)) is False
-    assert page.mouse.clicks == []
+    assert asyncio.run(uploader.click_primary_publish_button(page)) is True
+    assert page.mouse.clicks == [(100, 992)]

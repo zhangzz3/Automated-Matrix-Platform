@@ -26,6 +26,7 @@ PLATFORM_CREATOR_URLS = {
     "channels": "https://channels.weixin.qq.com/platform/home",
     "bilibili": "https://member.bilibili.com/platform/home",
     "tiktok": "https://www.tiktok.com/tiktokstudio/content",
+    "instagram": "https://www.instagram.com/",
 }
 
 

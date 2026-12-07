@@ -145,6 +145,87 @@ async def global_exception_handler(request: Request, exc: Exception):
 @app.on_event("startup")
 async def startup_event():
     """应用启动事件"""
+    from myUtils.browser_pool import browser_pool, shared_browser_enabled
+
+    if shared_browser_enabled():
+        browser_pool.setup_loop()
+
+    # 私信会话预热：启动后后台把常用账号的消息页准备好，首次发送不再等 7~9 秒
+    try:
+        from fastapi_app.services.dm_service import PREWARM_LIMIT, dm_service as _dm_service
+
+        async def _dm_prewarm() -> None:
+            if PREWARM_LIMIT <= 0:
+                return
+            await asyncio.sleep(8)  # 让启动阶段先完成
+            try:
+                from myUtils.cookie_manager import cookie_manager
+
+                rows = cookie_manager.list_flat_accounts() or []
+                accounts = [
+                    str(row.get("account_id"))
+                    for row in rows
+                    if str(row.get("platform") or "") == "douyin" and row.get("account_id")
+                ][:PREWARM_LIMIT]
+            except Exception as exc:
+                logger.warning(f"[DM] 预热读取账号失败: {exc}")
+                return
+            for account_id in accounts:
+                try:
+                    result = await _dm_service.warm(account_id)
+                    logger.info(f"[DM] 预热 {account_id}: {result}")
+                except Exception as exc:
+                    logger.warning(f"[DM] 预热失败 {account_id}: {exc}")
+                await asyncio.sleep(1.0)
+
+        app.state.dm_prewarm_task = asyncio.create_task(_dm_prewarm())
+        logger.info(f"[DM] prewarm scheduled limit={PREWARM_LIMIT}")
+    except Exception as exc:  # pragma: no cover
+        logger.warning(f"[DM] prewarm unavailable: {exc}")
+
+    # 私信监控：定时轻量扫描，让新消息在几十秒内被发现（DM_POLL_SECONDS<=0 关闭）
+    try:
+        from fastapi_app.services.dm_monitor import runtime_config as _dm_runtime_config
+        from fastapi_app.services.dm_monitor import monitor_should_run
+        from fastapi_app.services.dm_monitor import run_dm_monitor
+
+        if monitor_should_run():
+            app.state.dm_monitor_stop = asyncio.Event()
+            app.state.dm_monitor_task = asyncio.create_task(
+                run_dm_monitor(app.state.dm_monitor_stop)
+            )
+            logger.info(
+                f"[DM] monitor scheduled interval={_dm_runtime_config().get('poll_seconds')}s"
+            )
+        else:
+            logger.info("[DM] monitor disabled (persistent config disabled)")
+    except Exception as exc:  # pragma: no cover
+        logger.warning(f"[DM] monitor unavailable: {exc}")
+
+    # 并发额度自校准：每 30 秒采样一次「每账号实际占多少内存」
+    try:
+        from fastapi_app.core import capacity as _capacity
+
+        async def _capacity_sampler() -> None:
+            while True:
+                await asyncio.sleep(30)
+                try:
+                    await asyncio.to_thread(_capacity.sample)
+                except Exception:
+                    continue
+
+        app.state.capacity_sampler_task = asyncio.create_task(_capacity_sampler())
+        logger.info(
+            "[Capacity] sampler started shared=%s budget=%sMB(from %s) recommended=%s"
+            % (
+                shared_browser_enabled(),
+                _capacity.evaluate()["per_account_mb"],
+                _capacity.evaluate()["budget_source"],
+                _capacity.describe()["recommended_concurrent_accounts"],
+            )
+        )
+    except Exception as exc:  # pragma: no cover
+        logger.warning(f"[Capacity] sampler unavailable: {exc}")
     logger.info(f" {settings.PROJECT_NAME} v{settings.VERSION} loading...")
     logger.info(f" API: http://{settings.HOST}:{settings.PORT}/api/docs")
     logger.info(f" 数据库: {settings.DATABASE_PATH}")
@@ -367,12 +448,48 @@ async def startup_event():
     except Exception as e:
         logger.warning(f"链接搜索遗留运行状态恢复失败: {e}")
 
+    from fastapi_app.services.douyin_link_search_service import douyin_link_search_service
+    from fastapi_app.services.douyin_search_outreach_service import douyin_search_outreach_service
+    from fastapi_app.services.outreach_scheduler import run_outreach_scheduler
+
+    app.state.outreach_scheduler_task = asyncio.create_task(
+        run_outreach_scheduler(douyin_search_outreach_service, douyin_link_search_service)
+    )
+
 
 
 @app.on_event("shutdown")
 async def shutdown_event():
     """应用关闭事件"""
     logger.info("应用正在关闭...")
+
+    dm_stop = getattr(app.state, "dm_monitor_stop", None)
+    if dm_stop is not None:
+        dm_stop.set()
+    dm_tasks = [
+        task for name in ("dm_monitor_task", "dm_prewarm_task")
+        if (task := getattr(app.state, name, None)) is not None
+    ]
+    for task in dm_tasks:
+        task.cancel()
+    if dm_tasks:
+        await asyncio.gather(*dm_tasks, return_exceptions=True)
+
+    outreach_scheduler = getattr(app.state, "outreach_scheduler_task", None)
+    if outreach_scheduler:
+        outreach_scheduler.cancel()
+        await asyncio.gather(outreach_scheduler, return_exceptions=True)
+
+    capacity_sampler = getattr(app.state, "capacity_sampler_task", None)
+    if capacity_sampler:
+        capacity_sampler.cancel()
+        await asyncio.gather(capacity_sampler, return_exceptions=True)
+
+    from myUtils.browser_pool import browser_pool
+    from fastapi_app.services.dm_service import session_manager
+
+    await session_manager.close_all()
+    await browser_pool.close_all()
 
     # 停止账号数据清理调度器
     try:

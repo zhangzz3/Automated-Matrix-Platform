@@ -43,7 +43,7 @@ class BatchPublishRequest(BaseModel):
     """批量发布请求"""
     file_ids: List[int] = Field(..., min_length=1, description="文件ID列表")
     accounts: List[str] = Field(..., description="账号ID列表")
-    platform: Optional[int] = Field(None, ge=1, le=6, description="平台代码（可选，不指定则支持多平台）")
+    platform: Optional[int] = Field(None, ge=1, le=7, description="平台代码（可选，不指定则支持多平台）")
     title: str = Field(..., description="统一标题（可包含变量）")
     description: Optional[str] = Field(None, description="统一描述")
     topics: Optional[List[str]] = Field(
@@ -254,6 +254,8 @@ class PublishTaskResponse(BaseModel):
 class PublishHistoryResponse(BaseModel):
     """发布历史响应"""
     task_id: int
+    celery_task_id: Optional[str] = None
+    result_metrics: Optional[str] = None
     platform: str
     account_id: Optional[str] = None
     material_id: Optional[str] = None

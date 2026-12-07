@@ -65,6 +65,7 @@ PLATFORM_CODES = {
     "kuaishou": 4,
     "bilibili": 5,
     "tiktok": 6,
+    "instagram": 7,
 }
 CODE_TO_PLATFORM = {value: key for key, value in PLATFORM_CODES.items()}
 
@@ -587,6 +588,8 @@ class CookieManager:
 
     def _enrich_with_fast_validator(self, platform: str, cookie_file: str, account: Dict[str, Any]):
         """使用 Worker（Playwright）补全 name/user_id/avatar（DOM + cookie，不做扫码）。"""
+        if platform == "instagram":
+            return
         try:
             storage_state = self._read_cookie_file(cookie_file)
             if not storage_state or not isinstance(storage_state, dict):
@@ -935,6 +938,37 @@ class CookieManager:
             ).fetchall()
         return [self._refresh_cookie_status_if_file_exists(dict(row)) for row in rows]
 
+    @staticmethod
+    def _is_placeholder_user_id(account: Dict[str, Any]) -> bool:
+        """Return whether the stored identity is an internal placeholder."""
+        account_id = str(account.get("account_id") or account.get("id") or "").strip()
+        user_id = str(account.get("user_id") or "").strip()
+        if not user_id:
+            return True
+        if user_id == account_id:
+            return True
+        return user_id.lower().startswith(("account_", "pending_", "temp_", "unnamed_account"))
+
+    def list_unique_flat_accounts(self) -> List[Dict[str, Any]]:
+        """List one selectable row per platform identity.
+
+        Older login flows could leave multiple rows for the same platform user.
+        Keep the most recently checked row for display and leave database cleanup
+        to the existing scheduled cleanup job.
+        """
+        rows = self.list_flat_accounts()
+        grouped: Dict[tuple, Dict[str, Any]] = {}
+        for row in rows:
+            platform = str(row.get("platform") or "")
+            if self._is_placeholder_user_id(row):
+                # A row without a real identity cannot safely be selected for DM.
+                continue
+            key = (platform, str(row.get("user_id") or "").strip())
+            current = grouped.get(key)
+            if current is None or str(row.get("last_checked") or "") > str(current.get("last_checked") or ""):
+                grouped[key] = row
+        return list(grouped.values())
+
     def cleanup_duplicate_accounts(self) -> Dict[str, int]:
         """Remove duplicated accounts with same platform + user_id, keep the latest one."""
         removed = 0
@@ -973,6 +1007,11 @@ class CookieManager:
                 )
                 kept += 1
                 for drop in items_sorted[1:]:
+                    try:
+                        from fastapi_app.services import dm_store
+                        dm_store.rehome_account(drop.get("account_id") or "", items_sorted[0].get("account_id") or "")
+                    except Exception as exc:
+                        logger.warning(f"[CookieManager] 迁移重复账号私信数据失败: {exc}")
                     cookie_file = drop.get("cookie_file")
                     self._unlink_cookie_file_if_unused(
                         conn,

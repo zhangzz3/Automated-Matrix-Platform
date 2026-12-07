@@ -17,6 +17,18 @@ const restartAllWithFallback = async () => {
 };
 
 contextBridge.exposeInMainWorld('electronAPI', {
+  dmNative: {
+    open: (key, accountId, area, reopen) => invoke('dm-native:open', key, accountId, area, reopen),
+    setBounds: (key, area) => ipcRenderer.send('dm-native:bounds', key, area),
+    close: (key) => ipcRenderer.send('dm-native:close', key),
+    closeAll: () => ipcRenderer.send('dm-native:close-all'),
+    onFailed: (callback) => {
+      if (typeof callback !== 'function') return () => {};
+      const listener = (_event, payload) => callback(payload);
+      ipcRenderer.on('dm-native:failed', listener);
+      return () => ipcRenderer.removeListener('dm-native:failed', listener);
+    }
+  },
   playwright: {
     getBrowserPath: () => invoke('playwright:getBrowserPath')
   },

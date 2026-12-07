@@ -401,7 +401,7 @@ async def use_preset_to_publish(
     """
 )
 async def get_publish_history(
-    platform: Optional[int] = Query(None, ge=1, le=6, description="平台代码"),
+    platform: Optional[int] = Query(None, ge=1, le=7, description="平台代码"),
     status: Optional[str] = Query(None, description="任务状态"),
     limit: int = Query(100, ge=1, le=500, description="返回数量限制"),
     db=Depends(get_main_db),
@@ -438,6 +438,14 @@ async def delete_publish_history(
     db=Depends(get_main_db)
 ):
     """删除发布历史记录"""
+    from platforms.instagram.publish_state import get_attempt
+
+    row = db.execute(
+        "SELECT celery_task_id FROM publish_tasks WHERE task_id = ? OR celery_task_id = ?", (task_id, task_id),
+    ).fetchone() if not mysql_enabled() else None
+    attempt = get_attempt(row[0] if row else task_id)
+    if attempt and attempt["outcome"] is None:
+        raise HTTPException(status_code=409, detail="Instagram 发布待确认，请保留任务供后续核查")
     try:
         if mysql_enabled():
             warnings.warn("SQLite publish_tasks path is deprecated; using MySQL via DATABASE_URL", DeprecationWarning)
@@ -531,6 +539,7 @@ async def get_publish_stats(
                 "4": "kuaishou",
                 "5": "bilibili",
                 "6": "tiktok",
+                "7": "instagram",
             }
             for row in by_platform_rows:
                 platform_name = platform_map.get(str(row.get("platform")), f"platform_{row.get('platform')}")
@@ -585,6 +594,7 @@ async def get_publish_stats(
             "4": "kuaishou",
             "5": "bilibili",
             "6": "tiktok",
+            "7": "instagram",
         }
         for row in cursor.fetchall():
             platform_name = platform_map.get(str(row[0]), f"platform_{row[0]}")

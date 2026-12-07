@@ -935,6 +935,57 @@ class CommentReplyHardeningTests(unittest.IsolatedAsyncioTestCase):
             matching,
         )
 
+    async def test_creator_comment_locator_prefers_comment_and_user_ids(self):
+        page = MagicMock()
+        blocks = MagicMock()
+        target = MagicMock()
+        target.scroll_into_view_if_needed = AsyncMock()
+        blocks.count = AsyncMock(return_value=2)
+        blocks.evaluate_all = AsyncMock(
+            return_value=[
+                {"index": 0, "text": "其他用户 不相关", "values": ["other-cid"]},
+                {
+                    "index": 1,
+                    "text": "YuanYuan 你还发上了 回复",
+                    "values": ["7449268548671062835", "2013904107476864"],
+                },
+            ]
+        )
+        blocks.nth.return_value = target
+        page.locator.return_value = blocks
+
+        result = await self.service._locate_douyin_creator_comment(
+            page,
+            {
+                "comment_id": "7449268548671062835",
+                "commenter_id": "2013904107476864",
+                "commenter_name": "YuanYuan",
+                "comment_text": "你还发上了",
+            },
+            scroll_to_match=False,
+        )
+
+        self.assertIs(result, target)
+        blocks.nth.assert_called_with(1)
+        target.scroll_into_view_if_needed.assert_awaited_once()
+
+    async def test_creator_dom_confirmation_returns_verified_success(self):
+        block = MagicMock()
+        block.inner_text = AsyncMock(return_value="YuanYuan 你还发上了 作者：测试回复")
+        page = MagicMock()
+        page.wait_for_timeout = AsyncMock()
+
+        result = await self.service._verify_creator_dom_reply(
+            page,
+            {"comment_id": "cid-1", "comment_text": "你还发上了"},
+            "测试回复",
+            block,
+        )
+
+        self.assertTrue(result["verified"])
+        self.assertEqual(result["reply_method"], "creator_dom")
+        self.assertTrue(self.service._is_douyin_reply_success(result))
+
     async def test_reply_browser_uses_bound_proxy_and_stable_fingerprint(self):
         account = {
             "account_id": "account-new",

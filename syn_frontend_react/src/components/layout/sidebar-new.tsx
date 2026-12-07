@@ -13,6 +13,7 @@ import {
   ClipboardList,
   FolderKanban,
   Globe,
+  Instagram,
   LayoutDashboard,
   LayoutGrid,
   MessageCircleReply,
@@ -25,6 +26,7 @@ import {
   TrendingUp,
   UsersRound,
   Video,
+  Workflow,
 } from "lucide-react"
 
 import { Button } from "@/components/ui/button"
@@ -107,6 +109,12 @@ const navSections: NavSection[] = [
     ],
   },
   {
+    label: "私信",
+    items: [
+      { label: "消息中心", href: "/dm", icon: MessageCircleReply },
+    ],
+  },
+  {
     label: "分发",
     items: [
       { label: "矩阵发布", href: "/publish/matrix", icon: LayoutGrid },
@@ -127,6 +135,7 @@ const navSections: NavSection[] = [
           { label: "小红书", href: "/analytics/videos/xiaohongshu", icon: XhsIcon },
           { label: "视频号", href: "/analytics/videos/channels", icon: ChannelsIcon },
           { label: "TikTok", href: "/analytics/videos/tiktok", icon: TiktokIcon },
+          { label: "Instagram", href: "/analytics/videos/instagram", icon: Instagram },
         ],
       },
       { label: "数据趋势", href: "/analytics/trends", icon: TrendingUp },
@@ -136,6 +145,7 @@ const navSections: NavSection[] = [
       label: "智能",
       items: [
         { label: "评论回复", href: "/comment-replies", icon: MessageCircleReply },
+        { label: "互动自动化", href: "/interaction", icon: Workflow },
         {
           label: "搜索引流",
           icon: Search,

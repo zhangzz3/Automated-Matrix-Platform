@@ -14,6 +14,7 @@ import { useQuery } from "@tanstack/react-query"
 interface ConfigProps {
     data: any
     onChange: (data: any) => void
+    imagePaths?: string[]
     /** Full account records are provided by the matrix page so selectors can
      * show the platform nickname while keeping account_id as the value. */
     accounts?: Array<{
@@ -596,6 +597,172 @@ export function DouyinConfig({ data, onChange, accountRecords = [] }: ConfigProp
             </div>
         </div>
     )
+}
+
+interface TikTokMusic {
+    music_id: string
+    music_name: string
+    music_author: string
+    duration: number
+    source: "recommend" | "fav" | "recent"
+    play_url?: string
+    cover_url?: string
+    user_count?: number
+}
+
+const TIKTOK_MUSIC_TABS: Array<{ key: TikTokMusic["source"], label: string }> = [
+    { key: "recommend", label: "推荐" },
+    { key: "fav", label: "收藏" },
+    { key: "recent", label: "最近使用" },
+]
+
+function TikTokMusicDialog({
+    selectedMusic,
+    accounts,
+    selectedAccountId,
+    imagePaths,
+    onAccountChange,
+    onSelect,
+}: {
+    selectedMusic: TikTokMusic | null
+    accounts: Array<{ id: string, label: string }>
+    selectedAccountId: string
+    imagePaths: string[]
+    onAccountChange: (accountId: string) => void
+    onSelect: (music: TikTokMusic | null) => void
+}) {
+    const [activeTab, setActiveTab] = useState<TikTokMusic["source"]>("recommend")
+    const [keyword, setKeyword] = useState("")
+    const [playingId, setPlayingId] = useState<string | null>(null)
+    const [open, setOpen] = useState(false)
+    const [previewError, setPreviewError] = useState("")
+    const audioRef = useRef<HTMLAudioElement | null>(null)
+    const musicQuery = useQuery<TikTokMusic[]>({
+        queryKey: ["tiktok-photo-music", selectedAccountId, activeTab, activeTab === "recommend" ? imagePaths : []],
+        enabled: open && Boolean(selectedAccountId) && imagePaths.length > 0,
+        queryFn: async () => {
+            const response = await fetch(`/api/v1/accounts/${encodeURIComponent(selectedAccountId)}/tiktok/music`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ image_paths: imagePaths, source: activeTab, limit: 50 }),
+            })
+            const payload = await response.json()
+            if (!response.ok) throw new Error(payload?.detail || payload?.error || "读取 TikTok 音乐失败")
+            const items = payload?.data?.items ?? payload?.result?.items
+            if (!Array.isArray(items)) throw new Error("TikTok 音乐数据格式异常，请重试")
+            return items
+        },
+        staleTime: 5 * 60 * 1000,
+        gcTime: 10 * 60 * 1000,
+        refetchOnWindowFocus: false,
+        refetchOnReconnect: false,
+        retry: false,
+    })
+    const music = musicQuery.data || []
+    const loading = musicQuery.isFetching && !musicQuery.data
+    const loadError = musicQuery.error?.message || ""
+    const filteredMusic = music.filter((item) => {
+        if (item.source !== activeTab) return false
+        const query = keyword.trim().toLowerCase()
+        return !query || `${item.music_name} ${item.music_author}`.toLowerCase().includes(query)
+    })
+
+    useEffect(() => () => { audioRef.current?.pause() }, [open, selectedAccountId])
+
+    const togglePreview = (item: TikTokMusic) => {
+        setPreviewError("")
+        if (!item.play_url) return
+        if (playingId === item.music_id) {
+            audioRef.current?.pause()
+            setPlayingId(null)
+            return
+        }
+        if (!audioRef.current) audioRef.current = new Audio()
+        audioRef.current.pause()
+        audioRef.current.src = item.play_url
+        audioRef.current.onended = () => setPlayingId(null)
+        void audioRef.current.play().then(() => setPlayingId(item.music_id)).catch(() => setPreviewError("试听音乐失败，可刷新歌单后重试"))
+    }
+
+    return (
+        <Dialog open={open} onOpenChange={(nextOpen) => {
+            setOpen(nextOpen)
+            setPlayingId(null)
+            setPreviewError("")
+        }}>
+            <DialogTrigger asChild>
+                <Button variant="outline" className="w-full justify-start border-white/10 bg-black/20 text-white/70 hover:bg-white/5 hover:text-white">
+                    <Music2 className="mr-2 h-4 w-4 text-pink-300" />
+                    <span className="text-xs">{selectedMusic ? "更换 TikTok 背景音乐" : "选择 TikTok 背景音乐"}</span>
+                </Button>
+            </DialogTrigger>
+            <DialogContent className="max-w-2xl border-white/10 bg-[#0A0A0A] text-white">
+                <DialogHeader>
+                    <DialogTitle className="flex items-center gap-2"><Music2 className="h-5 w-5 text-pink-300" />当前账号 TikTok 音乐</DialogTitle>
+                    <p className="text-xs text-white/45">每个歌单读取后缓存 5 分钟。推荐歌单根据当前图片生成。</p>
+                </DialogHeader>
+                <select value={selectedAccountId} onChange={(event) => { setPlayingId(null); onAccountChange(event.target.value) }} className="h-9 rounded-md border border-white/10 bg-black px-3 text-xs text-white" aria-label="选择 TikTok 账号">
+                    <option value="">请选择 TikTok 账号</option>
+                    {accounts.map((account) => <option key={account.id} value={account.id}>{account.label}</option>)}
+                </select>
+                <div className="flex items-center gap-2 rounded-lg border border-white/10 bg-white/[0.03] px-3">
+                    <Search className="h-4 w-4 text-white/40" />
+                    <Input value={keyword} onChange={(event) => setKeyword(event.target.value)} placeholder="搜索歌曲名称或作者" className="border-0 bg-transparent px-0 focus-visible:ring-0" />
+                </div>
+                <div className="flex gap-2 border-b border-white/10 pb-2">
+                    {TIKTOK_MUSIC_TABS.map((tab) => <button key={tab.key} type="button" onClick={() => setActiveTab(tab.key)} className={cn("rounded-md px-3 py-1.5 text-xs transition-all", activeTab === tab.key ? "bg-white text-black" : "text-white/55 hover:bg-white/5 hover:text-white")}>{tab.label}</button>)}
+                    <Button type="button" variant="ghost" size="sm" disabled={!selectedAccountId || imagePaths.length === 0 || musicQuery.isFetching} onClick={() => { setPreviewError(""); void musicQuery.refetch() }} className="ml-auto h-8 px-2 text-xs text-white/60 hover:text-white">
+                        <RefreshCw className={cn("mr-1 h-3.5 w-3.5", musicQuery.isFetching && "animate-spin")} />{musicQuery.isFetching ? "读取中" : "刷新当前歌单"}
+                    </Button>
+                </div>
+                <ScrollArea className="h-[310px] pr-3">
+                    <div className="space-y-2">
+                        {!imagePaths.length && <div className="py-12 text-center text-sm text-amber-300">请先选择图文图片，再读取 TikTok 音乐</div>}
+                        {loading && <div className="py-12 text-center text-sm text-white/40">正在读取{TIKTOK_MUSIC_TABS.find((tab) => tab.key === activeTab)?.label}歌单…</div>}
+                        {!loading && loadError && <div role="alert" className="py-3 text-center text-sm text-red-300">{loadError}</div>}
+                        {previewError && <div role="alert" className="py-2 text-center text-sm text-red-300">{previewError}</div>}
+                        {!loading && filteredMusic.map((item) => {
+                            const selected = selectedMusic?.music_id === item.music_id && selectedMusic?.source === item.source
+                            const playing = playingId === item.music_id
+                            return <div key={`${item.source}-${item.music_id}`} className={cn("flex items-center gap-3 rounded-lg border px-3 py-3", selected ? "border-pink-400/60 bg-pink-400/10" : "border-white/10 bg-black hover:bg-white/[0.06]")}>
+                                <button type="button" aria-label={playing ? "暂停试听" : "试听音乐"} onClick={() => togglePreview(item)} className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-blue-500/90 text-white hover:bg-blue-400">{playing ? <Pause className="h-3.5 w-3.5" /> : <Play className="ml-0.5 h-3.5 w-3.5" />}</button>
+                                <div className="min-w-0 flex-1"><div className="truncate text-sm font-medium text-white">{item.music_name}</div><div className="mt-1 flex items-center gap-2 text-xs text-white/50"><span className="truncate">{item.music_author || "未知作者"}</span><span>·</span><span>{formatMusicDuration(item.duration)}</span></div></div>
+                                <Button type="button" size="sm" variant={selected ? "secondary" : "outline"} className="h-8 shrink-0 border-white/15 text-xs" onClick={() => { onSelect(item); setOpen(false) }}>{selected ? <><Check className="mr-1 h-3.5 w-3.5" />已选择</> : "使用"}</Button>
+                            </div>
+                        })}
+                        {!loading && !loadError && selectedAccountId && filteredMusic.length === 0 && <div className="py-12 text-center text-sm text-white/40">{activeTab === "fav" || activeTab === "recent" ? "该账号暂无记录" : "没有匹配的音乐"}</div>}
+                    </div>
+                </ScrollArea>
+            </DialogContent>
+        </Dialog>
+    )
+}
+
+export function TikTokConfig({ data, onChange, accountRecords = [], imagePaths = [] }: ConfigProps) {
+    const sourceAccounts = Array.isArray(data?.accounts) ? data.accounts : []
+    const tiktokAccounts = accountRecords
+        .filter((account: any) => ["tiktok", "tk"].includes(String(account?.platform || "").toLowerCase()))
+        .filter((account: any) => sourceAccounts.includes(String(account?.id || account?.account_id)))
+        .map((account: any) => ({ id: String(account?.id || account?.account_id || ""), label: String(account?.original_name || account?.nickname || account?.name || account?.user_id || account?.id || "").trim() }))
+        .filter((account: { id: string }) => account.id)
+    const accountOptions = tiktokAccounts.length > 0 ? tiktokAccounts : sourceAccounts.filter(Boolean).map((id: any) => ({ id: String(id), label: String(id) }))
+    const musicByAccount: Record<string, TikTokMusic> = data?.platformSettings?.tiktok?.musicByAccount || {}
+    const selectedAccountId = String(data?.platformSettings?.tiktok?.musicAccountId || accountOptions[0]?.id || "")
+    const selectedMusic = musicByAccount[selectedAccountId] || null
+    const updateMusic = (music: TikTokMusic | null, accountId = selectedAccountId) => {
+        if (!accountId) return
+        const current = { ...musicByAccount }
+        if (music) current[accountId] = music
+        else delete current[accountId]
+        onChange({ platformSettings: { ...(data?.platformSettings || {}), tiktok: { ...(data?.platformSettings?.tiktok || {}), musicAccountId: accountId, musicByAccount: current, music: current[accountId] || null, musicMode: Object.keys(current).length ? "account_photo_music" : "none" } } })
+    }
+    return <div className="space-y-4 rounded-2xl border border-white/10 bg-black p-5 animate-in fade-in slide-in-from-bottom-4 duration-500">
+        <div className="flex items-center justify-between"><h3 className="text-sm font-medium text-white/80">TikTok 配置</h3><Badge variant="outline" className="border-pink-500/30 text-[10px] text-pink-300">TikTok 图文</Badge></div>
+        <div className="space-y-2"><Label className="flex items-center gap-2 text-xs text-white/60"><Music2 className="h-3 w-3" />背景音乐</Label><p className="text-[11px] leading-5 text-white/45">推荐音乐由当前图片上传上下文生成；收藏和最近使用按账号读取，发布时按音乐 ID 重新核对。</p>
+            <TikTokMusicDialog selectedMusic={selectedMusic} accounts={accountOptions} selectedAccountId={selectedAccountId} imagePaths={imagePaths} onAccountChange={(accountId) => onChange({ platformSettings: { ...(data?.platformSettings || {}), tiktok: { ...(data?.platformSettings?.tiktok || {}), musicAccountId: accountId } } })} onSelect={(music) => updateMusic(music)} />
+            {selectedMusic && <div className="flex items-center gap-2 rounded-lg border border-pink-400/30 bg-pink-400/10 p-3"><Music2 className="h-4 w-4 shrink-0 text-pink-300" /><div className="min-w-0 flex-1"><div className="truncate text-xs font-medium text-white">{selectedMusic.music_name}</div><div className="truncate text-[10px] text-white/55">{selectedMusic.music_author || "未知作者"} · {selectedMusic.source === "recommend" ? "推荐" : selectedMusic.source === "fav" ? "收藏" : "最近使用"}</div></div><Button type="button" size="sm" variant="ghost" className="h-7 px-2 text-xs text-white/60 hover:text-white" onClick={() => updateMusic(null)}>清除</Button></div>}
+        </div>
+    </div>
 }
 
 interface KuaishouMusic {

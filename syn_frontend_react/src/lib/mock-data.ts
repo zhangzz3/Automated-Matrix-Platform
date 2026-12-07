@@ -1,7 +1,7 @@
 import { z } from "zod"
 
 // Platform types
-export type PlatformKey = "all" | "kuaishou" | "douyin" | "channels" | "xiaohongshu" | "bilibili" | "tiktok"
+export type PlatformKey = "all" | "kuaishou" | "douyin" | "channels" | "xiaohongshu" | "bilibili" | "tiktok" | "instagram"
 
 // Material interface
 export interface Material {

@@ -50,6 +50,17 @@ class TabManager {
         this.setupListeners();
         // 默认首页
         this.homeTabId = this.addTab(this.homeUrl, 'home', true, { initialUrl: this.homeUrl });
+        if (this.container && window.electronAPI?.dmNativeHost) {
+            const syncDmBounds = () => this.syncDmHostBounds();
+            new ResizeObserver(syncDmBounds).observe(this.container);
+            const observer = new MutationObserver(syncDmBounds);
+            for (const id of ['settings-overlay', 'shell-confirm-overlay', 'tab-popup']) {
+                const node = document.getElementById(id);
+                if (node) observer.observe(node, { attributes: true, attributeFilter: ['class', 'style'] });
+            }
+            window.addEventListener('resize', syncDmBounds);
+            syncDmBounds();
+        }
         setTimeout(() => {
             this.hydrateHomeTab().catch((error) => {
                 console.warn('[Shell] Initial home hydration failed:', error);
@@ -171,18 +182,22 @@ class TabManager {
 
     getWebviewUrl(webview, fallback = '') {
         if (!webview) return fallback;
-        if (typeof webview.getURL === 'function') {
-            return webview.getURL() || fallback || webview.getAttribute('src') || '';
+        try {
+            const current = webview.getURL?.();
+            if (current) return current;
+        } catch {
+            // Electron can expose the method before the guest reaches dom-ready.
+            // Keep shell initialization (including native-view bounds) running.
         }
-        return webview.getAttribute('src') || fallback;
+        return fallback || webview.getAttribute('src') || '';
     }
 
     getWebviewTitle(webview, fallback = '') {
-        if (!webview) return fallback;
-        if (typeof webview.getTitle === 'function') {
-            return webview.getTitle() || fallback;
+        try {
+            return webview?.getTitle?.() || fallback;
+        } catch {
+            return fallback;
         }
-        return fallback;
     }
 
     async resolveHomeUrl() {
@@ -208,9 +223,16 @@ class TabManager {
         const homeUrl = await this.resolveHomeUrl();
         const homeTab = this.tabs.find((tab) => tab.id === this.homeTabId) || this.tabs.find((tab) => tab.pinned);
         if (!homeTab) return;
+        // Startup schedules several hydration attempts. Once the configured
+        // address is applied, leave the guest's current route and requests alone.
+        if (homeTab.hydratedUrl === homeUrl) return;
+        homeTab.hydratedUrl = homeUrl;
 
         homeTab.url = homeUrl;
-        this.loadWebviewUrl(homeTab.webview, homeUrl);
+        const currentUrl = this.getWebviewUrl(homeTab.webview);
+        if (currentUrl !== homeUrl && currentUrl !== homeUrl + '/') {
+            this.loadWebviewUrl(homeTab.webview, homeUrl);
+        }
         if (homeTab.id === this.activeId) {
             this.urlBar.value = homeUrl;
         }
@@ -623,6 +645,16 @@ class TabManager {
         return id;
     }
 
+    syncDmHostBounds() {
+        const bridge = window.electronAPI?.dmNativeHost;
+        if (!bridge) return;
+        const modal = document.querySelector('#settings-overlay.open, #shell-confirm-overlay.open');
+        const popupVisible = this.popup && getComputedStyle(this.popup).display !== 'none';
+        const home = this.tabs.find((tab) => tab.pinned && tab.id === this.activeId);
+        const bounds = !modal && !popupVisible && home ? home.webview.getBoundingClientRect() : null;
+        bridge.setBounds(bounds ? { x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height } : null);
+    }
+
     switchTab(id) {
         this.tabs.forEach(t => {
             t.webview.classList.remove('active');
@@ -636,7 +668,7 @@ class TabManager {
             this.urlBar.value = this.getWebviewUrl(active.webview, active.url);
             this.activeId = id;
         }
-
+        this.syncDmHostBounds();
     }
 
     removeTab(id) {

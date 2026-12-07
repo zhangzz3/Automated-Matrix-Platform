@@ -10,6 +10,7 @@ interface CollectionResult {
     success?: number
     failed?: number
     failed_accounts?: CollectionFailure[]
+    details?: Array<CollectionResult & { partial?: boolean }>
 }
 
 export function collectionFailureDescription(result: CollectionResult | null | undefined): string {
@@ -33,7 +34,12 @@ export function collectionResultDescription(result: CollectionResult | null | un
     const failedCount = Number(result?.failed || 0)
     const summary = `成功 ${successCount} 个账号${failedCount ? `，失败 ${failedCount} 个账号` : ""}`
     const failures = collectionFailureDescription(result)
-    return failures ? `${summary}\n失败详情：\n${failures}` : summary
+    const partial = result?.details?.some(item => item.partial || item.details?.some(account => account.partial))
+    return [
+        summary,
+        partial ? "部分 Instagram 作品尚未读取，已同步本次可读取的作品。" : "",
+        failures ? `失败详情\n${failures}` : "",
+    ].filter(Boolean).join("\n")
 }
 
 export function collectionErrorMessage(error: unknown): string {

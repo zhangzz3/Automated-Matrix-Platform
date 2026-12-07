@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useState } from "react"
 import { ExternalLink, Play, Plus, RefreshCw, Search, Square, Trash2 } from "lucide-react"
 
 import { PageHeader } from "@/components/layout/page-scaffold"
+import { OutreachScheduleControls, OutreachScheduleInfo, outreachTaskStatus, type OutreachSchedule } from "@/components/outreach-schedule-controls"
 import {
   createEmptyDouyinCommentTemplate,
   DouyinCommentImagePreview,
@@ -30,7 +31,7 @@ import { Textarea } from "@/components/ui/textarea"
 import { useToast } from "@/components/ui/use-toast"
 
 type Account = { account_id?: string; id?: string; name?: string; original_name?: string; user_id?: string; platform?: string }
-type Task = {
+type Task = OutreachSchedule & {
   id: number
   name: string
   account_id: string
@@ -116,14 +117,15 @@ function formatApiError(payload: ApiEnvelope<unknown>) {
 function accountId(account: Account) { return String(account.account_id || account.id || "") }
 function accountName(account: Account) { return String(account.name || account.original_name || account.user_id || accountId(account)) }
 function statusLabel(status: string) {
-  return ({ ready: "待启动", queued: "已排队", running: "执行中", waiting_verification: "等待人工验证", completed: "已完成", failed: "失败", cancelled: "已停止", pending: "待发送", sending: "发送中", sent: "已发送", published_unconfirmed: "已发布待确认" } as Record<string, string>)[status] || status
+  return ({ ready: "待启动", scheduled: "已定时", waiting_account: "等待账号空闲", schedule_failed: "定时失败", queued: "已排队", running: "执行中", waiting_verification: "等待人工验证", completed: "已完成", failed: "失败", cancelled: "已停止", pending: "待发送", sending: "发送中", sent: "已发送", published_unconfirmed: "已发布待确认" } as Record<string, string>)[status] || status
 }
 function isActiveRun(status: string) { return ["queued", "running", "waiting_verification"].includes(status) }
 function isActiveTask(status: string) { return ["queued", "running", "waiting_verification"].includes(status) }
 function statusTone(status: string) {
-  if (["running", "queued", "sending"].includes(status)) return "border-cyan-400/40 bg-cyan-400/10 text-cyan-100"
+  if (["running", "queued", "sending", "scheduled"].includes(status)) return "border-cyan-400/40 bg-cyan-400/10 text-cyan-100"
   if (status === "waiting_verification") return "border-amber-400/40 bg-amber-400/10 text-amber-100"
-  if (["failed"].includes(status)) return "border-red-400/40 bg-red-400/10 text-red-100"
+  if (status === "failed" || status === "schedule_failed") return "border-red-400/40 bg-red-400/10 text-red-100"
+  if (status === "waiting_account") return "border-amber-400/40 bg-amber-400/10 text-amber-100"
   if (["completed", "sent"].includes(status)) return "border-emerald-400/40 bg-emerald-400/10 text-emerald-100"
   if (status === "published_unconfirmed") return "border-amber-400/40 bg-amber-400/10 text-amber-100"
   return "border-white/15 bg-white/[0.04] text-white/60"
@@ -218,7 +220,7 @@ export default function DouyinSearchOutreachPage() {
       const matchQuery = !query || task.name.includes(query) || task.keywords.some((keyword) => keyword.includes(query))
       const matchFilter =
         taskFilter === "all" ||
-        (taskFilter === "active" ? isActiveTask(task.status) : task.status === taskFilter)
+        (taskFilter === "active" ? isActiveTask(task.status) : outreachTaskStatus(task) === taskFilter)
       return matchQuery && matchFilter
     })
   }, [taskFilter, taskQuery, tasks])
@@ -328,10 +330,10 @@ export default function DouyinSearchOutreachPage() {
   useEffect(() => { setResultPage(1) }, [resultFilter, resultQuery])
   useEffect(() => { setSelectedTaskIds([]); setSelectedRunIds([]) }, [selectedTaskId])
   useEffect(() => {
-    if (!runs.some((run) => isActiveRun(run.status))) return
+    if (!tasks.some((task) => task.scheduled_at || isActiveTask(task.status)) && !runs.some((run) => isActiveRun(run.status))) return
     const timer = window.setInterval(() => { void refresh() }, 3000)
     return () => window.clearInterval(timer)
-  }, [refresh, runs])
+  }, [refresh, runs, tasks])
 
   const toggleId = (ids: number[], id: number) => (ids.includes(id) ? ids.filter((item) => item !== id) : [...ids, id])
 
@@ -584,6 +586,9 @@ export default function DouyinSearchOutreachPage() {
                 <SelectItem value="all">全部</SelectItem>
                 <SelectItem value="active">执行中</SelectItem>
                 <SelectItem value="ready">待启动</SelectItem>
+                <SelectItem value="scheduled">已定时</SelectItem>
+                <SelectItem value="waiting_account">等待账号空闲</SelectItem>
+                <SelectItem value="schedule_failed">定时失败</SelectItem>
                 <SelectItem value="failed">失败</SelectItem>
                 <SelectItem value="completed">已完成</SelectItem>
               </SelectContent>
@@ -638,7 +643,7 @@ export default function DouyinSearchOutreachPage() {
                       </span>
                       <span className="truncate text-sm font-medium">{task.name}</span>
                     </span>
-                    <Badge variant="outline" className={statusTone(task.status)}>{statusLabel(task.status)}</Badge>
+                    <Badge variant="outline" className={statusTone(outreachTaskStatus(task))}>{statusLabel(outreachTaskStatus(task))}</Badge>
                   </div>
                   <div className="mt-2 h-1.5 w-full overflow-hidden rounded bg-white/10">
                     <div className="h-full bg-cyan-300/70" style={{ width: `${percent}%` }} />
@@ -663,14 +668,21 @@ export default function DouyinSearchOutreachPage() {
                 <div className="min-w-0">
                   <div className="flex items-center gap-2">
                     <span className="truncate text-lg font-semibold">{selectedTask.name}</span>
-                    <Badge variant="outline" className={statusTone(selectedTask.status)}>{statusLabel(selectedTask.status)}</Badge>
+                    <Badge variant="outline" className={statusTone(outreachTaskStatus(selectedTask))}>{statusLabel(outreachTaskStatus(selectedTask))}</Badge>
                   </div>
                   <div className="mt-1 text-xs text-white/45">
                     {selectedTaskAccount ? accountName(selectedTaskAccount) : selectedTask.account_id} · 关键词 {selectedTask.keywords.length} 个 · 单次上限 {selectedTask.send_count_per_run} 条
                   </div>
+                  <OutreachScheduleInfo task={selectedTask} />
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
-                  <Button size="sm" onClick={startTask} disabled={busy || isActiveTask(selectedTask.status) || selectedTask.daily_remaining <= 0}><Play className="mr-1 h-4 w-4" />启动</Button>
+                  <Button size="sm" onClick={startTask} disabled={busy || isActiveTask(selectedTask.status) || Boolean(selectedTask.scheduled_at) || selectedTask.daily_remaining <= 0}><Play className="mr-1 h-4 w-4" />启动</Button>
+                  <OutreachScheduleControls key={selectedTask.id} task={selectedTask} disabled={busy || isActiveTask(selectedTask.status)} save={async (scheduledAt) => {
+                    await apiFetch(`/api/douyin-search-outreach/tasks/${selectedTask.id}/schedule`, {
+                      method: "POST", body: JSON.stringify({ scheduled_at: scheduledAt }),
+                    })
+                    await refresh()
+                  }} />
                   {selectedRun && isActiveRun(selectedRun.status) ? <Button size="sm" variant="outline" onClick={() => void stopRun(selectedRun.id)} disabled={busy}><Square className="mr-1 h-4 w-4" />停止</Button> : null}
                   <Button size="sm" variant="outline" onClick={deleteTask} disabled={busy || isActiveTask(selectedTask.status)}><Trash2 className="mr-1 h-4 w-4" />删除</Button>
                 </div>

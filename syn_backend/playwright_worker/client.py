@@ -50,14 +50,17 @@ class PlaywrightWorkerClient:
                 "account_id": account_id,
                 "headless": headless,
             }
-            if proxy:
+            request_body = {}
+            if proxy and platform == "instagram":
+                request_body["json"] = proxy
+            elif proxy:
                 # Only the Worker receives the connection settings; callers never
                 # receive proxy credentials in a response.
                 params["proxy_json"] = json.dumps(proxy, separators=(",", ":"))
 
             logger.info(f"[WorkerClient] Requesting QR: {platform} {account_id}")
 
-            response = await self.client.post(url, params=params, timeout=90.0)
+            response = await self.client.post(url, params=params, timeout=90.0, **request_body)
             try:
                 data = response.json()
             except Exception:

@@ -32,6 +32,8 @@ const TREND_GRANULARITIES = [
 export default function TrendsPage() {
     const { toast } = useToast()
     const [chartMetric, setChartMetric] = useState<keyof typeof METRICS>("play")
+    const [chartMode, setChartMode] = useState<"published" | "daily_change">("published")
+    const dailyChange = chartMode === "daily_change"
     const [chartGranularity, setChartGranularity] = useState<(typeof TREND_GRANULARITIES)[number]["value"]>("day")
     const [isCollecting, setIsCollecting] = useState(false)
 
@@ -66,11 +68,12 @@ export default function TrendsPage() {
     }, [accounts])
 
     const { data: analyticsData, isLoading, refetch } = useQuery({
-        queryKey: ["analytics-trends", accountIds, chartGranularity],
+        queryKey: ["analytics-trends", accountIds, chartGranularity, chartMode],
         queryFn: async () => {
             const params = new URLSearchParams()
             accountIds.forEach((id) => params.append("accounts", id))
-            params.append("granularity", chartGranularity)
+            params.append("granularity", dailyChange ? "day" : chartGranularity)
+            params.append("chart_mode", chartMode)
             const res = await fetch(`/api/analytics?${params}`)
             if (!res.ok) throw new Error("获取趋势数据失败")
             return res.json()
@@ -215,10 +218,20 @@ export default function TrendsPage() {
                     <div className="flex items-center justify-between gap-4">
                         <div>
                             <CardTitle>{METRICS[chartMetric].label}趋势</CardTitle>
-                            <CardDescription>按{TREND_GRANULARITIES.find((item) => item.value === chartGranularity)?.label}汇总的表现变化。</CardDescription>
+                            <CardDescription>{dailyChange
+                                ? "对比相邻两天同步到的 Instagram 作品指标"
+                                : "按作品发布日期汇总累计指标"}</CardDescription>
                         </div>
                         <div className="flex flex-wrap items-center justify-end gap-2">
-                            <div className="flex items-center bg-black/40 rounded-lg p-1 border border-white/10">
+                            <div className="flex gap-1">
+                                <Button size="sm" variant={dailyChange ? "ghost" : "outline"}
+                                    onClick={() => setChartMode("published")}>按发布日期</Button>
+                                <Button size="sm" variant={dailyChange ? "outline" : "ghost"} onClick={() => {
+                                    setChartMode("daily_change")
+                                    if (chartMetric === "collect") setChartMetric("play")
+                                }}>Instagram 每日增量</Button>
+                            </div>
+                            {!dailyChange && <div className="flex items-center bg-black/40 rounded-lg p-1 border border-white/10">
                                 {TREND_GRANULARITIES.map((item) => (
                                     <button
                                         key={item.value}
@@ -228,9 +241,9 @@ export default function TrendsPage() {
                                         {item.label}
                                     </button>
                                 ))}
-                            </div>
+                            </div>}
                             <div className="flex items-center bg-black/40 rounded-lg p-1 border border-white/10">
-                                {Object.entries(METRICS).map(([key, config]) => (
+                                {Object.entries(METRICS).filter(([key]) => !dailyChange || key !== "collect").map(([key, config]) => (
                                     <button
                                         key={key}
                                         onClick={() => setChartMetric(key as keyof typeof METRICS)}
@@ -244,13 +257,15 @@ export default function TrendsPage() {
                     </div>
                 </CardHeader>
                 <CardContent>
-                        <AnalyticsChart
+                        {dailyChange && !isLoading && !chartData.some((point: any) => point[METRICS[chartMetric].key] != null)
+                            ? <p className="py-16 text-center text-sm text-white/60">相邻两天都有同步记录后，将显示该指标的每日增量。</p>
+                            : <AnalyticsChart
                             data={chartData}
                             dataKey={METRICS[chartMetric].key}
                             color={METRICS[chartMetric].color}
                             title={METRICS[chartMetric].label}
-                            granularity={chartGranularity}
-                        />
+                            granularity={dailyChange ? "day" : chartGranularity}
+                        />}
                 </CardContent>
             </Card>
 
