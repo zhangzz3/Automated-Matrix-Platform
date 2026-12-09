@@ -1,0 +1,220 @@
+{
+  "name": "shuzhi-automation-platform",
+  "version": "1.2.4",
+  "description": "数智自动化平台",
+  "main": "src/main/index.js",
+  "author": "数智AI",
+  "license": "Apache-2.0",
+  "scripts": {
+    "start": "electron .",
+    "dev": "cross-env SYNAPSE_START_SERVICES=1 SYNAPSE_START_FRONTEND=1 electron .",
+    "build": "electron-builder --win --x64",
+    "build:dir": "electron-builder --win --x64 --dir",
+    "pack": "electron-builder --dir",
+    "test:updater": "node scripts/test-updater.js",
+    "postinstall": "electron-builder install-app-deps"
+  },
+  "dependencies": {
+    "electron-log": "^5.0.1"
+  },
+  "devDependencies": {
+    "cross-env": "^7.0.3",
+    "electron": "^39.2.7",
+    "electron-builder": "^24.9.1"
+  },
+  "build": {
+    "appId": "com.synapse.automation",
+    "productName": "数智自动化平台",
+    "artifactName": "数智自动化平台-${version}-setup.${ext}",
+    "asar": true,
+    "asarUnpack": [
+      "src/renderer/**",
+      "src/preload/**"
+    ],
+    "directories": {
+      "output": "dist-build",
+      "buildResources": "build"
+    },
+    "files": [
+      "src/**/*",
+      "package.json",
+      "icon.ico"
+    ],
+    "extraResources": [
+      {
+        "from": "resources/redis",
+        "to": "redis",
+        "filter": [
+          "redis-server.exe",
+          "redis-cli.exe",
+          "EventLog.dll",
+          "redis.windows.conf"
+        ]
+      },
+      {
+        "from": "resources/supervisor",
+        "to": "supervisor",
+        "filter": [
+          "supervisor.exe"
+        ]
+      },
+      {
+        "from": "../dist/runtime/synenv",
+        "to": "synenv",
+        "filter": [
+          "**/*",
+          "!**/__pycache__/**",
+          "!**/*.pyc",
+          "!**/*.pyo",
+          "!**/nul"
+        ]
+      },
+      {
+        "from": "../browsers/chromium",
+        "to": "browsers/chromium",
+        "filter": [
+          "hibbiki-*/**/*",
+          "!**/*.log",
+          "!**/*.log.*",
+          "!**/nul"
+        ]
+      },
+      {
+        "from": "../browsers/ffmpeg-1011",
+        "to": "browsers/ffmpeg-1011",
+        "filter": [
+          "ffmpeg-win64.exe",
+          "COPYING.LGPLv2.1"
+        ]
+      },
+      {
+        "from": "../scripts/packaging",
+        "to": "scripts/packaging",
+        "filter": [
+          "install_hibbiki_chromium.ps1"
+        ]
+      },
+      {
+        "from": "node_modules/7zip-bin/win/x64",
+        "to": "tools/7zip",
+        "filter": [
+          "7za.exe"
+        ]
+      },
+      {
+        "from": "../syn_backend",
+        "to": "syn_backend",
+        "filter": [
+          "**/*",
+          "!**/__pycache__",
+          "!**/*.pyc",
+          "!**/*.pyo",
+          "!**/test_*",
+          "!**/tests",
+          "!**/.pytest_cache",
+          "!data/**",
+          "!cookies/**",
+          "!cookiesFile/**",
+          "!**/fingerprints/**",
+          "!**/browser_profiles/**",
+          "!**/xray_adapters/**",
+          "!**/videoFile",
+          "!**/videoFile/**",
+          "!**/uploads/**",
+          "!**/social-media-copilot-api/chrome-profile/**",
+          "!**/logs/**",
+          "!**/.env*",
+          "!**/*.db",
+          "!**/*.sqlite*",
+          "!**/*.log",
+          "!**/*.jsonl",
+          "!**/dump.rdb",
+          "!**/Redis/dump.rdb",
+          "!**/appendonly.aof",
+          "!**/appendonly.*",
+          "!**/config/hermes_agent.toml",
+          "!**/frontend_accounts_snapshot.json",
+          "!**/account_warmup.json",
+          "!**/ip_pool.json",
+          "!**/debug_screenshots/**",
+          "!**/backups/**",
+          "!**/nul"
+        ]
+      },
+      {
+        "from": "../syn_frontend_react/.next/standalone",
+        "to": "frontend/standalone",
+        "filter": [
+          "**/*"
+        ]
+      },
+      {
+        "from": "../syn_frontend_react/.next/static",
+        "to": "frontend/standalone/.next/static",
+        "filter": [
+          "**/*"
+        ]
+      },
+      {
+        "from": "../syn_frontend_react/public",
+        "to": "frontend/standalone/public",
+        "filter": [
+          "**/*"
+        ]
+      },
+      {
+        "from": "../config",
+        "to": "config",
+        "filter": [
+          "**/*",
+          "!**/__pycache__/**",
+          "!**/*.pyc",
+          "!**/cookiesFile/**",
+          "!**/browser_profiles/**",
+          "!**/logs/**",
+          "!**/.env*",
+          "!**/*.db",
+          "!**/*.sqlite*",
+          "!**/hermes_agent.toml",
+          "!**/ip_pool.json",
+          "!**/nul"
+        ]
+      }
+    ],
+    "win": {
+      "icon": "build/icon.ico",
+      "publisherName": "数智AI",
+      "legalTrademarks": "数智AI",
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "requestedExecutionLevel": "asInvoker"
+    },
+    "nsis": {
+      "oneClick": false,
+      "include": "build/installer.nsh",
+      "allowToChangeInstallationDirectory": true,
+      "perMachine": false,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "数智自动化平台",
+      "installerIcon": "build/icon.ico",
+      "uninstallerIcon": "build/icon.ico",
+      "installerHeaderIcon": "build/icon.ico",
+      "deleteAppDataOnUninstall": false
+    },
+    "compression": "maximum",
+    "publish": [
+      {
+        "provider": "generic",
+        "url": "https://hglmprod.oss-cn-beijing.aliyuncs.com/ai_app"
+      }
+    ],
+    "electronVersion": "39.2.7"
+  }
+}

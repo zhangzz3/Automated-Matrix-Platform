@@ -1,0 +1,414 @@
+"use client"
+
+import * as React from "react"
+import Image from "next/image"
+import Link from "next/link"
+import { usePathname, useSearchParams } from "next/navigation"
+import { AnimatePresence, motion } from "framer-motion"
+import {
+  BarChart3,
+  BookOpenText,
+  ChevronsLeft,
+  ChevronDown,
+  ClipboardList,
+  FolderKanban,
+  Globe,
+  Instagram,
+  LayoutDashboard,
+  LayoutGrid,
+  MessageCircleReply,
+  Link2,
+  ListChecks,
+  Play,
+  Search,
+  Settings,
+  SlidersHorizontal,
+  TrendingUp,
+  UsersRound,
+  Video,
+  Workflow,
+} from "lucide-react"
+
+import { Button } from "@/components/ui/button"
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible"
+import { ScrollArea } from "@/components/ui/scroll-area"
+import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip"
+import { cn } from "@/lib/utils"
+
+const DouyinIcon = ({ className }: { className?: string }) => (
+  <div className={cn("relative flex shrink-0 items-center justify-center", className)}>
+    <Image src="/douYin.svg" alt="Douyin" width={16} height={16} className="object-contain" />
+  </div>
+)
+
+const BilibiliIcon = ({ className }: { className?: string }) => (
+  <div className={cn("relative flex shrink-0 items-center justify-center", className)}>
+    <Image src="/bilibili.svg" alt="Bilibili" width={16} height={16} className="object-contain" />
+  </div>
+)
+
+const KuaishouIcon = ({ className }: { className?: string }) => (
+  <div className={cn("relative flex shrink-0 items-center justify-center", className)}>
+    <Image src="/kuaiShou.svg" alt="Kuaishou" width={16} height={16} className="object-contain" />
+  </div>
+)
+
+const XhsIcon = ({ className }: { className?: string }) => (
+  <div className={cn("relative flex shrink-0 items-center justify-center", className)}>
+    <Image src="/xiaoHongShu.svg" alt="XHS" width={16} height={16} className="object-contain" />
+  </div>
+)
+
+const ChannelsIcon = ({ className }: { className?: string }) => (
+  <div className={cn("relative flex shrink-0 items-center justify-center", className)}>
+    <Image src="/shiPingHao.svg" alt="Channels" width={16} height={16} className="object-contain" />
+  </div>
+)
+
+const TiktokIcon = ({ className }: { className?: string }) => (
+  <div className={cn("relative flex shrink-0 items-center justify-center", className)}>
+    <Image src="/Tiktok.svg" alt="TikTok" width={16} height={16} className="object-contain" />
+  </div>
+)
+
+interface NavItem {
+  label: string
+  href?: string
+  icon: React.ElementType
+  disabled?: boolean
+  external?: boolean
+  children?: NavItem[]
+}
+
+interface NavSection {
+  label: string
+  items: NavItem[]
+}
+
+const navSections: NavSection[] = [
+  {
+    label: "概览",
+    items: [{ label: "仪表盘", href: "/", icon: LayoutDashboard }],
+  },
+  {
+    label: "资源",
+    items: [
+      { label: "账号管理", href: "/account", icon: UsersRound },
+      { label: "素材管理", href: "/materials", icon: FolderKanban },
+      { label: "IP 资源池", href: "/ip-pool", icon: Globe },
+    ],
+  },
+  {
+    label: "养号管理",
+    items: [
+      { label: "数据看板", href: "/account-warmup", icon: LayoutDashboard },
+      { label: "人设管理", href: "/account-warmup?section=personas", icon: BookOpenText },
+      { label: "账号关联", href: "/account-warmup?section=bindings", icon: Link2 },
+      { label: "养号操作", href: "/account-warmup?section=operate", icon: Play },
+      { label: "养号记录", href: "/account-warmup?section=records", icon: ListChecks },
+    ],
+  },
+  {
+    label: "私信",
+    items: [
+      { label: "消息中心", href: "/dm", icon: MessageCircleReply },
+    ],
+  },
+  {
+    label: "分发",
+    items: [
+      { label: "矩阵发布", href: "/publish/matrix", icon: LayoutGrid },
+      { label: "任务管理", href: "/tasks", icon: ClipboardList },
+    ],
+  },
+  {
+    label: "数据",
+    items: [
+      { label: "数据中心", href: "/analytics", icon: BarChart3 },
+      {
+        label: "视频数据",
+        icon: Video,
+        children: [
+          { label: "抖音", href: "/analytics/videos/douyin", icon: DouyinIcon },
+          { label: "B 站", href: "/analytics/videos/bilibili", icon: BilibiliIcon },
+          { label: "快手", href: "/analytics/videos/kuaishou", icon: KuaishouIcon },
+          { label: "小红书", href: "/analytics/videos/xiaohongshu", icon: XhsIcon },
+          { label: "视频号", href: "/analytics/videos/channels", icon: ChannelsIcon },
+          { label: "TikTok", href: "/analytics/videos/tiktok", icon: TiktokIcon },
+          { label: "Instagram", href: "/analytics/videos/instagram", icon: Instagram },
+        ],
+      },
+      { label: "数据趋势", href: "/analytics/trends", icon: TrendingUp },
+    ],
+  },
+    {
+      label: "智能",
+      items: [
+        { label: "评论回复", href: "/comment-replies", icon: MessageCircleReply },
+        { label: "互动自动化", href: "/interaction", icon: Workflow },
+        {
+          label: "搜索引流",
+          icon: Search,
+          children: [
+            { label: "关键词搜索", href: "/douyin-search-outreach", icon: Search },
+            { label: "链接搜索", href: "/douyin-link-search", icon: Link2 },
+          ],
+        },
+      ],
+    },
+  {
+    label: "系统",
+    items: [{ label: "系统设置", href: "/settings", icon: Settings }],
+  },
+]
+
+interface SidebarProps extends React.HTMLAttributes<HTMLDivElement> {
+  collapsed: boolean
+  setCollapsed: (collapsed: boolean) => void
+  showCollapseToggle?: boolean
+  onNavigate?: () => void
+}
+
+export function SidebarNew({
+  className,
+  collapsed,
+  setCollapsed,
+  showCollapseToggle = true,
+  onNavigate,
+}: SidebarProps) {
+  const pathname = usePathname()
+  const searchParams = useSearchParams()
+  const query = searchParams.toString()
+  const currentHref = query ? `${pathname}?${query}` : pathname
+  const [canOpenDesktopSettings, setCanOpenDesktopSettings] = React.useState(false)
+
+  React.useEffect(() => {
+    const electron = (window as Window & {
+      electronAPI?: { shell?: { openSettings?: () => void } }
+    }).electronAPI
+    setCanOpenDesktopSettings(typeof electron?.shell?.openSettings === "function")
+  }, [])
+
+  const openDesktopSettings = () => {
+    const electron = (window as Window & {
+      electronAPI?: { shell?: { openSettings?: () => void } }
+    }).electronAPI
+    electron?.shell?.openSettings?.()
+  }
+
+  return (
+    <div className="relative flex">
+      <motion.aside
+        initial={false}
+        animate={{ width: collapsed ? 80 : 280 }}
+        transition={{ duration: 0.4, ease: [0.22, 1, 0.36, 1] }}
+        className={cn("relative flex h-screen flex-col border-r border-white/10 bg-black text-white", className)}
+      >
+        <div className="flex h-16 items-center justify-between gap-3 border-b border-white/10 px-4">
+          <AnimatePresence mode="wait">
+            {!collapsed ? (
+              <motion.div
+                key="logo-text"
+                initial={{ opacity: 0, x: -20 }}
+                animate={{ opacity: 1, x: 0 }}
+                exit={{ opacity: 0, x: -20 }}
+                transition={{ duration: 0.3 }}
+                className="flex min-w-0 items-center gap-3"
+              >
+                <img src="/app-logo.svg" alt="数智自动化平台" className="h-10 w-10 rounded-2xl object-cover" />
+                <span className="min-w-0 truncate whitespace-nowrap text-base font-semibold tracking-tight">数智自动化平台</span>
+              </motion.div>
+            ) : (
+              <motion.div
+                key="logo-icon"
+                initial={{ opacity: 0, scale: 0.8 }}
+                animate={{ opacity: 1, scale: 1 }}
+                exit={{ opacity: 0, scale: 0.8 }}
+                transition={{ duration: 0.3 }}
+              >
+                <img src="/app-logo.svg" alt="数智自动化平台" className="h-10 w-10 rounded-2xl object-cover" />
+              </motion.div>
+            )}
+          </AnimatePresence>
+          {canOpenDesktopSettings && !collapsed && (
+            <button
+              type="button"
+              title="系统设置"
+              aria-label="系统设置"
+              onClick={openDesktopSettings}
+              className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-border bg-card text-muted-foreground shadow-sm transition hover:-translate-y-0.5 hover:border-foreground/25 hover:bg-accent hover:text-foreground dark:shadow-[0_12px_26px_rgba(0,0,0,0.32)]"
+            >
+              <SlidersHorizontal className="h-[17px] w-[17px]" />
+            </button>
+          )}
+        </div>
+
+        <ScrollArea className="scrollbar-none flex-1 px-3 py-4">
+          <nav className="space-y-6">
+            {navSections.map((section) => (
+              <div key={section.label} className="space-y-1">
+                <AnimatePresence mode="wait">
+                  {!collapsed && (
+                    <motion.div
+                      key={`section-${section.label}`}
+                      initial={{ opacity: 0, height: 0 }}
+                      animate={{ opacity: 1, height: "auto" }}
+                      exit={{ opacity: 0, height: 0 }}
+                      transition={{ duration: 0.2 }}
+                    >
+                      <h3 className="mb-2 px-3 text-xs font-medium uppercase tracking-wider text-white/40">
+                        {section.label}
+                      </h3>
+                    </motion.div>
+                  )}
+                </AnimatePresence>
+
+                <div className="space-y-1">
+                  {section.items.map((item) => {
+                    const Icon = item.icon
+                    const hasQueryVariants = item.href
+                      ? section.items.some((candidate) => candidate.href?.startsWith(`${item.href}?`))
+                      : false
+                    const isActive = item.href
+                      ? item.href.includes("?")
+                        ? currentHref === item.href
+                        : pathname === item.href && (!hasQueryVariants || !query)
+                      : false
+                    const hasChildren = (item.children?.length ?? 0) > 0
+
+                    if (hasChildren) {
+                      const childActive = item.children?.some((child) => child.href === currentHref || child.href === pathname) ?? false
+                      const shouldOpen = childActive || (item.href ? pathname === item.href : false)
+                      const triggerContent = (
+                        <div
+                          className={cn(
+                            "group relative flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-sm font-medium transition-all duration-200",
+                            childActive || isActive ? "bg-white/10 text-white" : "text-white/70 hover:bg-white/5 hover:text-white",
+                          )}
+                        >
+                          <Icon className="relative h-5 w-5 shrink-0" suppressHydrationWarning />
+                          <AnimatePresence mode="wait">
+                            {!collapsed && (
+                              <motion.span
+                                key={`text-${item.label}`}
+                                initial={{ opacity: 0, width: 0 }}
+                                animate={{ opacity: 1, width: "auto" }}
+                                exit={{ opacity: 0, width: 0 }}
+                                transition={{ duration: 0.2 }}
+                                className="relative overflow-hidden whitespace-nowrap"
+                              >
+                                {item.label}
+                              </motion.span>
+                            )}
+                          </AnimatePresence>
+                          {!collapsed && <ChevronDown className="ml-auto h-4 w-4 text-white/40" />}
+                        </div>
+                      )
+
+                      if (collapsed) {
+                        return (
+                          <TooltipProvider key={item.label} delayDuration={0}>
+                            <Tooltip>
+                              <TooltipTrigger asChild>{triggerContent}</TooltipTrigger>
+                              <TooltipContent side="right" className="border-white/10 bg-black text-white">
+                                {item.label}
+                              </TooltipContent>
+                            </Tooltip>
+                          </TooltipProvider>
+                        )
+                      }
+
+                      return (
+                        <Collapsible key={item.label} defaultOpen={shouldOpen}>
+                          <CollapsibleTrigger asChild>{triggerContent}</CollapsibleTrigger>
+                          <CollapsibleContent className="space-y-1 pl-4 pt-1">
+                            {item.children?.map((child) => {
+                              const ChildIcon = child.icon
+                              const childActive = child.href === currentHref || child.href === pathname
+                              return (
+                                <Link
+                                  key={child.label}
+                                  href={child.href || "#"}
+                                  onClick={() => onNavigate?.()}
+                                  className={cn(
+                                    "flex items-center gap-3 rounded-xl px-3 py-2 text-sm transition-all duration-200",
+                                    childActive ? "bg-white/10 text-white" : "text-white/60 hover:bg-white/5 hover:text-white",
+                                  )}
+                                >
+                                  <ChildIcon className="h-4 w-4 shrink-0" suppressHydrationWarning />
+                                  <span className="truncate">{child.label}</span>
+                                </Link>
+                              )
+                            })}
+                          </CollapsibleContent>
+                        </Collapsible>
+                      )
+                    }
+
+                    const itemContent = (
+                      <Link
+                        href={item.href || "#"}
+                        onClick={() => onNavigate?.()}
+                        className={cn(
+                          "group relative flex items-center gap-3 rounded-xl px-3 py-2.5 text-sm font-medium transition-all duration-200",
+                          isActive ? "bg-white/10 text-white" : "text-white/70 hover:bg-white/5 hover:text-white",
+                        )}
+                      >
+                        <Icon className="relative h-5 w-5 shrink-0" suppressHydrationWarning />
+                        <AnimatePresence mode="wait">
+                          {!collapsed && (
+                            <motion.span
+                              key={`item-${item.label}`}
+                              initial={{ opacity: 0, width: 0 }}
+                              animate={{ opacity: 1, width: "auto" }}
+                              exit={{ opacity: 0, width: 0 }}
+                              transition={{ duration: 0.2 }}
+                              className="overflow-hidden whitespace-nowrap"
+                            >
+                              {item.label}
+                            </motion.span>
+                          )}
+                        </AnimatePresence>
+                      </Link>
+                    )
+
+                    if (collapsed) {
+                      return (
+                        <TooltipProvider key={item.label} delayDuration={0}>
+                          <Tooltip>
+                            <TooltipTrigger asChild>{itemContent}</TooltipTrigger>
+                            <TooltipContent side="right" className="border-white/10 bg-black text-white">
+                              {item.label}
+                            </TooltipContent>
+                          </Tooltip>
+                        </TooltipProvider>
+                      )
+                    }
+
+                    return <React.Fragment key={item.label}>{itemContent}</React.Fragment>
+                  })}
+                </div>
+              </div>
+            ))}
+          </nav>
+        </ScrollArea>
+
+        {showCollapseToggle && (
+          <div className="border-t border-white/10 p-3">
+            <Button
+              variant="ghost"
+              size="icon"
+              onClick={() => setCollapsed(!collapsed)}
+              className="h-10 w-10 rounded-xl text-white/70 hover:bg-white/5 hover:text-white"
+            >
+              <motion.div animate={{ rotate: collapsed ? 180 : 0 }} transition={{ duration: 0.2 }}>
+                <ChevronsLeft className="h-5 w-5" />
+              </motion.div>
+            </Button>
+          </div>
+        )}
+      </motion.aside>
+
+    </div>
+  )
+}

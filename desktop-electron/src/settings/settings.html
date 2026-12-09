@@ -1,0 +1,1253 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Synapse 系统设置</title>
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+            font-family: 'Microsoft YaHei', 'Segoe UI', sans-serif;
+        }
+
+        body {
+            background: #000000;
+            color: #ffffff;
+            height: 100vh;
+            display: flex;
+            flex-direction: column;
+            overflow: hidden;
+        }
+
+        .header {
+            padding: 24px 40px;
+            background: #000000;
+            border-bottom: 1px solid #1a1a1a;
+            -webkit-app-region: drag;
+        }
+
+        .header h1 {
+            font-size: 22px;
+            font-weight: 600;
+            color: rgba(255, 255, 255, 0.95);
+        }
+
+        .header p {
+            font-size: 14px;
+            color: rgba(255, 255, 255, 0.65);
+            margin-top: 6px;
+        }
+
+        .container {
+            flex: 1;
+            padding: 30px;
+            overflow-y: auto;
+            display: grid;
+            grid-template-columns: 480px 1fr;
+            gap: 24px;
+            max-width: 1600px;
+            margin: 0 auto;
+        }
+
+        .left-panel {
+            display: flex;
+            flex-direction: column;
+            gap: 20px;
+        }
+
+        .right-panel {
+            display: flex;
+            flex-direction: column;
+        }
+
+        .section {
+            background: #000000;
+            border: 1px solid #1a1a1a;
+            border-radius: 16px;
+            padding: 24px;
+            box-shadow: none;
+        }
+
+        .section-title {
+            font-size: 16px;
+            font-weight: 600;
+            margin-bottom: 16px;
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            color: #ffffff;
+        }
+
+        .section-subtitle {
+            font-size: 13px;
+            color: rgba(255, 255, 255, 0.5);
+            margin-bottom: 16px;
+        }
+
+        .action-list {
+            display: flex;
+            flex-direction: column;
+            gap: 12px;
+        }
+
+        .action-row {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            padding: 16px 18px;
+            background: #050505;
+            border-radius: 10px;
+            border: 1px solid #151515;
+            transition: all 0.3s ease;
+        }
+
+        .action-row:hover {
+            background: #0a0a0a;
+            border-color: #2a2a2a;
+            transform: none;
+        }
+
+        .action-info {
+            display: flex;
+            align-items: center;
+            gap: 12px;
+        }
+
+        .action-icon {
+            display: none;
+        }
+
+        .action-text {
+            display: flex;
+            flex-direction: column;
+            gap: 4px;
+        }
+
+        .action-label {
+            font-size: 14px;
+            font-weight: 500;
+        }
+
+        .action-desc {
+            font-size: 12px;
+            color: rgba(255, 255, 255, 0.5);
+        }
+
+        .btn {
+            padding: 8px 16px;
+            border: none;
+            border-radius: 6px;
+            font-size: 13px;
+            font-weight: 500;
+            cursor: pointer;
+            transition: all 0.3s;
+            display: flex;
+            align-items: center;
+            gap: 6px;
+        }
+
+        .btn:disabled {
+            opacity: 0.5;
+            cursor: not-allowed;
+        }
+
+        .btn-primary {
+            background: #111111;
+            color: white;
+            border: 1px solid #2a2a2a;
+            box-shadow: none;
+        }
+
+        .btn-primary:hover:not(:disabled) {
+            background: #1a1a1a;
+            transform: none;
+            box-shadow: none;
+        }
+
+        .btn-danger {
+            background: #111111;
+            color: white;
+            border: 1px solid #2a2a2a;
+            box-shadow: none;
+        }
+
+        .btn-danger:hover:not(:disabled) {
+            background: #1a1a1a;
+            transform: none;
+            box-shadow: none;
+        }
+
+        .btn-secondary {
+            background: #0d0d0d;
+            color: white;
+            border: 1px solid #232323;
+        }
+
+        .btn-secondary:hover:not(:disabled) {
+            background: #161616;
+        }
+
+        .spinner {
+            display: inline-block;
+            width: 12px;
+            height: 12px;
+            border: 2px solid rgba(255, 255, 255, 0.3);
+            border-top-color: white;
+            border-radius: 50%;
+            animation: spin 0.8s linear infinite;
+        }
+
+        @keyframes spin {
+            to { transform: rotate(360deg); }
+        }
+
+        /* 日志区域 */
+        .logs-section {
+            flex: 1;
+            display: flex;
+            flex-direction: column;
+        }
+
+        .logs-header {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            margin-bottom: 16px;
+        }
+
+        .logs-container {
+            background: #050505;
+            border-radius: 12px;
+            border: 1px solid #1a1a1a;
+            padding: 20px;
+            flex: 1;
+            overflow-y: auto;
+            font-family: 'Consolas', 'Monaco', 'Courier New', monospace;
+            font-size: 13px;
+            line-height: 1.8;
+            box-shadow: none;
+        }
+
+        .log-line {
+            color: rgba(255, 255, 255, 0.8);
+            margin-bottom: 6px;
+            padding: 4px 8px;
+            border-radius: 4px;
+            transition: background 0.2s;
+        }
+
+        .log-line:hover {
+            background: rgba(255, 255, 255, 0.05);
+        }
+
+        .log-line.info {
+            color: #d9d9d9;
+            border-left: 3px solid #4a4a4a;
+            padding-left: 8px;
+        }
+        .log-line.error {
+            color: #f0f0f0;
+            border-left: 3px solid #6a6a6a;
+            padding-left: 8px;
+        }
+        .log-line.warning {
+            color: #cfcfcf;
+            border-left: 3px solid #585858;
+            padding-left: 8px;
+        }
+        .log-line.system {
+            color: #ffffff;
+            border-left: 3px solid #7a7a7a;
+            padding-left: 8px;
+        }
+
+        .log-filter {
+            display: flex;
+            gap: 8px;
+        }
+
+        .filter-btn {
+            padding: 8px 16px;
+            background: #0d0d0d;
+            border: 1px solid #232323;
+            border-radius: 6px;
+            color: rgba(255, 255, 255, 0.7);
+            font-size: 13px;
+            font-weight: 500;
+            cursor: pointer;
+            transition: all 0.3s;
+        }
+
+        .filter-btn.active {
+            background: #161616;
+            border-color: #3a3a3a;
+            color: white;
+            box-shadow: none;
+        }
+
+        .filter-btn:hover {
+            background: #161616;
+            border-color: #3a3a3a;
+            transform: none;
+        }
+
+        ::-webkit-scrollbar {
+            width: 6px;
+        }
+
+        ::-webkit-scrollbar-track {
+            background: #050505;
+            border-radius: 3px;
+        }
+
+        ::-webkit-scrollbar-thumb {
+            background: #2f2f2f;
+            border-radius: 3px;
+        }
+
+        ::-webkit-scrollbar-thumb:hover {
+            background: #424242;
+        }
+
+        /* Toast 通知 */
+        .toast {
+            position: fixed;
+            top: 24px;
+            right: 24px;
+            padding: 14px 24px;
+            background: #050505;
+            border-radius: 10px;
+            border: 1px solid #2a2a2a;
+            color: white;
+            font-size: 14px;
+            font-weight: 500;
+            z-index: 1000;
+            opacity: 0;
+            transform: translateX(400px);
+            transition: all 0.4s cubic-bezier(0.68, -0.55, 0.265, 1.55);
+            box-shadow: none;
+        }
+
+        .toast.show {
+            opacity: 1;
+            transform: translateX(0);
+        }
+
+        .toast.success {
+            border-color: #3a3a3a;
+            box-shadow: none;
+        }
+
+        .toast.error {
+            border-color: #4a4a4a;
+            box-shadow: none;
+        }
+
+        #refresh-icon {
+            display: none;
+        }
+
+        .runtime-status-grid {
+            display: grid;
+            grid-template-columns: repeat(3, minmax(0, 1fr));
+            gap: 12px;
+        }
+
+        .runtime-status-card {
+            padding: 14px;
+            border-radius: 10px;
+            background: rgba(255, 255, 255, 0.04);
+            border: 1px solid rgba(255, 255, 255, 0.08);
+        }
+
+        .runtime-status-name {
+            font-size: 13px;
+            font-weight: 600;
+            color: #fff;
+            margin-bottom: 8px;
+        }
+
+        .runtime-status-pill {
+            display: inline-flex;
+            align-items: center;
+            padding: 4px 10px;
+            border-radius: 999px;
+            font-size: 12px;
+            font-weight: 600;
+            margin-bottom: 8px;
+        }
+
+        .runtime-status-pill.online {
+            background: rgba(102, 187, 106, 0.18);
+            color: #8BE28F;
+        }
+
+        .runtime-status-pill.offline {
+            background: rgba(239, 83, 80, 0.18);
+            color: #FF9E99;
+        }
+
+        .runtime-status-meta {
+            font-size: 12px;
+            color: rgba(255, 255, 255, 0.68);
+            word-break: break-all;
+            line-height: 1.5;
+        }
+
+        .confirm-overlay {
+            position: fixed;
+            inset: 0;
+            z-index: 3000;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            background: rgba(0, 0, 0, 0.62);
+            backdrop-filter: blur(12px);
+            opacity: 0;
+            pointer-events: none;
+            transition: opacity 0.2s ease;
+        }
+
+        .confirm-overlay.open {
+            opacity: 1;
+            pointer-events: auto;
+        }
+
+        .confirm-dialog {
+            width: min(420px, calc(100vw - 48px));
+            border-radius: 24px;
+            border: 1px solid rgba(255, 255, 255, 0.12);
+            background: linear-gradient(145deg, rgba(18, 20, 28, 0.98), rgba(4, 5, 8, 0.98));
+            box-shadow: 0 28px 80px rgba(0, 0, 0, 0.62);
+            padding: 22px;
+        }
+
+        .confirm-title {
+            color: #fff;
+            font-size: 18px;
+            font-weight: 800;
+        }
+
+        .confirm-desc {
+            margin-top: 8px;
+            color: rgba(255, 255, 255, 0.62);
+            font-size: 13px;
+            line-height: 1.7;
+        }
+
+        .confirm-actions {
+            display: flex;
+            justify-content: flex-end;
+            gap: 10px;
+            margin-top: 22px;
+        }
+
+        .confirm-btn {
+            min-width: 92px;
+            height: 38px;
+            border-radius: 12px;
+            border: 1px solid rgba(255, 255, 255, 0.12);
+            font-size: 13px;
+            font-weight: 800;
+            cursor: pointer;
+        }
+
+        .confirm-btn-cancel {
+            background: rgba(255, 255, 255, 0.06);
+            color: rgba(255, 255, 255, 0.72);
+        }
+
+        .confirm-btn-danger {
+            background: rgba(248, 113, 113, 0.18);
+            border-color: rgba(248, 113, 113, 0.3);
+            color: #fecaca;
+        }
+    </style>
+</head>
+<body>
+    <div class="confirm-overlay" id="settings-confirm-overlay" aria-hidden="true">
+        <div class="confirm-dialog" role="dialog" aria-modal="true" aria-labelledby="settings-confirm-title">
+            <div class="confirm-title" id="settings-confirm-title">请确认操作</div>
+            <div class="confirm-desc" id="settings-confirm-desc">该操作需要确认后继续。</div>
+            <div class="confirm-actions">
+                <button class="confirm-btn confirm-btn-cancel" id="settings-confirm-cancel" type="button">取消</button>
+                <button class="confirm-btn confirm-btn-danger" id="settings-confirm-ok" type="button">确认</button>
+            </div>
+        </div>
+    </div>
+
+    <div class="header">
+        <h1>⚙️ 系统设置 & 控制台</h1>
+        <p>进程管理、数据清理与系统日志监控</p>
+    </div>
+
+    <div class="container">
+        <!-- 左侧面板 -->
+        <div class="left-panel">
+            <!-- 进程控制 -->
+            <div class="section">
+                <div class="section-title">🔧 进程控制</div>
+                <div class="section-subtitle">管理后端服务的启动、停止和重启</div>
+                <div class="action-list">
+                    <div class="action-row">
+                        <div class="action-info">
+                            <span class="action-icon">🔄</span>
+                            <div class="action-text">
+                                <span class="action-label">重启所有服务</span>
+                                <span class="action-desc">前端 + 服务管理器 + 后端 + 浏览器自动化 + 发布队列</span>
+                            </div>
+                        </div>
+                        <button class="btn btn-primary" onclick="restartAll()">
+                            <span id="restart-all-icon">重启</span>
+                        </button>
+                    </div>
+
+                    <div class="action-row">
+                        <div class="action-info">
+                            <span class="action-icon">🔁</span>
+                            <div class="action-text">
+                                <span class="action-label">重启后端服务</span>
+                                <span class="action-desc">本地后端服务</span>
+                            </div>
+                        </div>
+                        <button class="btn btn-primary" onclick="restartBackend()">
+                            <span id="restart-backend-icon">重启</span>
+                        </button>
+                    </div>
+
+                    <div class="action-row">
+                        <div class="action-info">
+                            <span class="action-icon">🛑</span>
+                            <div class="action-text">
+                                <span class="action-label">停止所有服务</span>
+                                <span class="action-desc">停止所有后端进程</span>
+                            </div>
+                        </div>
+                        <button class="btn btn-danger" onclick="stopAll()">停止</button>
+                    </div>
+                </div>
+            </div>
+
+            <!-- 数据清理 -->
+            <div class="section">
+                <div class="section-title">🧹 数据清理</div>
+                <div class="section-subtitle">清除缓存、素材、账号等数据</div>
+                <div class="action-list">
+                    <div class="action-row">
+                        <div class="action-info">
+                            <span class="action-icon">📁</span>
+                            <div class="action-text">
+                                <span class="action-label">清除素材数据</span>
+                                <span class="action-desc">删除所有本地视频素材</span>
+                            </div>
+                        </div>
+                        <button class="btn btn-secondary" onclick="clearMaterials()">清除</button>
+                    </div>
+
+                    <div class="action-row">
+                        <div class="action-info">
+                            <span class="action-icon">🍪</span>
+                            <div class="action-text">
+                                <span class="action-label">清除账号 & Cookies</span>
+                                <span class="action-desc">删除所有账号登录信息</span>
+                            </div>
+                        </div>
+                        <button class="btn btn-secondary" onclick="clearAccounts()">清除</button>
+                    </div>
+
+                    <div class="action-row">
+                        <div class="action-info">
+                            <span class="action-icon">🗑️</span>
+                            <div class="action-text">
+                                <span class="action-label">清除所有缓存</span>
+                                <span class="action-desc">清空临时文件和缓存</span>
+                            </div>
+                        </div>
+                        <button class="btn btn-secondary" onclick="clearCache()">清除</button>
+                    </div>
+                </div>
+            </div>
+
+            <!-- 紧急操作 -->
+            <div class="section">
+                <div class="section-title">⚠️ 紧急操作</div>
+                <div class="section-subtitle">系统自检、强制终止与日志导出</div>
+                <div class="action-list">
+                    <div class="action-row">
+                        <div class="action-info">
+                            <span class="action-icon">🔍</span>
+                            <div class="action-text">
+                                <span class="action-label">运行系统自检</span>
+                                <span class="action-desc">检查系统健康状态</span>
+                            </div>
+                        </div>
+                        <button class="btn btn-primary" onclick="runSelfCheck()">自检</button>
+                    </div>
+
+                    <div class="action-row">
+                        <div class="action-info">
+                            <span class="action-icon">📤</span>
+                            <div class="action-text">
+                                <span class="action-label">导出系统日志</span>
+                                <span class="action-desc">打包下载所有日志文件</span>
+                            </div>
+                        </div>
+                        <button class="btn btn-primary" onclick="exportLogs()">导出</button>
+                    </div>
+
+                    <div class="action-row">
+                        <div class="action-info">
+                            <span class="action-icon">❌</span>
+                            <div class="action-text">
+                                <span class="action-label">强制终止进程</span>
+                                <span class="action-desc">立即停止所有服务</span>
+                            </div>
+                        </div>
+                        <button class="btn btn-danger" onclick="forceKillProcesses()">终止</button>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- 右侧面板 - 日志监控 -->
+        <div class="right-panel">
+            <div class="section logs-section">
+                <div class="logs-header">
+                    <div class="section-title">📋 实时日志监控</div>
+                    <div class="log-filter">
+                        <button class="filter-btn active" data-filter="all" onclick="setLogFilter('all')">全部</button>
+                        <button class="filter-btn" data-filter="info" onclick="setLogFilter('info')">信息</button>
+                        <button class="filter-btn" data-filter="error" onclick="setLogFilter('error')">错误</button>
+                        <button class="filter-btn" data-filter="warning" onclick="setLogFilter('warning')">警告</button>
+                        <button class="btn btn-secondary" onclick="refreshLogs()" style="padding: 6px 12px; font-size: 12px;">
+                            <span id="refresh-icon">🔄</span> 刷新
+                        </button>
+                    </div>
+                </div>
+                <div class="logs-container" id="logs">
+                    <div class="log-line system">等待日志加载...</div>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        let API_BASE = 'http://127.0.0.1:7000/api/v1/system';
+        const isElectron = typeof window !== 'undefined' && Boolean(window.electronAPI);
+        let currentLogFilter = 'all';
+        let autoRefreshInterval = null;
+        let serviceRestartCooldownUntil = 0;
+        let settingsConfirmResolver = null;
+
+        function confirmSettingsAction(options) {
+            const overlay = document.getElementById('settings-confirm-overlay');
+            const title = document.getElementById('settings-confirm-title');
+            const desc = document.getElementById('settings-confirm-desc');
+            const okButton = document.getElementById('settings-confirm-ok');
+            const cancelButton = document.getElementById('settings-confirm-cancel');
+            if (!overlay || !okButton) return Promise.resolve(true);
+
+            title.textContent = options?.title || '请确认操作';
+            desc.textContent = options?.description || '该操作需要确认后继续。';
+            okButton.textContent = options?.confirmText || '确认';
+            if (cancelButton) cancelButton.textContent = options?.cancelText || '取消';
+
+            const resolveDialog = (confirmed) => {
+                overlay.classList.remove('open');
+                overlay.setAttribute('aria-hidden', 'true');
+                if (settingsConfirmResolver) {
+                    settingsConfirmResolver(confirmed);
+                    settingsConfirmResolver = null;
+                }
+            };
+
+            okButton.onclick = () => resolveDialog(true);
+            if (cancelButton) cancelButton.onclick = () => resolveDialog(false);
+            overlay.classList.add('open');
+            overlay.setAttribute('aria-hidden', 'false');
+            setTimeout(() => okButton.focus(), 0);
+
+            return new Promise((resolve) => {
+                settingsConfirmResolver = resolve;
+            });
+        }
+
+        document.addEventListener('keydown', (event) => {
+            const overlay = document.getElementById('settings-confirm-overlay');
+            if (event.key === 'Escape' && overlay?.classList.contains('open')) {
+                settingsConfirmResolver?.(false);
+                settingsConfirmResolver = null;
+                overlay.classList.remove('open');
+                overlay.setAttribute('aria-hidden', 'true');
+            }
+        });
+
+        async function hydrateSystemApiBase() {
+            if (!window.electronAPI?.app?.getInfo) {
+                return API_BASE;
+            }
+
+            try {
+                const info = await window.electronAPI.app.getInfo();
+                const candidate = String(info?.systemApiBaseUrl || '').trim();
+                if (candidate) {
+                    API_BASE = candidate.replace(/\/+$/, '');
+                }
+            } catch (error) {
+                console.warn('Failed to hydrate system API base:', error);
+            }
+
+            return API_BASE;
+        }
+
+        function getBackendBaseFromSystemApi() {
+            return API_BASE.replace(/\/api\/v1\/system\/?$/, '');
+        }
+
+        function setRuntimeStatus(name, online, detail) {
+            const pill = document.getElementById(`${name}-pill`);
+            const meta = document.getElementById(`${name}-meta`);
+            if (!pill || !meta) return;
+            pill.textContent = online ? '在线' : '离线';
+            pill.className = `runtime-status-pill ${online ? 'online' : 'offline'}`;
+            meta.textContent = detail;
+        }
+
+        void hydrateSystemApiBase();
+
+        function sleep(ms) {
+            return new Promise(resolve => setTimeout(resolve, ms));
+        }
+
+        function beginServiceRestartCooldown(ms = 12000) {
+            serviceRestartCooldownUntil = Date.now() + ms;
+        }
+
+        function isServiceRestartCoolingDown() {
+            return Date.now() < serviceRestartCooldownUntil;
+        }
+
+        async function retry(task, attempts = 3, delayMs = 800) {
+            let lastError = null;
+
+            for (let index = 0; index < attempts; index += 1) {
+                try {
+                    return await task();
+                } catch (error) {
+                    lastError = error;
+                    if (index < attempts - 1) {
+                        await sleep(delayMs);
+                    }
+                }
+            }
+
+            throw lastError;
+        }
+
+        async function parseResponseError(response, fallbackMessage) {
+            try {
+                const data = await response.json();
+                return data?.detail || fallbackMessage;
+            } catch (_) {
+                return fallbackMessage;
+            }
+        }
+
+        // Toast 通知
+        function showToast(message, type = 'success') {
+            const toast = document.createElement('div');
+            toast.className = `toast ${type}`;
+            toast.textContent = message;
+            document.body.appendChild(toast);
+
+            setTimeout(() => toast.classList.add('show'), 10);
+            setTimeout(() => {
+                toast.classList.remove('show');
+                setTimeout(() => toast.remove(), 300);
+            }, 3000);
+        }
+
+        // ========== 进程控制 ==========
+
+        async function restartAll() {
+            const btn = document.querySelector('#restart-all-icon');
+            const originalText = btn.textContent;
+            btn.innerHTML = '<span class="spinner"></span>';
+
+            try {
+                const response = await fetch(`${API_BASE}/supervisor/restart`, { method: 'POST' });
+                const data = await response.json();
+
+                if (response.ok) {
+                    showToast('✅ 所有服务已重启', 'success');
+                    addLog('系统', '所有服务重启成功');
+                } else {
+                    throw new Error(data.detail || '重启失败');
+                }
+            } catch (error) {
+                showToast('❌ 重启失败: ' + error.message, 'error');
+                addLog('错误', '重启失败: ' + error.message);
+            } finally {
+                btn.textContent = originalText;
+            }
+        }
+
+        async function restartBackend() {
+            const btn = document.querySelector('#restart-backend-icon');
+            const originalText = btn.textContent;
+            btn.innerHTML = '<span class="spinner"></span>';
+
+            try {
+                const response = await fetch(`${API_BASE}/supervisor/restart/backend`, { method: 'POST' });
+                const data = await response.json();
+
+                if (response.ok) {
+                    showToast('✅ 后端服务已重启', 'success');
+                    addLog('系统', '后端服务重启成功');
+                } else {
+                    throw new Error(data.detail || '重启失败');
+                }
+            } catch (error) {
+                showToast('❌ 重启失败: ' + error.message, 'error');
+                addLog('错误', '重启失败: ' + error.message);
+            } finally {
+                btn.textContent = originalText;
+            }
+        }
+
+        async function stopAll() {
+            if (!(await confirmSettingsAction({ title: '确认停止服务', description: '确认停止所有服务？', confirmText: '停止服务' }))) return;
+
+            try {
+                const response = await fetch(`${API_BASE}/supervisor/stop`, { method: 'POST' });
+                const data = await response.json();
+
+                if (response.ok) {
+                    showToast('🛑 所有服务已停止', 'success');
+                    addLog('系统', '所有服务已停止');
+                } else {
+                    throw new Error(data.detail || '停止失败');
+                }
+            } catch (error) {
+                showToast('❌ 停止失败: ' + error.message, 'error');
+                addLog('错误', '停止失败: ' + error.message);
+            }
+        }
+
+        // ========== 数据清理 ==========
+
+        async function clearMaterials() {
+            if (!(await confirmSettingsAction({ title: '确认清除素材数据', description: '确认清除所有素材数据？此操作不可恢复！', confirmText: '清除数据' }))) return;
+
+            try {
+                const response = await fetch(`${API_BASE}/clear-materials`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ backup: false })
+                });
+
+                if (response.ok) {
+                    showToast('✅ 素材数据已清除', 'success');
+                    addLog('系统', '素材数据清除成功');
+                } else {
+                    const data = await response.json();
+                    throw new Error(data.detail || '清除失败');
+                }
+            } catch (error) {
+                showToast('❌ 清除失败: ' + error.message, 'error');
+                addLog('错误', '清除失败: ' + error.message);
+            }
+        }
+
+        async function clearAccounts() {
+            if (!(await confirmSettingsAction({ title: '确认清除账号数据', description: '确认清除所有账号和 Cookies？此操作不可恢复！', confirmText: '清除数据' }))) return;
+
+            try {
+                const response = await fetch(`${API_BASE}/clear-accounts`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ backup: false })
+                });
+
+                if (response.ok) {
+                    showToast('✅ 账号数据已清除', 'success');
+                    addLog('系统', '账号与 Cookies 清除成功');
+                } else {
+                    const data = await response.json();
+                    throw new Error(data.detail || '清除失败');
+                }
+            } catch (error) {
+                showToast('❌ 清除失败: ' + error.message, 'error');
+                addLog('错误', '清除失败: ' + error.message);
+            }
+        }
+
+        async function clearCache() {
+            if (!(await confirmSettingsAction({ title: '确认清除缓存', description: '确认清除所有缓存？', confirmText: '清除缓存' }))) return;
+
+            try {
+                const response = await fetch(`${API_BASE}/clear-cache`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ backup: false })
+                });
+
+                if (response.ok) {
+                    showToast('✅ 缓存已清除', 'success');
+                    addLog('系统', '缓存清除成功');
+                } else {
+                    const data = await response.json();
+                    throw new Error(data.detail || '清除失败');
+                }
+            } catch (error) {
+                showToast('❌ 清除失败: ' + error.message, 'error');
+                addLog('错误', '清除失败: ' + error.message);
+            }
+        }
+
+        // ========== 紧急操作 ==========
+
+        async function runSelfCheck() {
+            try {
+                const response = await fetch(`${API_BASE}/self-check`, { method: 'POST' });
+                const data = await response.json();
+
+                if (data.status === 'success') {
+                    showToast('✅ 系统自检通过', 'success');
+                    addLog('系统', '系统自检通过，一切正常');
+                } else if (data.status === 'warning') {
+                    showToast('⚠️ 发现问题: ' + data.issues.join(', '), 'error');
+                    data.issues.forEach(issue => addLog('警告', issue));
+                }
+            } catch (error) {
+                showToast('❌ 自检失败: ' + error.message, 'error');
+                addLog('错误', '自检失败: ' + error.message);
+            }
+        }
+
+        async function exportLogs() {
+            try {
+                const response = await fetch(`${API_BASE}/export-logs`, { method: 'POST' });
+
+                if (response.ok) {
+                    const blob = await response.blob();
+                    const url = window.URL.createObjectURL(blob);
+                    const a = document.createElement('a');
+                    a.href = url;
+                    a.download = `synapse-logs-${new Date().toISOString().split('T')[0]}.zip`;
+                    document.body.appendChild(a);
+                    a.click();
+                    window.URL.revokeObjectURL(url);
+                    document.body.removeChild(a);
+
+                    showToast('✅ 日志已导出', 'success');
+                    addLog('系统', '系统日志导出成功');
+                } else {
+                    throw new Error('导出失败');
+                }
+            } catch (error) {
+                showToast('❌ 导出失败: ' + error.message, 'error');
+                addLog('错误', '导出失败: ' + error.message);
+            }
+        }
+
+        async function forceKillProcesses() {
+            if (!(await confirmSettingsAction({ title: '确认强制终止', description: '确认强制终止所有进程？', confirmText: '终止进程' }))) return;
+
+            try {
+                const response = await fetch(`${API_BASE}/supervisor/stop`, { method: 'POST' });
+
+                if (response.ok) {
+                    showToast('✅ 进程已强制终止', 'success');
+                    addLog('系统', '所有进程已强制终止');
+                } else {
+                    throw new Error('终止失败');
+                }
+            } catch (error) {
+                showToast('❌ 终止失败: ' + error.message, 'error');
+                addLog('错误', '终止失败: ' + error.message);
+            }
+        }
+
+        // ========== 日志管理 ==========
+
+        function addLog(type, message) {
+            const logs = document.getElementById('logs');
+            const line = document.createElement('div');
+            const typeClass = type === '系统' ? 'system' : type === '错误' ? 'error' : type === '警告' ? 'warning' : 'info';
+            line.className = `log-line ${typeClass}`;
+            const time = new Date().toLocaleTimeString();
+            line.textContent = `[${time}] [${type}] ${message}`;
+            logs.appendChild(line);
+            logs.scrollTop = logs.scrollHeight;
+
+            // 限制日志数量
+            while (logs.children.length > 500) {
+                logs.removeChild(logs.firstChild);
+            }
+        }
+
+        async function refreshLogs() {
+            const icon = document.getElementById('refresh-icon');
+            icon.textContent = '🔄';
+
+            try {
+                const response = await fetch(`${API_BASE}/logs?lines=100`);
+                const data = await response.json();
+
+                if (data.status === 'success' && data.lines) {
+                    const logs = document.getElementById('logs');
+                    logs.innerHTML = '';
+
+                    data.lines.forEach(line => {
+                        const div = document.createElement('div');
+                        div.className = 'log-line';
+
+                        // 简单的日志类型检测
+                        if (line.includes('ERROR') || line.includes('error')) {
+                            div.classList.add('error');
+                        } else if (line.includes('WARNING') || line.includes('warning')) {
+                            div.classList.add('warning');
+                        } else if (line.includes('INFO')) {
+                            div.classList.add('info');
+                        }
+
+                        div.textContent = line;
+                        logs.appendChild(div);
+                    });
+
+                    logs.scrollTop = logs.scrollHeight;
+                    showToast('✅ 日志已刷新', 'success');
+                } else {
+                    addLog('警告', '暂无日志数据');
+                }
+            } catch (error) {
+                addLog('错误', '刷新日志失败: ' + error.message);
+            } finally {
+                icon.textContent = '🔄';
+            }
+        }
+
+        function setLogFilter(filter) {
+            currentLogFilter = filter;
+            document.querySelectorAll('.filter-btn').forEach(btn => {
+                btn.classList.toggle('active', btn.dataset.filter === filter);
+            });
+
+            const logs = document.querySelectorAll('.log-line');
+            logs.forEach(log => {
+                if (filter === 'all') {
+                    log.style.display = 'block';
+                } else {
+                    log.style.display = log.classList.contains(filter) ? 'block' : 'none';
+                }
+            });
+        }
+
+        function stripLeadingIcons() {
+            document.querySelectorAll('.header h1, .section-title').forEach(element => {
+                element.textContent = element.textContent
+                    .replace(/^[\p{Extended_Pictographic}\uFE0F\u200D\s]+/gu, '')
+                    .trim();
+            });
+        }
+
+        let updaterStatus = null;
+        let updaterStatusUnsubscribe = null;
+
+        function formatUpdaterSize(bytes) {
+            const value = Number(bytes || 0);
+            return value > 0 ? `${(value / 1024 / 1024).toFixed(1)} MB` : '';
+        }
+
+        function renderUpdaterStatus(status = {}) {
+            updaterStatus = status;
+            const statusNode = document.getElementById('settings-updater-status');
+            const button = document.getElementById('settings-updater-btn');
+            const item = document.getElementById('settings-updater-item');
+            if (!statusNode || !button) return;
+
+            const info = status.updateInfo || {};
+            let text = '尚未检查更新';
+            let buttonText = '检查';
+            let disabled = false;
+            if (!status.supported) {
+                text = status.error || '当前运行环境不支持自动更新';
+                disabled = true;
+            } else if (status.state === 'checking') {
+                text = '正在检查远程版本...';
+                buttonText = '检查中';
+                disabled = true;
+            } else if (status.state === 'available') {
+                const size = formatUpdaterSize(info.size);
+                text = `发现版本 ${info.version || '新版本'}${size ? `，${size}` : ''}`;
+                buttonText = '下载更新';
+            } else if (status.state === 'downloading') {
+                text = `正在下载更新包 ${Number(status.progress?.percent || 0).toFixed(0)}%`;
+                buttonText = '下载中';
+                disabled = true;
+            } else if (status.state === 'downloaded') {
+                text = `更新包已下载并校验完成${info.version ? `，版本 ${info.version}` : ''}`;
+                buttonText = '安装更新';
+            } else if (status.state === 'installing') {
+                text = '正在关闭服务并启动安装程序...';
+                buttonText = '安装中';
+                disabled = true;
+            } else if (status.state === 'up-to-date') {
+                text = `当前已是最新版本 ${status.currentVersion || ''}`;
+            } else if (status.state === 'unavailable') {
+                text = '暂无可用版本';
+            } else if (status.state === 'error') {
+                text = status.error || '检查更新失败';
+                buttonText = '重试';
+            }
+
+            statusNode.textContent = text;
+            button.textContent = buttonText;
+            button.disabled = disabled;
+            item?.classList.toggle('is-loading', disabled);
+        }
+
+        async function handleUpdaterAction() {
+            const updater = window.electronAPI?.updater;
+            if (!updater) {
+                showToast('当前版本不支持自动更新', 'error');
+                return;
+            }
+
+            try {
+                if (updaterStatus?.state === 'available') {
+                    const result = await updater.download();
+                    if (!result?.success) showToast(result?.error || '更新下载失败', 'error');
+                    return;
+                }
+                if (updaterStatus?.state === 'downloaded') {
+                    if (!(await confirmSettingsAction({
+                        title: '确认安装更新',
+                        description: '安装更新会关闭当前系统和本地服务，请确认没有正在运行的任务。',
+                        confirmText: '立即安装'
+                    }))) return;
+                    const result = await updater.install();
+                    if (!result?.success) showToast(result?.error || '更新安装失败', 'error');
+                    return;
+                }
+
+                const result = await updater.check();
+                if (!result?.success) {
+                    showToast(result?.error || '检查更新失败', 'error');
+                } else if (result.available) {
+                    showToast(`发现新版本 ${result.status?.updateInfo?.version || ''}`);
+                } else if (result.status?.state === 'unavailable') {
+                    showToast('暂无可用版本');
+                } else {
+                    showToast('当前已是最新版本');
+                }
+            } catch (error) {
+                showToast(`更新操作失败：${error.message || error}`, 'error');
+            }
+        }
+
+        function setupUpdaterUI() {
+            const updater = window.electronAPI?.updater;
+            if (!updater) {
+                renderUpdaterStatus({ state: 'error', supported: false, error: '当前窗口未连接桌面更新服务' });
+                return;
+            }
+            updaterStatusUnsubscribe = updater.onStatus(renderUpdaterStatus);
+            updater.getStatus().then(renderUpdaterStatus).catch((error) => {
+                renderUpdaterStatus({ state: 'error', supported: false, error: error.message || '更新状态读取失败' });
+            });
+        }
+
+        restartAll = async function (...args) {
+            const btn = document.querySelector('#restart-all-icon');
+            const originalText = btn?.textContent || '';
+            if (btn) {
+                btn.innerHTML = '<span class="spinner"></span>';
+            }
+
+            try {
+                if (window.electronAPI?.system?.restartAll) {
+                    const result = await window.electronAPI.system.restartAll();
+                    if (!result?.success) {
+                        throw new Error(result?.error || '服务重启失败');
+                    }
+                } else {
+                    const response = await fetch(`${API_BASE}/supervisor/restart`, { method: 'POST' });
+                    if (!response.ok) {
+                        throw new Error(await parseResponseError(response, '服务重启失败'));
+                    }
+                }
+
+                showToast('所有服务已重启', 'success');
+                addLog('系统', '所有服务已重启');
+            } catch (error) {
+                showToast(`重启失败: ${error.message}`, 'error');
+                addLog('错误', '重启失败: ' + error.message);
+            } finally {
+                if (btn) {
+                    btn.textContent = originalText;
+                }
+            }
+        };
+
+        const originalStopAll = stopAll;
+        stopAll = async function (...args) {
+            if (!(await confirmSettingsAction({ title: '确认停止服务', description: '确认停止所有服务？', confirmText: '停止服务' }))) return;
+
+            try {
+                if (window.electronAPI?.system?.stopAll) {
+                    const result = await window.electronAPI.system.stopAll();
+                    if (!result?.success) {
+                        throw new Error(result?.error || '停止服务失败');
+                    }
+                } else {
+                    return await originalStopAll.apply(this, args);
+                }
+
+                showToast('所有服务已停止', 'success');
+                addLog('系统', '所有服务已停止');
+            } catch (error) {
+                showToast(`停止失败: ${error.message}`, 'error');
+                addLog('错误', '停止失败: ' + error.message);
+            } finally {
+            }
+        };
+
+        const originalForceKillProcesses = forceKillProcesses;
+        forceKillProcesses = async function (...args) {
+            try {
+                return await originalForceKillProcesses.apply(this, args);
+            } finally {
+            }
+        };
+
+        stripLeadingIcons();
+
+        // 初始化
+        window.addEventListener('DOMContentLoaded', () => {
+            addLog('系统', '设置页面已就绪');
+            refreshLogs();
+            setupUpdaterUI();
+
+            // 每 30 秒自动刷新日志
+            autoRefreshInterval = setInterval(() => {
+                refreshLogs();
+            }, 30000);
+        });
+
+        // 页面卸载时清理
+        window.addEventListener('beforeunload', () => {
+            if (autoRefreshInterval) {
+                clearInterval(autoRefreshInterval);
+            }
+            if (updaterStatusUnsubscribe) {
+                updaterStatusUnsubscribe();
+                updaterStatusUnsubscribe = null;
+            }
+        });
+    </script>
+</body>
+</html>

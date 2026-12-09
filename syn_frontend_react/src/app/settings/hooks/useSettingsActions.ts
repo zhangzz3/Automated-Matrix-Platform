@@ -1,0 +1,873 @@
+"use client"
+
+import { useCallback, useEffect, useState } from "react"
+import { useToast } from "@/components/ui/use-toast"
+import { API_ENDPOINTS } from "@/lib/env"
+
+interface LoadingState {
+  refreshStatus: boolean
+  restartAll: boolean
+  restartBackend: boolean
+  restartFrontend: boolean
+  stopAll: boolean
+  quitApp: boolean
+  clearMaterials: boolean
+  clearAccounts: boolean
+  clearBrowser: boolean
+  clearCache: boolean
+  clearVideoData: boolean
+  runSelfCheck: boolean
+  forceKill: boolean
+  exportLogs: boolean
+  setBrowserHeadless: boolean
+  setAutomationRuntime: boolean
+  setPlatformBrowser: boolean
+  installPatchright: boolean
+  installPlaywright: boolean
+  uninstallPatchright: boolean
+  uninstallPlaywright: boolean
+  installChromium: boolean
+  installFirefox: boolean
+  uninstallChromium: boolean
+  uninstallFirefox: boolean
+}
+
+interface ServiceStatus {
+  running: boolean
+  pid?: number | null
+  external?: boolean
+}
+
+interface RuntimeStatus {
+  frontend?: ServiceStatus
+  backend?: ServiceStatus
+  supervisor?: ServiceStatus
+  playwright_worker?: ServiceStatus
+  celery_worker?: ServiceStatus
+  [key: string]: ServiceStatus | undefined
+}
+
+interface RuntimePackageInfo {
+  installed: boolean
+  version?: string | null
+  error?: string | null
+}
+
+interface BrowserAssetInfo {
+  installed: boolean
+  path?: string | null
+  version?: string | null
+  uninstallable?: boolean
+  required?: boolean
+}
+
+interface BrowserRuntimeInfo {
+  pythonPath?: string
+  browsersPath?: string
+  preferredRuntime?: "patchright" | "playwright"
+  activeRuntime?: string | null
+  runtimes?: {
+    patchright?: RuntimePackageInfo
+    playwright?: RuntimePackageInfo
+  }
+  browsers?: {
+    chromium?: BrowserAssetInfo
+    firefox?: BrowserAssetInfo
+  }
+}
+
+interface RuntimeSettings {
+  browserHeadless: boolean
+  automationRuntime?: "patchright" | "playwright"
+  platformBrowserPreferences?: Partial<Record<PlatformBrowserKey, PlatformBrowserChoice>>
+}
+
+interface AppInfo {
+  version?: string
+  name?: string
+  isPackaged?: boolean
+  resourcesPath?: string
+  playwrightBrowserPath?: string
+  runtimeSettings?: RuntimeSettings
+  browserRuntimeInfo?: BrowserRuntimeInfo
+}
+
+export type PlatformBrowserKey = "douyin" | "kuaishou" | "xiaohongshu" | "channels" | "bilibili"
+export type PlatformBrowserChoice = "auto" | "chromium" | "firefox"
+
+const DEFAULT_PLATFORM_BROWSER_PREFERENCES: Record<PlatformBrowserKey, PlatformBrowserChoice> = {
+  douyin: "chromium",
+  kuaishou: "chromium",
+  xiaohongshu: "chromium",
+  channels: "chromium",
+  bilibili: "chromium",
+}
+
+const isElectron = typeof window !== "undefined" && Boolean((window as any).electronAPI)
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
+
+const normalizeSystemError = (error: unknown, fallback = "操作失败") => {
+  const raw = error instanceof Error ? error.message : String(error || "")
+  const message = raw.trim()
+
+  if (!message) return fallback
+  if (/Cannot connect to host 127\.0\.0\.1:7002|ECONNREFUSED.*7002|Supervisor.*timeout|无法连接到 Supervisor/i.test(message)) {
+    return "服务管理器暂时不可用，请先重启所有服务，或稍后再试。"
+  }
+  if (/Playwright Worker.*不可用|Playwright Worker.*未运行|127\.0\.0\.1:7001|playwright worker/i.test(message)) {
+    return "浏览器自动化服务暂时不可用，请等待服务启动完成后再试。"
+  }
+  if (/fetch failed|Failed to fetch|NetworkError/i.test(message)) {
+    return "本地服务连接失败，请确认后端服务已启动。"
+  }
+  if (/Timed out waiting for supervisor services/i.test(message)) {
+    return "服务重启超时，请稍后刷新状态或重新打开软件。"
+  }
+  if (/Supervisor request failed/i.test(message)) {
+    return "服务管理器请求失败，请稍后重试。"
+  }
+
+  return message
+}
+
+export function useSettingsActions() {
+  const { toast } = useToast()
+  const apiBase = API_ENDPOINTS.base || "http://localhost:7000"
+  const [loading, setLoading] = useState<LoadingState>({
+    refreshStatus: false,
+    restartAll: false,
+    restartBackend: false,
+    restartFrontend: false,
+    stopAll: false,
+    quitApp: false,
+    clearMaterials: false,
+    clearAccounts: false,
+    clearBrowser: false,
+    clearCache: false,
+    clearVideoData: false,
+    runSelfCheck: false,
+    forceKill: false,
+    exportLogs: false,
+    setBrowserHeadless: false,
+    setAutomationRuntime: false,
+    setPlatformBrowser: false,
+    installPatchright: false,
+    installPlaywright: false,
+    uninstallPatchright: false,
+    uninstallPlaywright: false,
+    installChromium: false,
+    installFirefox: false,
+    uninstallChromium: false,
+    uninstallFirefox: false,
+  })
+  const [status, setStatus] = useState<RuntimeStatus | null>(null)
+  const [appInfo, setAppInfo] = useState<AppInfo | null>(null)
+
+  const setLoadingState = (key: keyof LoadingState, value: boolean) => {
+    setLoading((prev) => ({ ...prev, [key]: value }))
+  }
+
+  const updateAppInfo = useCallback((next: Partial<AppInfo>) => {
+    setAppInfo((prev) => {
+      const previousRuntimeSettings = prev?.runtimeSettings
+      const incomingRuntimeSettings = next.runtimeSettings
+      const runtimeSettings =
+        incomingRuntimeSettings || previousRuntimeSettings
+          ? {
+              browserHeadless:
+                incomingRuntimeSettings?.browserHeadless ??
+                previousRuntimeSettings?.browserHeadless ??
+                false,
+              automationRuntime:
+                incomingRuntimeSettings?.automationRuntime ??
+                previousRuntimeSettings?.automationRuntime,
+              platformBrowserPreferences: {
+                ...DEFAULT_PLATFORM_BROWSER_PREFERENCES,
+                ...(previousRuntimeSettings?.platformBrowserPreferences ?? {}),
+                ...(incomingRuntimeSettings?.platformBrowserPreferences ?? {}),
+              },
+            }
+          : undefined
+
+      return {
+        ...(prev ?? {}),
+        ...next,
+        ...(runtimeSettings ? { runtimeSettings } : {}),
+      }
+    })
+  }, [])
+
+  const syncBrowserRuntimeInfo = useCallback((browserRuntimeInfo: BrowserRuntimeInfo | null | undefined) => {
+    if (!browserRuntimeInfo) {
+      return
+    }
+
+    updateAppInfo({
+      playwrightBrowserPath: browserRuntimeInfo.browsersPath,
+      browserRuntimeInfo,
+    })
+  }, [updateAppInfo])
+
+  const loadBrowserRuntimeInfo = useCallback(async (): Promise<BrowserRuntimeInfo | null> => {
+    if (isElectron) {
+      const electron = (window as any).electronAPI
+      if (electron.browserRuntime?.getStatus) {
+        const result = await electron.browserRuntime.getStatus()
+        if (!result?.success) {
+          throw new Error(result?.error || "\u83b7\u53d6\u6d4f\u89c8\u5668\u8fd0\u884c\u65f6\u72b6\u6001\u5931\u8d25")
+        }
+        return result.browserRuntimeInfo ?? null
+      }
+
+      if (electron.app?.getInfo) {
+        const info = await electron.app.getInfo()
+        return info?.browserRuntimeInfo ?? null
+      }
+
+      return null
+    }
+
+    const response = await fetch(`${apiBase}/api/v1/system/browser-runtime/status`)
+    const data = await response.json().catch(() => ({}))
+    if (!response.ok || data?.success === false) {
+      throw new Error(data?.detail || data?.error || "\u83b7\u53d6\u6d4f\u89c8\u5668\u8fd0\u884c\u65f6\u72b6\u6001\u5931\u8d25")
+    }
+    return data?.browserRuntimeInfo ?? null
+  }, [apiBase])
+
+  const loadLocalRuntimeStatus = useCallback(async (): Promise<RuntimeStatus | null> => {
+    const response = await fetch(`${apiBase}/api/v1/system/runtime-status`, { cache: "no-store" })
+    const data = await response.json().catch(() => ({}))
+    if (!response.ok || data?.status === "error") {
+      throw new Error(data?.detail || data?.message || "获取本机运行状态失败")
+    }
+    return data?.data ?? null
+  }, [apiBase])
+
+  const mergeRuntimeStatus = useCallback((primary: RuntimeStatus | null, fallback: RuntimeStatus | null) => {
+    if (!fallback) return primary
+    if (!primary) return fallback
+
+    const merged: RuntimeStatus = { ...primary }
+    for (const [key, fallbackValue] of Object.entries(fallback)) {
+      if (!fallbackValue) continue
+      const primaryValue = merged[key]
+      if (!primaryValue || (!primaryValue.running && fallbackValue.running)) {
+        merged[key] = fallbackValue
+      }
+    }
+    return merged
+  }, [])
+
+  const installBrowserRuntimeTarget = async (
+    target: "patchright" | "playwright" | "chromium" | "firefox"
+  ) => {
+    if (isElectron) {
+      const electron = (window as any).electronAPI
+      if (electron.browserRuntime?.install) {
+        return await electron.browserRuntime.install(target)
+      }
+    }
+
+    const response = await fetch(`${apiBase}/api/v1/system/browser-runtime/install/${target}`, {
+      method: "POST",
+    })
+    const data = await response.json().catch(() => ({}))
+    if (!response.ok) {
+      throw new Error(data?.detail || data?.error || `${target} \u5b89\u88c5\u5931\u8d25`)
+    }
+    return data
+  }
+
+  const uninstallBrowserRuntimeTarget = async (
+    target: "patchright" | "playwright" | "chromium" | "firefox"
+  ) => {
+    if (isElectron) {
+      const electron = (window as any).electronAPI
+      if (electron.browserRuntime?.uninstall) {
+        return await electron.browserRuntime.uninstall(target)
+      }
+    }
+
+    const response = await fetch(`${apiBase}/api/v1/system/browser-runtime/uninstall/${target}`, {
+      method: "POST",
+    })
+    const data = await response.json().catch(() => ({}))
+    if (!response.ok) {
+      throw new Error(data?.detail || data?.error || `${target} 卸载失败`)
+    }
+    return data
+  }
+
+  const handleAction = async (
+    key: keyof LoadingState,
+    action: () => Promise<void>,
+    successMessage: string
+  ) => {
+    setLoadingState(key, true)
+    try {
+      await action()
+      toast({
+        title: "\u64cd\u4f5c\u6210\u529f",
+        description: successMessage,
+      })
+    } catch (error: any) {
+      const description = normalizeSystemError(error, "\u8bf7\u6c42\u5931\u8d25")
+      toast({
+        title: "\u64cd\u4f5c\u5931\u8d25",
+        description,
+        variant: "destructive",
+      })
+      throw new Error(description)
+    } finally {
+      setLoadingState(key, false)
+    }
+  }
+
+  const refreshStatus = useCallback(async ({ silent = false }: { silent?: boolean } = {}) => {
+    setLoadingState("refreshStatus", true)
+    try {
+      if (isElectron) {
+        const electron = (window as any).electronAPI
+        let nextStatus = null
+        if (electron.supervisor?.getStatus) {
+          try {
+            nextStatus = await electron.supervisor.getStatus()
+          } catch {
+            nextStatus = await electron.system.getStatus()
+          }
+        } else {
+          nextStatus = await electron.system.getStatus()
+        }
+        setStatus(nextStatus ?? null)
+        if (electron.app?.getInfo) {
+          updateAppInfo(await electron.app.getInfo())
+        }
+
+        try {
+          const localStatus = await loadLocalRuntimeStatus()
+          setStatus(mergeRuntimeStatus(nextStatus, localStatus))
+        } catch {
+          setStatus(nextStatus ?? null)
+        }
+      } else {
+        setStatus(await loadLocalRuntimeStatus())
+      }
+
+      syncBrowserRuntimeInfo(await loadBrowserRuntimeInfo())
+
+      if (!silent) {
+        toast({
+          title: "\u72b6\u6001\u5df2\u5237\u65b0",
+          description: "\u8fd0\u884c\u65f6\u4fe1\u606f\u5df2\u66f4\u65b0",
+        })
+      }
+    } catch (error: any) {
+      if (!silent) {
+        toast({
+          title: "\u5237\u65b0\u5931\u8d25",
+          description: normalizeSystemError(error, "\u65e0\u6cd5\u52a0\u8f7d\u8fd0\u884c\u65f6\u72b6\u6001"),
+          variant: "destructive",
+        })
+      }
+      throw error
+    } finally {
+      setLoadingState("refreshStatus", false)
+    }
+  }, [loadBrowserRuntimeInfo, loadLocalRuntimeStatus, mergeRuntimeStatus, syncBrowserRuntimeInfo, toast, updateAppInfo])
+
+  useEffect(() => {
+    void refreshStatus({ silent: true })
+  }, [refreshStatus])
+
+  const restartAll = async () => {
+    await handleAction("restartAll", async () => {
+      if (isElectron) {
+        const result = await (window as any).electronAPI.system.restartAll()
+        if (!result.success) {
+          throw new Error(result.error || "服务重启失败")
+        }
+      } else {
+        const response = await fetch(`${apiBase}/api/v1/system/supervisor/restart`, {
+          method: "POST",
+        })
+        const data = await response.json().catch(() => ({}))
+        if (!response.ok) {
+          throw new Error(data.detail || data.message || "服务重启失败")
+        }
+        if (data?.status === "unavailable" || data?.status === "error") {
+          throw new Error(data.message || data.detail || "服务重启失败")
+        }
+      }
+      await sleep(1500)
+      await refreshStatus({ silent: true })
+    }, "所有服务已重启")
+  }
+
+  const restartBackend = async () => {
+    await handleAction("restartBackend", async () => {
+      if (isElectron) {
+        const result = await (window as any).electronAPI.system.restartBackend()
+        if (!result.success) {
+          throw new Error(result.error || "后端重启失败")
+        }
+      } else {
+        const response = await fetch(`${apiBase}/api/v1/system/supervisor/restart/backend`, {
+          method: "POST",
+        })
+        const data = await response.json().catch(() => ({}))
+        if (!response.ok) {
+          throw new Error(data.detail || data.message || "后端重启失败")
+        }
+        if (data?.status === "unavailable" || data?.status === "error") {
+          throw new Error(data.message || data.detail || "后端重启失败")
+        }
+      }
+      await sleep(1500)
+      await refreshStatus({ silent: true })
+    }, "后端已重启")
+  }
+
+  const restartFrontend = async () => {
+    await handleAction("restartFrontend", async () => {
+      if (isElectron) {
+        const result = await (window as any).electronAPI.system.restartFrontend()
+        if (!result.success) {
+          throw new Error(result.error || "前端重启失败")
+        }
+      } else {
+        const response = await fetch(`${apiBase}/api/v1/system/restart-frontend`, {
+          method: "POST",
+        })
+        if (!response.ok) {
+          const data = await response.json()
+          throw new Error(data.detail || "前端重启失败")
+        }
+      }
+      await refreshStatus({ silent: true })
+    }, "前端已重启")
+  }
+
+  const stopAll = async () => {
+    await handleAction("stopAll", async () => {
+      if (isElectron) {
+        const result = await (window as any).electronAPI.system.stopAll()
+        if (!result.success) {
+          throw new Error(result.error || "停止服务失败")
+        }
+      } else {
+        const response = await fetch(`${apiBase}/api/v1/system/supervisor/stop`, {
+          method: "POST",
+        })
+        if (!response.ok) {
+          const data = await response.json()
+          throw new Error(data.detail || "停止服务失败")
+        }
+      }
+      await refreshStatus({ silent: true })
+    }, "所有服务已停止")
+  }
+
+  const setBrowserHeadless = async (browserHeadless: boolean) => {
+    await handleAction("setBrowserHeadless", async () => {
+      if (!isElectron) {
+        throw new Error("无头模式切换仅桌面版可用")
+      }
+
+      const electron = (window as any).electronAPI
+      const result = await electron.settings.update({ browserHeadless })
+      if (!result.success) {
+        throw new Error(result.error || "无头模式更新失败")
+      }
+
+      updateAppInfo({
+        runtimeSettings: result.settings,
+        browserRuntimeInfo: result.browserRuntimeInfo,
+      })
+
+      const restartResult = await electron.system.restartAll()
+      if (!restartResult.success) {
+        throw new Error(restartResult.error || "重启服务失败")
+      }
+
+      await refreshStatus({ silent: true })
+    }, browserHeadless ? "已启用无头模式" : "已关闭无头模式")
+  }
+
+  const setAutomationRuntime = async (automationRuntime: "patchright" | "playwright") => {
+    await handleAction("setAutomationRuntime", async () => {
+      if (!isElectron) {
+        throw new Error("\u9996\u9009\u8fd0\u884c\u65f6\u5207\u6362\u4ec5\u684c\u9762\u7248\u53ef\u7528")
+      }
+
+      const electron = (window as any).electronAPI
+      const runtimeInstalled = appInfo?.browserRuntimeInfo?.runtimes?.[automationRuntime]?.installed
+      if (!runtimeInstalled) {
+        const installResult = await installBrowserRuntimeTarget(automationRuntime)
+        if (!installResult.success) {
+          throw new Error(installResult.error || `${automationRuntime} \u5b89\u88c5\u5931\u8d25`)
+        }
+        syncBrowserRuntimeInfo(installResult.browserRuntimeInfo)
+      }
+
+      const result = await electron.settings.update({ automationRuntime })
+      if (!result.success) {
+        throw new Error(result.error || "\u8fd0\u884c\u65f6\u5207\u6362\u5931\u8d25")
+      }
+
+      updateAppInfo({
+        runtimeSettings: result.settings,
+        browserRuntimeInfo: result.browserRuntimeInfo,
+      })
+
+      const restartResult = await electron.system.restartAll()
+      if (!restartResult.success) {
+        throw new Error(restartResult.error || "\u670d\u52a1\u91cd\u542f\u5931\u8d25")
+      }
+
+      await refreshStatus({ silent: true })
+    }, automationRuntime === "patchright" ? "\u5df2\u5207\u6362\u5230 Patchright" : "\u5df2\u5207\u6362\u5230 Playwright")
+  }
+
+  const setPlatformBrowserPreference = async (
+    platform: PlatformBrowserKey,
+    browser: PlatformBrowserChoice
+  ) => {
+    await handleAction("setPlatformBrowser", async () => {
+      if (!isElectron) {
+        throw new Error("平台浏览器切换仅桌面版可用")
+      }
+
+      const currentPreferences = {
+        ...DEFAULT_PLATFORM_BROWSER_PREFERENCES,
+        ...(appInfo?.runtimeSettings?.platformBrowserPreferences ?? {}),
+      }
+
+      const electron = (window as any).electronAPI
+      const result = await electron.settings.update({
+        platformBrowserPreferences: {
+          ...currentPreferences,
+          [platform]: browser,
+        },
+      })
+      if (!result.success) {
+        throw new Error(result.error || "平台浏览器设置更新失败")
+      }
+
+      updateAppInfo({
+        runtimeSettings: result.settings,
+        browserRuntimeInfo: result.browserRuntimeInfo,
+      })
+
+      const restartResult = await electron.system.restartAll()
+      if (!restartResult.success) {
+        throw new Error(restartResult.error || "服务重启失败")
+      }
+
+      await refreshStatus({ silent: true })
+    }, "平台浏览器设置已更新，服务已重启")
+  }
+
+  const restartServicesAfterBrowserAssetChange = async () => {
+    const restartViaBackend = async () => {
+      const response = await fetch(`${apiBase}/api/v1/system/supervisor/restart`, {
+        method: "POST",
+      })
+      const data = await response.json().catch(() => ({}))
+      if (!response.ok) {
+        throw new Error(data?.detail || data?.error || "服务重启失败")
+      }
+      if (data?.status === "error") {
+        throw new Error(data?.message || "服务重启失败")
+      }
+      if (data?.status === "unavailable") {
+        throw new Error(data?.message || "服务重启暂不可用")
+      }
+      return true
+    }
+
+    if (isElectron) {
+      const electron = (window as any).electronAPI
+      if (electron.system?.restartAll) {
+        const restartResult = await electron.system.restartAll()
+        if (restartResult.success) {
+          return true
+        }
+      }
+    }
+
+    try {
+      return await restartViaBackend()
+    } catch (error: any) {
+      toast({
+        title: "浏览器资源已变更",
+        description: `${error?.message || "服务重启失败"}，请手动重启服务后再使用。`,
+        variant: "destructive",
+      })
+      return false
+    }
+  }
+
+  const installBrowserAsset = async (
+    key: "installPatchright" | "installPlaywright" | "installChromium" | "installFirefox",
+    target: "patchright" | "playwright" | "chromium" | "firefox",
+    label: string
+  ) => {
+    await handleAction(key, async () => {
+      const result = await installBrowserRuntimeTarget(target)
+      if (!result.success) {
+        throw new Error(result.error || `${label} \u5b89\u88c5\u5931\u8d25`)
+      }
+
+      syncBrowserRuntimeInfo(result.browserRuntimeInfo)
+
+      let restartSucceeded = true
+      if (target === "patchright" || target === "playwright" || isElectron) {
+        restartSucceeded = await restartServicesAfterBrowserAssetChange()
+      }
+
+      if (restartSucceeded) {
+        await refreshStatus({ silent: true })
+      } else {
+        try {
+          await refreshStatus({ silent: true })
+        } catch {
+          // Services may still be restarting after a timeout; keep install successful.
+        }
+      }
+    }, `${label} \u5df2\u5b89\u88c5`)
+  }
+
+  const installPatchright = async () => {
+    await installBrowserAsset("installPatchright", "patchright", "Patchright")
+  }
+
+  const installPlaywright = async () => {
+    await installBrowserAsset("installPlaywright", "playwright", "Playwright")
+  }
+
+  const installChromium = async () => {
+    await installBrowserAsset("installChromium", "chromium", "Hibbiki Chromium")
+  }
+
+  const installFirefox = async () => {
+    await installBrowserAsset("installFirefox", "firefox", "Firefox")
+  }
+
+  const uninstallBrowserAsset = async (
+    key: "uninstallPatchright" | "uninstallPlaywright" | "uninstallChromium" | "uninstallFirefox",
+    target: "patchright" | "playwright" | "chromium" | "firefox",
+    label: string
+  ) => {
+    await handleAction(key, async () => {
+      const result = await uninstallBrowserRuntimeTarget(target)
+      if (!result.success) {
+        throw new Error(result.error || `${label} 卸载失败`)
+      }
+
+      syncBrowserRuntimeInfo(result.browserRuntimeInfo)
+
+      const restartSucceeded = (target === "patchright" || target === "playwright" || isElectron)
+        ? await restartServicesAfterBrowserAssetChange()
+        : true
+
+      if (restartSucceeded) {
+        await refreshStatus({ silent: true })
+      } else {
+        try {
+          await refreshStatus({ silent: true })
+        } catch {
+          // Services may still be restarting after a timeout; keep uninstall successful.
+        }
+      }
+    }, `${label} 已卸载`)
+  }
+
+  const uninstallChromium = async () => {
+    await uninstallBrowserAsset("uninstallChromium", "chromium", "Hibbiki Chromium")
+  }
+
+  const uninstallFirefox = async () => {
+    await uninstallBrowserAsset("uninstallFirefox", "firefox", "Firefox")
+  }
+
+  const uninstallPatchright = async () => {
+    await uninstallBrowserAsset("uninstallPatchright", "patchright", "Patchright")
+  }
+
+  const uninstallPlaywright = async () => {
+    await uninstallBrowserAsset("uninstallPlaywright", "playwright", "Playwright")
+  }
+
+  const quitApp = async () => {
+    await handleAction("quitApp", async () => {
+      if (!isElectron) {
+        throw new Error("仅桌面版可用")
+      }
+      const result = await (window as any).electronAPI.system.quitApp()
+      if (!result.success) {
+        throw new Error(result.error || "退出失败")
+      }
+    }, "应用正在退出")
+  }
+
+  const clearMaterials = async () => {
+    await handleAction("clearMaterials", async () => {
+      const response = await fetch(`${apiBase}/api/v1/system/clear-materials`, {
+        method: "POST",
+      })
+      if (!response.ok) {
+        const data = await response.json()
+        throw new Error(data.detail || "清理素材失败")
+      }
+    }, "素材已清理")
+  }
+
+  const clearAccounts = async () => {
+    await handleAction("clearAccounts", async () => {
+      const response = await fetch(`${apiBase}/api/v1/system/clear-accounts`, {
+        method: "POST",
+      })
+      if (!response.ok) {
+        const data = await response.json()
+        throw new Error(data.detail || "清理账号失败")
+      }
+    }, "账号与 Cookie 已清理")
+  }
+
+  const clearBrowser = async () => {
+    await handleAction("clearBrowser", async () => {
+      const response = await fetch(`${apiBase}/api/v1/system/clear-browser`, {
+        method: "POST",
+      })
+      if (!response.ok) {
+        const data = await response.json()
+        throw new Error(data.detail || "清理浏览器数据失败")
+      }
+    }, "浏览器数据已清理")
+  }
+
+  const clearCache = async () => {
+    await handleAction("clearCache", async () => {
+      const response = await fetch(`${apiBase}/api/v1/system/clear-cache`, {
+        method: "POST",
+      })
+      if (!response.ok) {
+        const data = await response.json()
+        throw new Error(data.detail || "清理缓存失败")
+      }
+    }, "缓存已清理")
+  }
+
+  const clearVideoData = async () => {
+    await handleAction("clearVideoData", async () => {
+      const response = await fetch(`${apiBase}/api/v1/system/clear-video-data`, {
+        method: "POST",
+      })
+      if (!response.ok) {
+        const data = await response.json()
+        throw new Error(data.detail || "清理视频数据失败")
+      }
+    }, "视频数据已清理")
+  }
+
+  const runSelfCheck = async () => {
+    await handleAction("runSelfCheck", async () => {
+      let lastData: any = null
+      for (let attempt = 0; attempt < 4; attempt += 1) {
+        const response = await fetch(`${apiBase}/api/v1/system/self-check`, { method: "POST" })
+        const data = await response.json().catch(() => ({}))
+        if (!response.ok) {
+          throw new Error(data.detail || data.message || "自检失败")
+        }
+        lastData = data
+        const issues = Array.isArray(data.issues) ? data.issues : []
+        const onlyWorkerStarting =
+          data.status === "warning" &&
+          issues.length > 0 &&
+          issues.every((issue: string) => /Playwright Worker|浏览器自动化服务/.test(issue))
+
+        if (!onlyWorkerStarting || attempt === 3) {
+          break
+        }
+        await sleep(1500)
+      }
+      if (lastData?.status === "warning" && lastData.issues?.length) {
+        throw new Error(`发现问题:\n${lastData.issues.join("\n")}`)
+      }
+    }, "自检已完成")
+  }
+
+  const forceKillProcesses = async () => {
+    await handleAction("forceKill", async () => {
+      if (isElectron) {
+        const result = await (window as any).electronAPI.system.stopAll()
+        if (!result.success) {
+          throw new Error(result.error || "强制停止失败")
+        }
+      } else {
+        const response = await fetch(`${apiBase}/api/v1/system/supervisor/stop`, {
+          method: "POST",
+        })
+        if (!response.ok) {
+          const data = await response.json()
+          throw new Error(data.detail || "强制停止失败")
+        }
+      }
+      await refreshStatus({ silent: true })
+    }, "相关进程已停止")
+  }
+
+  const exportLogs = async () => {
+    await handleAction("exportLogs", async () => {
+      const response = await fetch(`${apiBase}/api/v1/system/export-logs`, { method: "POST" })
+      if (!response.ok) {
+        const data = await response.json()
+        throw new Error(data.detail || "导出日志失败")
+      }
+
+      const blob = await response.blob()
+      const url = window.URL.createObjectURL(blob)
+      const a = document.createElement("a")
+      a.href = url
+      a.download = `synapse-logs-${new Date().toISOString().split("T")[0]}.zip`
+      document.body.appendChild(a)
+      a.click()
+      window.URL.revokeObjectURL(url)
+      document.body.removeChild(a)
+    }, "日志已导出")
+  }
+
+  return {
+    appInfo,
+    status,
+    loading,
+    isElectronApp: isElectron,
+    refreshStatus,
+    restartAll,
+    restartBackend,
+    restartFrontend,
+    stopAll,
+    setBrowserHeadless,
+    setAutomationRuntime,
+    setPlatformBrowserPreference,
+    installPatchright,
+    installPlaywright,
+    uninstallPatchright,
+    uninstallPlaywright,
+    installChromium,
+    installFirefox,
+    uninstallChromium,
+    uninstallFirefox,
+    quitApp,
+    clearMaterials,
+    clearAccounts,
+    clearBrowser,
+    clearCache,
+    clearVideoData,
+    runSelfCheck,
+    forceKillProcesses,
+    exportLogs,
+  }
+}

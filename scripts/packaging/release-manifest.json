@@ -1,0 +1,271 @@
+{
+  "schemaVersion": 1,
+  "requiredGroups": [
+    {
+      "name": "桌面程序",
+      "files": [
+        "数智自动化平台.exe",
+        "resources/app.asar"
+      ]
+    },
+    {
+      "name": "前端",
+      "files": [
+        "resources/frontend/standalone/server.js",
+        "resources/frontend/standalone/public/logo.png",
+        "resources/frontend/standalone/public/douYin.svg",
+        "resources/frontend/standalone/public/kuaiShou.svg",
+        "resources/frontend/standalone/public/bilibili.svg"
+      ],
+      "patterns": [
+        "^resources/frontend/standalone/\\.next/static/.+\\.js$"
+      ]
+    },
+    {
+      "name": "Python运行时",
+      "files": [
+        "resources/synenv/_python/python.exe",
+        "resources/synenv/Lib/site-packages/fastapi/__init__.py",
+        "resources/synenv/Lib/site-packages/uvicorn/__init__.py",
+        "resources/synenv/Lib/site-packages/celery/__init__.py",
+        "resources/synenv/Lib/site-packages/playwright/__init__.py",
+        "resources/synenv/Lib/site-packages/patchright/__init__.py",
+        "resources/synenv/Lib/site-packages/socksio/__init__.py",
+        "resources/synenv/Lib/site-packages/socks.py",
+        "resources/synenv/Lib/site-packages/openai/__init__.py"
+      ]
+    },
+    {
+      "name": "后端核心与API",
+      "files": [
+        "resources/syn_backend/fastapi_app/main.py",
+        "resources/syn_backend/fastapi_app/run.py",
+        "resources/syn_backend/fastapi_app/api/v1/router.py",
+        "resources/syn_backend/fastapi_app/api/v1/accounts/router.py",
+        "resources/syn_backend/fastapi_app/api/v1/cookies/router.py",
+        "resources/syn_backend/fastapi_app/api/v1/files/router.py",
+        "resources/syn_backend/fastapi_app/api/v1/dashboard/router.py",
+        "resources/syn_backend/fastapi_app/api/v1/system/router.py",
+        "resources/syn_backend/fastapi_app/api/v1/publish/router.py",
+        "resources/syn_backend/fastapi_app/api/v1/publish/services.py",
+        "resources/syn_backend/fastapi_app/api/v1/tasks/router.py",
+        "resources/syn_backend/fastapi_app/api/v1/manual_tasks/router.py",
+        "resources/syn_backend/fastapi_app/api/v1/account_warmup/router.py",
+        "resources/syn_backend/fastapi_app/api/v1/analytics/router.py",
+        "resources/syn_backend/fastapi_app/api/v1/ip_pool/router.py",
+        "resources/syn_backend/fastapi_app/api/v1/comment_replies/router.py",
+        "resources/syn_backend/fastapi_app/services/comment_ai_service.py",
+        "resources/syn_backend/fastapi_app/services/comment_reply_service.py",
+        "resources/syn_backend/fastapi_app/cache/redis_client.py"
+      ]
+    },
+    {
+      "name": "抖音引流模块",
+      "files": [
+        "resources/syn_backend/fastapi_app/api/v1/douyin_traffic/router.py",
+        "resources/syn_backend/fastapi_app/api/v1/douyin_search_outreach/router.py",
+        "resources/syn_backend/fastapi_app/services/douyin_traffic_reply_service.py",
+        "resources/syn_backend/fastapi_app/services/douyin_search_outreach_service.py"
+      ],
+      "patterns": [
+        "^resources/frontend/standalone/\\.next/server/app/douyin-traffic/page\\.js$",
+        "^resources/frontend/standalone/\\.next/server/app/douyin-search-outreach/page\\.js$"
+      ]
+    },
+    {
+      "name": "数据库结构与迁移",
+      "files": [
+        "resources/syn_backend/fastapi_app/db/schema.py",
+        "resources/syn_backend/fastapi_app/db/runtime.py",
+        "resources/syn_backend/db/createTable.py",
+        "resources/syn_backend/db/create_campaign_tables.py",
+        "resources/syn_backend/db/create_distribution_tables.py",
+        "resources/syn_backend/db/create_manual_tasks_table.py",
+        "resources/syn_backend/db/create_publish_presets.py",
+        "resources/syn_backend/db/update_tasks_schema.py"
+      ]
+    },
+    {
+      "name": "任务队列与发布调度",
+      "files": [
+        "resources/syn_backend/fastapi_app/tasks/celery_app.py",
+        "resources/syn_backend/fastapi_app/tasks/publish_tasks.py",
+        "resources/syn_backend/fastapi_app/tasks/task_state_manager.py",
+        "resources/syn_backend/fastapi_app/tasks/concurrency_controller.py",
+        "resources/syn_backend/myUtils/task_queue_manager.py",
+        "resources/syn_backend/myUtils/task_scheduler.py",
+        "resources/syn_backend/myUtils/scheduled_task_service.py",
+        "resources/syn_backend/myUtils/batch_publish_service.py",
+        "resources/syn_backend/myUtils/platform_metadata_adapter.py"
+      ]
+    },
+    {
+      "name": "六个平台发布",
+      "files": [
+        "resources/syn_backend/platforms/douyin/upload.py",
+        "resources/syn_backend/platforms/xiaohongshu/upload.py",
+        "resources/syn_backend/platforms/kuaishou/upload.py",
+        "resources/syn_backend/platforms/tencent/upload.py",
+        "resources/syn_backend/platforms/bilibili/upload.py",
+        "resources/syn_backend/platforms/tiktok/upload.py",
+        "resources/syn_backend/uploader/douyin_uploader/main.py",
+        "resources/syn_backend/uploader/xhs_uploader/main.py",
+        "resources/syn_backend/uploader/ks_uploader/main.py",
+        "resources/syn_backend/uploader/tencent_uploader/main.py",
+        "resources/syn_backend/uploader/bilibili_uploader/main.py",
+        "resources/syn_backend/uploader/tk_uploader/main_chrome.py"
+      ]
+    },
+    {
+      "name": "养号与数据采集",
+      "files": [
+        "resources/syn_backend/myUtils/video_collector.py",
+        "resources/syn_backend/myUtils/user_info_sync_scheduler.py",
+        "resources/syn_backend/myUtils/data_crawler_service.py",
+        "resources/syn_backend/myUtils/analytics_db.py",
+        "resources/syn_backend/playwright_worker/client.py",
+        "resources/syn_backend/playwright_worker/worker.py"
+      ]
+    },
+    {
+      "name": "Cookie指纹与账号隔离",
+      "files": [
+        "resources/syn_backend/myUtils/cookie_manager.py",
+        "resources/syn_backend/myUtils/cookie_persistence.py",
+        "resources/syn_backend/myUtils/fast_cookie_validator.py",
+        "resources/syn_backend/myUtils/device_fingerprint.py",
+        "resources/syn_backend/myUtils/fingerprint_policy.py",
+        "resources/syn_backend/myUtils/profile_manager.py",
+        "resources/syn_backend/myUtils/playwright_context_factory.py"
+      ]
+    },
+    {
+      "name": "代理IP与VMess/Xray",
+      "files": [
+        "resources/syn_backend/fastapi_app/models/ip_pool.py",
+        "resources/syn_backend/fastapi_app/services/ip_pool_service.py",
+        "resources/syn_backend/fastapi_app/services/vmess_adapter_service.py",
+        "resources/syn_backend/runtime/xray/xray.exe",
+        "resources/syn_backend/runtime/xray/geoip.dat",
+        "resources/syn_backend/runtime/xray/geosite.dat",
+        "resources/syn_backend/runtime/xray/wintun.dll"
+      ]
+    },
+    {
+      "name": "Redis与进程管理",
+      "files": [
+        "resources/redis/redis-server.exe",
+        "resources/redis/redis-cli.exe",
+        "resources/syn_backend/Redis/redis-server.exe",
+        "resources/syn_backend/Redis/redis-cli.exe",
+        "resources/syn_backend/Redis/redis.conf",
+        "resources/supervisor/supervisor.exe"
+      ]
+    },
+    {
+      "name": "浏览器与媒体工具",
+      "files": [
+        "resources/browsers/ffmpeg-1011/ffmpeg-win64.exe",
+        "resources/tools/7zip/7za.exe"
+      ],
+      "patterns": [
+        "^resources/browsers/chromium/hibbiki-[^/]+/Chrome-bin/chrome\\.exe$"
+      ]
+    },
+    {
+      "name": "默认配置",
+      "files": [
+        "resources/config/conf.py",
+        "resources/config/conf.example.py"
+      ]
+    }
+  ],
+  "contentMarkers": [
+    {
+      "file": "resources/syn_backend/fastapi_app/api/v1/tasks/router.py",
+      "markers": [
+        "_clear_publish_history_by_status",
+        "history_deleted"
+      ]
+    },
+    {
+      "file": "resources/syn_backend/myUtils/playwright_context_factory.py",
+      "markers": [
+        "fingerprint"
+      ]
+    },
+    {
+      "file": "resources/syn_backend/fastapi_app/services/vmess_adapter_service.py",
+      "markers": [
+        "xray"
+      ]
+    },
+    {
+      "file": "resources/syn_backend/fastapi_app/services/comment_ai_service.py",
+      "markers": [
+        "comment_reply_text",
+        "comment_reply_vision",
+        "secondary_comment"
+      ]
+    },
+    {
+      "file": "resources/syn_backend/fastapi_app/services/comment_reply_service.py",
+      "markers": [
+        "comment_ai_reply_jobs",
+        "process_ai_reply_jobs",
+        "仅一级评论可以进入 AI 回复队列"
+      ]
+    },
+    {
+      "file": "resources/syn_backend/fastapi_app/core/config.py",
+      "markers": [
+        "SYN_BACKEND_PORT",
+        "BACKEND_PORT"
+      ]
+    },
+    {
+      "file": "resources/syn_backend/fastapi_app/main.py",
+      "markers": [
+        "Path(settings.DATA_DIR) / \"db\" / \"task_queue.db\"",
+        "_is_canonical_app_data_dir"
+      ]
+    }
+  ],
+  "forbiddenBackendDirectories": [
+    "data",
+    "cache",
+    "cookies",
+    "cookiesFile",
+    "fingerprints",
+    "browser_profiles",
+    "xray_adapters",
+    "videoFile",
+    "uploads",
+    "logs",
+    "backups",
+    "debug_screenshots",
+    "materials",
+    "social-media-copilot-api/chrome-profile"
+  ],
+  "forbiddenConfigDirectories": [
+    "data",
+    "cookies",
+    "cookiesFile",
+    "browser_profiles",
+    "logs"
+  ],
+  "forbiddenFileNames": [
+    "frontend_accounts_snapshot.json",
+    "account_warmup.json",
+    "cookies.json",
+    "ip_pool.json",
+    "hermes_agent.toml",
+    "dump.rdb",
+    "appendonly.aof"
+  ],
+  "forbiddenFileRegex": [
+    "^\\.env.*$",
+    "\\.(db|sqlite|sqlite3|log|jsonl)$",
+    "^appendonly\\..+$"
+  ]
+}

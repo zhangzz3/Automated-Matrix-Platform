@@ -1,0 +1,109 @@
+# SynapseAutomation desktop/runtime dependencies.
+#
+# Keep this file limited to packages required by the packaged application.
+# Development, test, optional cloud/database SDKs, and unused heavyweight media
+# libraries belong in requirements.txt and are intentionally not installed into
+# the distributable Python runtime.
+
+# API and configuration
+fastapi
+uvicorn[standard]
+python-multipart
+sse-starlette
+httpx-sse
+pydantic
+pydantic-settings
+email-validator
+
+# Database, scheduling, and task queue
+sqlalchemy==2.0.49
+redis>=5.0,<6.0
+hiredis
+celery<5.5.0
+apscheduler
+schedule
+
+# Browser automation
+patchright==1.59.1
+cdp-use
+selenium
+
+# HTTP and async I/O
+httpx
+socksio
+requests
+aiohttp
+aiohttp-cors
+aiofiles
+
+# AI services used by the release branch
+openai
+tenacity
+
+# Platform integrations and media collection
+bilibili-api-python
+# 1.2.8+ lacks a Windows wheel for the bundled Python 3.11 runtime and falls
+# back to a Rust build. Keep the version proven in the previous desktop release.
+biliup==1.2.7
+xhs
+yt-dlp
+beautifulsoup4
+lxml
+openpyxl
+pillow
+
+# Authentication, logging, and general utilities
+loguru
+structlog
+colorama
+coloredlogs
+python-jose[cryptography]
+passlib[bcrypt]
+python-dateutil
+pyyaml
+python-dotenv
+toml
+tomli
+tomli_w
+importlib_resources
+click
+tqdm
+qrcode[pil]
+pycryptodome
+pytz
+retrying
+numpy
+psutil
+setuptools
+
+# Downloader/runtime helpers
+browser-cookie3
+gmssl
+lz4
+markdown-it-py
+mdurl
+pycryptodomex
+pyfiglet
+Pygments
+pypng
+pywebio
+pywebio-battery
+rich
+tornado
+ua-parser
+user-agents
+websockets
+
+# Compatibility dependencies used by platform integrations
+Brotli
+cf_clearance
+jsengine
+m3u8
+protobuf
+pycountry
+PySocks
+stream-gears
+streamlink
+truststore
+websocket-client
+ykdl

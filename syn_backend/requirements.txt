@@ -1,0 +1,2 @@
+# Canonical Python dependency list lives at repo root.
+-r ../requirements.txt
